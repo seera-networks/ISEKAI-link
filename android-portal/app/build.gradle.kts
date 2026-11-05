@@ -222,6 +222,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.2")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // NotificationCompat/ServiceCompat for ShareService (already pulled in by
+    // activity-compose; named here because the app now uses it directly).
+    implementation("androidx.core:core-ktx:1.13.1")
     // Real Auth0 sign-in (Authorization Code + PKCE via a Custom Tab, plus
     // encrypted storage for the resulting session) -- same versions as the
     // camera app's own build.gradle.kts.

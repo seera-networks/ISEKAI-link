@@ -1,10 +1,17 @@
 package tools.isekai.portalclient
 
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -45,8 +52,8 @@ import java.net.URL
 
 // Hardcoded for this PoC -- pointed at one known portal-server. No settings
 // UI, per the plan's minimal-UI scope.
-private const val IDENTITY_URL = "https://identity.isekai.tools:9443"
-private const val PROXY_URL = "https://link.isekai.tools:6443"
+internal const val IDENTITY_URL = "https://identity.isekai.tools:9443"
+internal const val PROXY_URL = "https://link.isekai.tools:6443"
 // Deliberately NOT portal-core's own default ("isekai-portal-v1"): the
 // Identity API rejects that protocol string for this account with 403
 // protocol-not-allowed (confirmed against a brand-new, never-registered
@@ -60,7 +67,7 @@ private const val PROXY_URL = "https://link.isekai.tools:6443"
 // fails with "nothing reachable" -- hit exactly this after switching this
 // constant to "isekai-portal-v1" without updating portal-server's flag to
 // match, then again the other way around.
-private const val PROTOCOL = "isekai-validator-v1"
+internal const val PROTOCOL = "isekai-validator-v1"
 
 /**
  * Which LLM server on the Jetson the chat goes to. Each is its own entry in
@@ -167,7 +174,7 @@ class MainActivity : ComponentActivity() {
 fun PortalScreen(keyFile: File, pairedFile: File) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val authStore = remember { AuthStore(context.applicationContext) }
+    val authStore = remember { AuthStore.shared(context) }
 
     // Endpoint key: generated once, persisted in plain internal storage
     // (encryption is a nice-to-have this PoC skips, per the plan). `register`
@@ -327,6 +334,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     endpointKeyPem = endpointKeyPem,
                     refreshToken = stored?.refreshToken,
                     accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
+                    // Any free port: this screen reads it back with localPort().
+                    listenPort = 0u,
                 )
             }
             if (!wanted) {
@@ -634,6 +643,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 
         HorizontalDivider()
 
+        ShareSection(paired = paired, signedIn = authTokens != null)
+
+        HorizontalDivider()
+
         // --- Account (Auth0) ---------------------------------------------
         Text("Account", style = MaterialTheme.typography.titleMedium)
         if (authTokens != null) {
@@ -805,6 +818,96 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             )
         }
     }
+}
+
+/**
+ * Starts and stops [ShareService]: one service from the paired server on a
+ * fixed 127.0.0.1 port, for other apps on this phone (Lemonade Mobile, a
+ * browser) to use while this app is in the background.
+ */
+@Composable
+private fun ShareSection(paired: Boolean, signedIn: Boolean) {
+    val context = LocalContext.current
+    val state by ShareService.state.collectAsState()
+    var service by remember { mutableStateOf(DEFAULT_SHARE_SERVICE) }
+    var portText by remember { mutableStateOf(DEFAULT_SHARE_PORT.toString()) }
+    val port = portText.toIntOrNull()?.takeIf { it in 1024..65535 }
+    val on = state !is ShareService.State.Off
+
+    // Android 13+ asks before an app may show notifications. Sharing works
+    // either way; without it there is just no notification to stop it from.
+    val askNotifications = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT) }
+
+    Text("Share with other apps", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Keeps a service from your server on this phone at 127.0.0.1, so another app can use it " +
+            "while this one is in the background. Any app on the phone can reach it while sharing is on.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        OutlinedTextField(
+            value = service,
+            onValueChange = { service = it },
+            label = { Text("Service") },
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            enabled = !on,
+        )
+        OutlinedTextField(
+            value = portText,
+            onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+            label = { Text("Port") },
+            modifier = Modifier.width(110.dp),
+            singleLine = true,
+            enabled = !on,
+            isError = port == null,
+        )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(
+            onClick = {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else {
+                    ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT)
+                }
+            },
+            enabled = !on && paired && signedIn && port != null && service.isNotBlank(),
+        ) { Text("Start sharing") }
+        Button(onClick = { ShareService.stop(context) }, enabled = on) { Text("Stop") }
+    }
+    if (!signedIn) {
+        Text("Sharing needs an Auth0 sign-in (the fallback token is not enough).", style = MaterialTheme.typography.bodySmall)
+    }
+
+    when (val s = state) {
+        is ShareService.State.Off -> {}
+        is ShareService.State.Connecting -> Text(
+            "Connecting \"${s.service}\"..." + if (s.why.isEmpty()) "" else " (${s.why})",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        is ShareService.State.Stuck -> Text(s.why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        is ShareService.State.Sharing -> {
+            Text("Sharing \"${s.service}\". In the other app, use this server address:", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("http://127.0.0.1:${s.port}", style = MaterialTheme.typography.bodyLarge)
+                TextButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("Server address", "http://127.0.0.1:${s.port}"))
+                }) { Text("Copy") }
+            }
+        }
+    }
+    // Battery savers (Samsung's especially) stop background apps that the
+    // foreground service alone does not protect. This only opens the settings
+    // page; the person chooses.
+    TextButton(onClick = {
+        runCatching {
+            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        }
+    }) { Text("Battery settings: let Portal Client run in the background") }
 }
 
 /** Mirrors cameraclient's `LabeledField`, for the same consistent field look. */

@@ -44,6 +44,12 @@ pub enum PortalError {
     Connect(String),
     #[error("runtime error: {0}")]
     Runtime(String),
+    /// `listen_port` is already taken on this phone, by another app or by a
+    /// session of ours that has not finished closing. Its own variant, not a
+    /// `Connect`, because the fix is on the phone (pick another port, close
+    /// the other thing), not anything about the peer.
+    #[error("local port {0} is already in use")]
+    PortInUse(u16),
 }
 
 /// Mirrors isekai-client-ffi's `ClientConfig`, with `service` in place of
@@ -367,6 +373,14 @@ impl Drop for PortalSession {
 /// last time," and guessing wrong risks the 409 `pair_with_code` already
 /// avoids by registering at most once.
 ///
+/// `listen_port`: the local port to forward from, on 127.0.0.1 only. `0` picks
+/// any free port, which is all the app's own chat screen needs since it reads
+/// [`PortalSession::local_port`] back. A fixed port is for *other* apps on the
+/// phone (Lemonade Mobile, a browser) that are configured once with an address
+/// like `http://127.0.0.1:13305` and cannot be told a new one per session. A
+/// taken port fails with [`PortalError::PortInUse`] before anything goes on the
+/// network, rather than after a whole session has been set up for nothing.
+///
 /// `refresh_token`/`access_token_expires_at_unix`: when present, wired into a
 /// `RefreshingAuth0Token` so the session's periodic Endpoint Token renewals
 /// (every few minutes, for as long as the session runs) keep working past
@@ -382,9 +396,12 @@ pub fn connect(
     endpoint_key_pem: String,
     refresh_token: Option<String>,
     access_token_expires_at_unix: u64,
+    listen_port: u16,
 ) -> Result<Arc<PortalSession>, PortalError> {
     let key = EndpointKey::from_pkcs8_pem(&endpoint_key_pem)
         .map_err(|e| PortalError::InvalidKey(e.to_string()))?;
+    let local = SocketAddr::from(([127, 0, 0, 1], listen_port));
+    check_port_free(local)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -403,8 +420,7 @@ pub fn connect(
         // Pair/Connect calls themselves) — a second on-disk copy here would
         // be a store this crate then has to keep in sync with that one for
         // no benefit, since nothing else reads it.
-        RefreshingAuth0Token::new(Auth0Config::default(), tokens, None)
-            as Arc<dyn Auth0TokenSource>
+        RefreshingAuth0Token::new(Auth0Config::default(), tokens, None) as Arc<dyn Auth0TokenSource>
     });
 
     let shutdown = CancellationToken::new();
@@ -437,10 +453,16 @@ pub fn connect(
             .map_err(|e| PortalError::Connect(format!("{e:#}")))?;
 
             let conn = connected.peer.connection().clone();
-            let local: SocketAddr = "127.0.0.1:0".parse().unwrap();
+            // Checked free above, but another app can still take it while
+            // the session was being set up: report that the same way.
             let bound = portal_core::client::forward(conn, local, service, shutdown.clone())
                 .await
-                .map_err(|e| PortalError::Connect(format!("{e:#}")))?;
+                .map_err(|e| match e.downcast_ref::<std::io::Error>() {
+                    Some(io) if io.kind() == std::io::ErrorKind::AddrInUse => {
+                        PortalError::PortInUse(listen_port)
+                    }
+                    _ => PortalError::Connect(format!("{e:#}")),
+                })?;
 
             // Both ways this can end without us: the proxy withdrawing the
             // session (a revoked Grant), or the peer connection going away —
@@ -484,4 +506,68 @@ pub fn connect(
         closed: closed_rx,
         local_port,
     }))
+}
+
+/// Fails fast on a fixed port that is already taken. Binds and drops a
+/// listener, so it is only a check: `forward` binds for real later. Port `0`
+/// always passes.
+fn check_port_free(local: SocketAddr) -> Result<(), PortalError> {
+    if local.port() == 0 {
+        return Ok(());
+    }
+    match std::net::TcpListener::bind(local) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            Err(PortalError::PortInUse(local.port()))
+        }
+        Err(e) => Err(PortalError::Connect(format!(
+            "cannot listen on {local}: {e}"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> PortalConfig {
+        // Never dialled: every test here fails before the network.
+        PortalConfig {
+            identity_url: "https://identity.invalid".into(),
+            proxy_url: "https://proxy.invalid:6443".into(),
+            protocol: "isekai-portal".into(),
+            auth0_token: String::new(),
+            service: "lemonade".into(),
+            expected_endpoint: String::new(),
+            register: false,
+        }
+    }
+
+    #[test]
+    fn a_taken_fixed_port_fails_before_the_network() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let key = generate_endpoint_key_pem().unwrap();
+        let started = std::time::Instant::now();
+        let err = connect(config(), key, None, 0, port)
+            .err()
+            .expect("port is taken");
+        assert!(
+            matches!(err, PortalError::PortInUse(p) if p == port),
+            "{err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "it waited on the network"
+        );
+    }
+
+    #[test]
+    fn a_free_or_any_port_passes_the_check() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        check_port_free(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
+        check_port_free(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+    }
 }

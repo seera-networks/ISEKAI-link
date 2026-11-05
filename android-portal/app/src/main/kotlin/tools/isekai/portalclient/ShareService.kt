@@ -1,0 +1,296 @@
+package tools.isekai.portalclient
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.os.Build
+import android.os.IBinder
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.GlobalScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import uniffi.portal_client_ffi.PortalConfig
+import uniffi.portal_client_ffi.PortalException
+import uniffi.portal_client_ffi.PortalSession
+import uniffi.portal_client_ffi.connect as portalConnect
+import java.io.File
+
+private const val TAG = "PortalShare"
+
+/** Lemonade Server's own default port, so the address other apps are given looks familiar. */
+const val DEFAULT_SHARE_PORT = 13305
+const val DEFAULT_SHARE_SERVICE = "lemonade"
+
+private const val CHANNEL_ID = "share"
+private const val NOTIFICATION_ID = 1
+private const val ACTION_START = "tools.isekai.portalclient.SHARE_START"
+private const val ACTION_STOP = "tools.isekai.portalclient.SHARE_STOP"
+private const val EXTRA_SERVICE = "service"
+private const val EXTRA_PORT = "port"
+
+/** Same cadence and backoff as the chat screen's own session, for the same reasons. */
+private const val HEALTH_POLL_MS = 4_000L
+private val BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
+
+/**
+ * Keeps one service from the paired `portal-server` on a fixed local port for
+ * **other apps on this phone**: Lemonade Mobile configured with
+ * `http://127.0.0.1:13305`, a browser, anything that takes a server address.
+ *
+ * **Why a foreground service and not the chat screen's session.** That session
+ * lives in the Activity's composition, so it goes when the screen does, which
+ * is exactly when another app is in front. A foreground service is what
+ * Android keeps running while the person is in Lemonade Mobile; the
+ * notification it has to show doubles as the "this is on" indicator and the
+ * way to stop it.
+ *
+ * **`specialUse`, not `dataSync`.** Android 15 caps `dataSync` services at six
+ * hours a day, and this one is meant to stay up for as long as sharing is on.
+ *
+ * Needs a signed-in Auth0 session (the manual-paste token lives only in the
+ * screen's state, and would expire with nobody watching anyway) and a
+ * remembered pairing. The port is 127.0.0.1 only, but **any app on the phone
+ * can use it while sharing is on**, so a server worth protecting should have
+ * its own API key as well.
+ */
+class ShareService : Service() {
+    /** What the screen shows. One process, so a plain shared flow is enough. */
+    sealed class State {
+        object Off : State()
+        /** [why] is empty on the first attempt, when nothing has gone wrong yet. */
+        data class Connecting(val service: String, val port: Int, val why: String) : State()
+        data class Sharing(val service: String, val port: Int) : State()
+        data class Stuck(val service: String, val port: Int, val why: String) : State()
+    }
+
+    companion object {
+        private val _state = MutableStateFlow<State>(State.Off)
+        val state: StateFlow<State> = _state.asStateFlow()
+
+        fun start(context: Context, service: String, port: Int) {
+            val intent = Intent(context, ShareService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_SERVICE, service)
+                .putExtra(EXTRA_PORT, port)
+            context.startForegroundService(intent)
+        }
+
+        fun stop(context: Context) {
+            context.startService(Intent(context, ShareService::class.java).setAction(ACTION_STOP))
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var loop: Job? = null
+
+    /**
+     * Set on the IO thread the moment `connect` returns, not after: a
+     * cancelled `withContext` throws its result away, and a session nobody
+     * holds keeps the port until the process dies. Whoever cancels [loop]
+     * joins it and then closes whatever is here.
+     */
+    @Volatile
+    private var session: PortalSession? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    /** Bumped by a network arriving or a sign-in, to cut a backoff short. */
+    private val wake = MutableStateFlow(0)
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val service = intent?.getStringExtra(EXTRA_SERVICE) ?: DEFAULT_SHARE_SERVICE
+        val port = intent?.getIntExtra(EXTRA_PORT, DEFAULT_SHARE_PORT) ?: DEFAULT_SHARE_PORT
+
+        // Within a few seconds of startForegroundService, or Android kills the app.
+        ServiceCompat.startForeground(
+            this,
+            NOTIFICATION_ID,
+            notification("Connecting to \"$service\"..."),
+            if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
+        )
+        watchNetwork()
+        // Before the first connect returns, which can take a while: until now
+        // the screen would still read Off, with Start enabled and Stop not.
+        _state.value = State.Connecting(service, port, why = "")
+        // A second Start (another service or port) replaces the running one.
+        val previous = loop
+        loop = scope.launch {
+            previous?.let { it.cancel(); it.join() }
+            closeSession()
+            shareLoop(service, port)
+        }
+        // Not sticky: restarting after Android killed the process would need
+        // the pairing and a fresh token with nobody there to fix either.
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        networkCallback?.let {
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(it)
+        }
+        val running = loop
+        scope.cancel()
+        // disconnect() can block for up to its close timeout, and a session
+        // dropped without it leaves the tunnel up on the far side, so it gets
+        // to finish after this service object is gone. The join waits out a
+        // connect still in flight, whose session lands in [session] after
+        // the cancel above.
+        @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+        GlobalScope.launch(Dispatchers.IO + NonCancellable) {
+            running?.join()
+            session?.disconnect()
+            session = null
+        }
+        _state.value = State.Off
+        super.onDestroy()
+    }
+
+    private suspend fun shareLoop(service: String, port: Int) {
+        // The screen's own instance: a sign-in there is seen here, and the two
+        // never refresh against each other.
+        val authStore = AuthStore.shared(applicationContext)
+        var attempt = 0
+        while (scope.isActive) {
+            val waking = wake.value
+            val why = try {
+                val s = connectOnce(authStore, service, port)
+                attempt = 0
+                publish(State.Sharing(service, port), "Sharing \"$service\" on 127.0.0.1:$port")
+                // Until it ends on its own: a revoked Grant, a dead peer, or a
+                // network change (the callback below closes it).
+                while (scope.isActive && !s.isClosed()) delay(HEALTH_POLL_MS)
+                closeSession()
+                "the session ended"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AuthError) {
+                // Nothing here fixes this one: wait for a sign-in in the app.
+                publish(State.Stuck(service, port, e.message ?: "sign in again"), "Sign in to Portal Client to share")
+                authStore.tokens.first { it != null && authStore.isSignedIn }
+                continue
+            } catch (e: PortalException.PortInUse) {
+                "port $port is already in use"
+            } catch (e: Exception) {
+                e.message ?: e.toString()
+            }
+            attempt++
+            val wait = BACKOFF_MS[minOf(attempt - 1, BACKOFF_MS.lastIndex)]
+            Log.w(TAG, "share \"$service\" on $port: $why; retrying in ${wait}ms")
+            publish(State.Connecting(service, port, why), "Reconnecting (\"$why\")")
+            withTimeoutOrNull(wait) { wake.first { it != waking } }
+        }
+    }
+
+    private suspend fun connectOnce(authStore: AuthStore, service: String, port: Int): PortalSession {
+        val pairedEndpoint = File(filesDir, "paired_endpoint").takeIf { it.exists() }?.readText()?.trim().orEmpty()
+        val keyFile = File(filesDir, "endpoint_key.pem")
+        if (pairedEndpoint.isEmpty() || !keyFile.exists()) {
+            throw IllegalStateException("not paired yet: pair in Portal Client first")
+        }
+        val token = authStore.accessToken()
+        val stored = authStore.tokens.value
+        return withContext(Dispatchers.IO) {
+            portalConnect(
+                config = PortalConfig(
+                    identityUrl = IDENTITY_URL,
+                    proxyUrl = PROXY_URL,
+                    protocol = PROTOCOL,
+                    auth0Token = token,
+                    service = service,
+                    expectedEndpoint = pairedEndpoint,
+                    register = false,
+                ),
+                endpointKeyPem = keyFile.readText(),
+                refreshToken = stored?.refreshToken,
+                accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
+                listenPort = port.toUShort(),
+            ).also { session = it }
+        }
+    }
+
+    private suspend fun closeSession() {
+        val s = session ?: return
+        session = null
+        withContext(Dispatchers.IO + NonCancellable) { s.disconnect() }
+    }
+
+    /**
+     * A network change kills the session's socket (the chat screen's comment
+     * on #211 has the detail), so close it here and let the loop redial; a
+     * network arriving also cuts a backoff short.
+     */
+    private fun watchNetwork() {
+        if (networkCallback != null) return
+        var last: Network? = null
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val previous = last
+                last = network
+                scope.launch {
+                    wake.value++
+                    if (previous == null || previous == network) return@launch
+                    // The loop sees isClosed() on its next poll and redials.
+                    session?.let { s -> withContext(Dispatchers.IO) { runCatching { s.disconnect() } } }
+                }
+            }
+        }
+        getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(callback)
+        networkCallback = callback
+    }
+
+    private fun publish(state: State, text: String) {
+        _state.value = state
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(text))
+    }
+
+    private fun notification(text: String): Notification {
+        val manager = getSystemService(NotificationManager::class.java)
+        if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
+            manager?.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "Sharing with other apps", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, ShareService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE,
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+            .setContentTitle("ISEKAI Portal")
+            .setContentText(text)
+            .setOngoing(true)
+            .setContentIntent(open)
+            .addAction(0, "Stop", stop)
+            .build()
+    }
+}
