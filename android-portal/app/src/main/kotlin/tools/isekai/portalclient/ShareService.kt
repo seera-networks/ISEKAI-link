@@ -46,6 +46,10 @@ const val DEFAULT_SHARE_SERVICE = "lemonade"
 
 private const val CHANNEL_ID = "share"
 private const val NOTIFICATION_ID = 1
+private const val STOPPED_NOTIFICATION_ID = 2
+private const val PREFS = "share"
+/** True from Start until someone presses Stop, so it outlives this process. */
+private const val KEY_WANTED = "wanted"
 private const val ACTION_START = "tools.isekai.portalclient.SHARE_START"
 private const val ACTION_STOP = "tools.isekai.portalclient.SHARE_STOP"
 private const val EXTRA_SERVICE = "service"
@@ -75,6 +79,13 @@ private val BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
  * remembered pairing. The port is 127.0.0.1 only, but **any app on the phone
  * can use it while sharing is on**, so a server worth protecting should have
  * its own API key as well.
+ *
+ * **What a foreground service does not survive.** If the app is restricted in
+ * the background (Settings > Battery > Restricted, which Samsung's phones also
+ * seem to apply to apps they consider unused), Android takes the foreground
+ * status away as soon as the screen is left and stops the service about a
+ * minute later, with no callback in between. The screen asks about this before
+ * starting, and [KEY_WANTED] is how a stop nobody asked for gets reported.
  */
 class ShareService : Service() {
     /** What the screen shows. One process, so a plain shared flow is enough. */
@@ -91,6 +102,11 @@ class ShareService : Service() {
         val state: StateFlow<State> = _state.asStateFlow()
 
         fun start(context: Context, service: String, port: Int) {
+            acknowledgeStopped(context)
+            prefs(context).edit().putBoolean(KEY_WANTED, true).apply()
+            // Now rather than in onStartCommand, or the screen would see
+            // "wanted but Off" for a moment and report a stop.
+            _state.value = State.Connecting(service, port, why = "")
             val intent = Intent(context, ShareService::class.java)
                 .setAction(ACTION_START)
                 .putExtra(EXTRA_SERVICE, service)
@@ -101,6 +117,18 @@ class ShareService : Service() {
         fun stop(context: Context) {
             context.startService(Intent(context, ShareService::class.java).setAction(ACTION_STOP))
         }
+
+        /** Sharing was on and now isn't, and nobody pressed Stop. */
+        fun wasStopped(context: Context): Boolean =
+            state.value is State.Off && prefs(context).getBoolean(KEY_WANTED, false)
+
+        fun acknowledgeStopped(context: Context) {
+            prefs(context).edit().putBoolean(KEY_WANTED, false).apply()
+            context.getSystemService(NotificationManager::class.java)?.cancel(STOPPED_NOTIFICATION_ID)
+        }
+
+        private fun prefs(context: Context) =
+            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -123,6 +151,7 @@ class ShareService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) {
+            acknowledgeStopped(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -170,6 +199,9 @@ class ShareService : Service() {
             session = null
         }
         _state.value = State.Off
+        // The ongoing notification goes with the service, and the person is
+        // probably in the other app, wondering why it stopped working.
+        if (wasStopped(this)) notifyStopped()
         super.onDestroy()
     }
 
@@ -271,16 +303,35 @@ class ShareService : Service() {
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(text))
     }
 
-    private fun notification(text: String): Notification {
+    private fun ensureChannel() {
         val manager = getSystemService(NotificationManager::class.java)
         if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
             manager?.createNotificationChannel(
                 NotificationChannel(CHANNEL_ID, "Sharing with other apps", NotificationManager.IMPORTANCE_LOW)
             )
         }
-        val open = PendingIntent.getActivity(
-            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+    }
+
+    private fun openApp() = PendingIntent.getActivity(
+        this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+    )
+
+    private fun notifyStopped() {
+        ensureChannel()
+        getSystemService(NotificationManager::class.java)?.notify(
+            STOPPED_NOTIFICATION_ID,
+            NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_notify_error)
+                .setContentTitle("ISEKAI Portal stopped sharing")
+                .setContentText("Android stopped it in the background. Tap to open.")
+                .setAutoCancel(true)
+                .setContentIntent(openApp())
+                .build(),
         )
+    }
+
+    private fun notification(text: String): Notification {
+        ensureChannel()
         val stop = PendingIntent.getService(
             this, 1, Intent(this, ShareService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE,
         )
@@ -289,7 +340,7 @@ class ShareService : Service() {
             .setContentTitle("ISEKAI Portal")
             .setContentText(text)
             .setOngoing(true)
-            .setContentIntent(open)
+            .setContentIntent(openApp())
             .addAction(0, "Stop", stop)
             .build()
     }

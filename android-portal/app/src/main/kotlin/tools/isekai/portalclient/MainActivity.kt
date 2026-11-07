@@ -1,6 +1,7 @@
 package tools.isekai.portalclient
 
 import android.Manifest
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -23,9 +24,12 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -834,11 +838,63 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     val port = portText.toIntOrNull()?.takeIf { it in 1024..65535 }
     val on = state !is ShareService.State.Off
 
+    // Both of these change while this screen is away (in Settings, or with
+    // the service stopped behind it), so they're read again on every return.
+    var resumes by remember { mutableStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumes++
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    val restricted = remember(resumes) {
+        context.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted == true
+    }
+    val stopped = remember(resumes, state) { ShareService.wasStopped(context) }
+    var askAboutRestriction by remember { mutableStateOf(false) }
+    val openAppInfo = {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+            )
+        }
+        Unit
+    }
+
     // Android 13+ asks before an app may show notifications. Sharing works
     // either way; without it there is just no notification to stop it from.
     val askNotifications = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ -> ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT) }
+
+    val beginSharing = {
+        if (Build.VERSION.SDK_INT >= 33) {
+            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT)
+        }
+    }
+
+    if (askAboutRestriction) {
+        AlertDialog(
+            onDismissRequest = { askAboutRestriction = false },
+            title = { Text("Allow background use first") },
+            text = {
+                Text(
+                    "Android is restricting Portal Client in the background, so sharing would stop soon " +
+                        "after you leave this screen. In App info, open Battery and choose Unrestricted."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { askAboutRestriction = false; openAppInfo() }) { Text("Open App info") }
+            },
+            dismissButton = {
+                TextButton(onClick = { askAboutRestriction = false; beginSharing() }) { Text("Start anyway") }
+            },
+        )
+    }
 
     Text("Share with other apps", style = MaterialTheme.typography.titleMedium)
     Text(
@@ -867,13 +923,7 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(
-            onClick = {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT)
-                }
-            },
+            onClick = { if (restricted) askAboutRestriction = true else beginSharing() },
             enabled = !on && paired && signedIn && port != null && service.isNotBlank(),
         ) { Text("Start sharing") }
         Button(onClick = { ShareService.stop(context) }, enabled = on) { Text("Stop") }
@@ -900,14 +950,23 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
             }
         }
     }
-    // Battery savers (Samsung's especially) stop background apps that the
-    // foreground service alone does not protect. This only opens the settings
-    // page; the person chooses.
-    TextButton(onClick = {
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        }
-    }) { Text("Battery settings: let Portal Client run in the background") }
+    if (stopped) {
+        Text(
+            "Sharing stopped: Android ended it while Portal Client was in the background.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        TextButton(onClick = { ShareService.acknowledgeStopped(context); resumes++ }) { Text("Dismiss") }
+    }
+    if (restricted) {
+        Text(
+            "Android is restricting Portal Client in the background, so sharing stops soon after you " +
+                "leave this screen. In App info, open Battery and choose Unrestricted.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    TextButton(onClick = openAppInfo) { Text(if (restricted) "Open App info" else "Battery settings") }
 }
 
 /** Mirrors cameraclient's `LabeledField`, for the same consistent field look. */
