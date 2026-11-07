@@ -10,7 +10,9 @@ import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
@@ -30,6 +32,8 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import java.io.IOException
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -43,6 +47,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import uniffi.portal_client_ffi.PortalConfig
 import uniffi.portal_client_ffi.PortalSession
@@ -105,6 +110,31 @@ private const val SESSION_HEALTH_POLL_MS = 4_000L
  * repeats for every attempt after it.
  */
 private val RECONNECT_BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
+
+// A reply failing this soon after the default network moved is put down to the
+// move. Longer than `CLOSE_TIMEOUT` in portal-client-ffi, the most the old
+// session's close can take to reach the chat's socket.
+private const val NETWORK_CHANGE_BLAME_MS = 15_000L
+
+/**
+ * What the chat shows for a failed request. Closing the session on a network
+ * change (#211) ends any reply in progress, and what that looks like from here
+ * is a bare `java.io.EOFException`, which tells a person nothing. A truncated
+ * last line can also surface as a JSON error, so that counts as the cut only
+ * when the network has just moved; otherwise it is a real complaint about what
+ * the server sent, as is an HTTP error, and those keep their own text. The raw
+ * exception goes to logcat.
+ */
+private fun chatFailureText(e: Exception, networkJustChanged: Boolean): String = when {
+    e is SocketTimeoutException -> "The server took too long to reply. Try sending your message again."
+    networkJustChanged && (e is IOException || e is JSONException) ->
+        "The phone changed networks and this reply was cut off. Reconnecting automatically. " +
+            "Send your message again when the status says Connected."
+    e is IOException ->
+        "The connection to the server was lost and this reply didn't finish. " +
+            "Send your message again when the status says Connected."
+    else -> e.message ?: e.toString()
+}
 
 /** What one connect attempt leaves behind, for the retry loop to read. */
 private enum class Attempt {
@@ -275,6 +305,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
      * A retry sitting in its backoff watches this and stops waiting.
      */
     var wakeRetry by remember { mutableStateOf(0) }
+    // When the default network last moved, so a reply that dies right after
+    // can say why. Only ever read to choose the wording of an error.
+    var lastNetworkChangeMs by remember { mutableStateOf(0L) }
 
     /**
      * Whether a connect attempt is in flight.
@@ -499,6 +532,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     // The very first call just reports the network already in
                     // use when the callback registers; nothing to recover from.
                     if (previous == null || previous == network) return@launch
+                    lastNetworkChangeMs = SystemClock.elapsedRealtime()
                     val old = session ?: return@launch
                     statusIsError = false
                     status = "Network changed -- reconnecting..."
@@ -635,7 +669,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         } catch (e: Exception) {
                             val last = chatLog.last()
                             val soFar = if (last.first == who) last.second else ""
-                            chatLog = chatLog.dropLast(1) + (who to soFar) + ("error" to (e.message ?: e.toString()))
+                            Log.w("PortalChat", "chat request failed", e)
+                            val networkJustChanged =
+                                SystemClock.elapsedRealtime() - lastNetworkChangeMs < NETWORK_CHANGE_BLAME_MS
+                            chatLog = chatLog.dropLast(1) + (who to soFar) + ("error" to chatFailureText(e, networkJustChanged))
                         } finally {
                             busy = false
                         }

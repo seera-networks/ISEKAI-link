@@ -57,6 +57,7 @@ private const val EXTRA_PORT = "port"
 
 /** Same cadence and backoff as the chat screen's own session, for the same reasons. */
 private const val HEALTH_POLL_MS = 4_000L
+private const val PORT_RELEASE_MS = 200L
 private val BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
 
 /**
@@ -216,11 +217,24 @@ class ShareService : Service() {
                 val s = connectOnce(authStore, service, port)
                 attempt = 0
                 publish(State.Sharing(service, port), "Sharing \"$service\" on 127.0.0.1:$port")
-                // Until it ends on its own: a revoked Grant, a dead peer, or a
-                // network change (the callback below closes it).
-                while (scope.isActive && !s.isClosed()) delay(HEALTH_POLL_MS)
-                closeSession()
-                "the session ended"
+                Log.i(TAG, "sharing \"$service\" on $port")
+                // Until it ends on its own (a revoked Grant, a dead peer) or a
+                // network change takes it away (the callback below). A wake
+                // ends the wait early, so that redial doesn't sit out a poll.
+                while (scope.isActive && session === s && !s.isClosed()) {
+                    val seen = wake.value
+                    withTimeoutOrNull(HEALTH_POLL_MS) { wake.first { it != seen } }
+                }
+                if (session === s) {
+                    closeSession()
+                    "the session ended"
+                } else {
+                    // The old session's listener goes as soon as its close
+                    // starts, on another thread. Give that a moment, or this
+                    // redial finds the port still taken.
+                    delay(PORT_RELEASE_MS)
+                    "the network changed"
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AuthError) {
@@ -235,7 +249,9 @@ class ShareService : Service() {
             }
             attempt++
             val wait = BACKOFF_MS[minOf(attempt - 1, BACKOFF_MS.lastIndex)]
-            Log.w(TAG, "share \"$service\" on $port: $why; retrying in ${wait}ms")
+            // A wake already in (a network change, a sign-in) means no wait at all.
+            val now = wake.value != waking
+            Log.w(TAG, "share \"$service\" on $port: $why; " + if (now) "retrying now" else "retrying in ${wait}ms")
             publish(State.Connecting(service, port, why), "Reconnecting (\"$why\")")
             withTimeoutOrNull(wait) { wake.first { it != waking } }
         }
@@ -278,6 +294,11 @@ class ShareService : Service() {
      * A network change kills the session's socket (the chat screen's comment
      * on #211 has the detail), so close it here and let the loop redial; a
      * network arriving also cuts a backoff short.
+     *
+     * **The close runs alongside the redial, not ahead of it.** It reports the
+     * connection closed to the proxy and drains for up to a few seconds over a
+     * network that has just gone, and the port stays down for no reason if the
+     * redial waits for that. The chat screen has always done it this way.
      */
     private fun watchNetwork() {
         if (networkCallback != null) return
@@ -287,10 +308,24 @@ class ShareService : Service() {
                 val previous = last
                 last = network
                 scope.launch {
+                    if (previous == null || previous == network) {
+                        wake.value++
+                        return@launch
+                    }
+                    val old = session
+                    // Before the wake: the loop tells this case from a session
+                    // that ended on its own by `session` no longer being its.
+                    session = null
                     wake.value++
-                    if (previous == null || previous == network) return@launch
-                    // The loop sees isClosed() on its next poll and redials.
-                    session?.let { s -> withContext(Dispatchers.IO) { runCatching { s.disconnect() } } }
+                    if (old == null) return@launch
+                    Log.i(TAG, "default network changed: closing the session and redialling")
+                    // Not in `scope`: stopping the service must not abandon a
+                    // close that is reporting to the proxy.
+                    @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
+                    GlobalScope.launch(Dispatchers.IO + NonCancellable) {
+                        runCatching { old.disconnect() }
+                        Log.i(TAG, "the previous session has finished closing")
+                    }
                 }
             }
         }
