@@ -597,7 +597,18 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Portal Client", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            if (BuildConfig.CHAT) "ISEKAI Portal" else "ISEKAI Portal Share",
+            style = MaterialTheme.typography.headlineSmall,
+        )
+
+        // The share app is only the companion: its one job goes first.
+        if (BuildConfig.SHARE) {
+            ShareSection(paired = paired, signedIn = authTokens != null)
+            HorizontalDivider()
+        }
+
+        if (BuildConfig.CHAT) {
         Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
 
         // --- Chat --------------------------------------------------------
@@ -683,10 +694,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         }
 
         HorizontalDivider()
-
-        ShareSection(paired = paired, signedIn = authTokens != null)
-
-        HorizontalDivider()
+        }
 
         // --- Account (Auth0) ---------------------------------------------
         Text("Account", style = MaterialTheme.typography.titleMedium)
@@ -715,6 +723,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             }
         }
 
+        if (BuildConfig.SHARE) {
+            Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
+        }
         LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -788,6 +799,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     pairingCode.isNotBlank() && session == null,
             ) { Text("Pair") }
 
+            // Connect/Disconnect drive the chat session; the share app's
+            // session lives in ShareService instead.
+            if (BuildConfig.CHAT) {
             Button(
                 onClick = {
                     status = ""
@@ -849,6 +863,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 // left the only way to stop it being to kill the app.
                 enabled = (session != null || wanted) && !busy,
             ) { Text("Disconnect") }
+            }
         }
 
         if (status.isNotBlank()) {
