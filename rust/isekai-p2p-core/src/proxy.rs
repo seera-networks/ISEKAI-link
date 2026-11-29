@@ -758,6 +758,35 @@ pub mod reading {
     /// otherwise.
     pub const KEY_REVOKE: Reading = PLAIN;
 
+    /// [`super::ProxyClient::pair_with_code`] —
+    /// `POST /v1/peer/pairing-codes/redeem`.
+    ///
+    /// Nothing to add to the statuses: a code that is wrong, spent or expired
+    /// is a refusal, and asking again with the same string asks the same rule.
+    pub const PAIRING_REDEEM: Reading = PLAIN;
+
+    /// [`super::ProxyClient::redeem_ticket`] —
+    /// `POST /v1/peer/tickets/redeem`.
+    ///
+    /// **Its refusals are uniform on purpose** (§8.12.4): unknown, expired,
+    /// revoked and already-spent arrive as one `403 ticket-invalid`, so that
+    /// holding a ticket tells an attacker nothing about which. Read by status,
+    /// that is `Refused` — which is the honest answer, because none of the four
+    /// becomes true by asking again.
+    pub const TICKET_REDEEM: Reading = PLAIN;
+
+    /// [`super::ProxyClient::redeem_provisioning_key`] —
+    /// `POST /v1/peer/provisioning-keys/redeem`.
+    ///
+    /// **Everything this route says is already said by its status.**
+    /// `403 provisioning-key-invalid` folds unknown, expired, revoked and
+    /// malformed into one answer (§8.13.6) and `provisioning-binding-invalid`
+    /// is beside it — both settled, both `Refused`. The two that are waits say
+    /// so by status as well: `429 provisioning-slots-exhausted` carries its
+    /// `Retry-After`, and `503 provisioning-unavailable` is the issuer's JWKS
+    /// coming back. So no kind needs naming here.
+    pub const KEY_REDEEM: Reading = PLAIN;
+
     /// [`super::ProxyClient::provisioning_redemptions`] —
     /// `GET /v1/peer/provisioning-keys/{key_id}/redemptions`.
     ///
@@ -1321,6 +1350,19 @@ pub fn pairing_code_from_input(input: &str) -> String {
         None => input.trim().to_owned(),
     }
 }
+
+/// The audience a `binding` assertion is minted for when it is the **proxy**
+/// that checks it (spec §8.13.5).
+///
+/// **Not Identity's.** The two servers take their audience from operator
+/// configuration and refuse to let a caller name one, and the defaults differ
+/// on purpose: a token minted for one is refused by the other. `isekai-p2p`'s
+/// `IDENTITY_AUDIENCE` is the other half of the same rule.
+///
+/// Stated here because the route that checks it is here, and because it was
+/// written out twice in `portal-*` before this — a constant that has to agree
+/// with a server is the worst kind to keep two copies of.
+pub const PROXY_AUDIENCE: &str = "isekai-proxy";
 
 /// The fixed prefix on a Ticket secret (spec §8.12.2).
 ///

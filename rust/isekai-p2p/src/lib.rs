@@ -52,8 +52,8 @@ pub use token::TokenError;
 // **A field of `P2pConfig` has to be nameable.** `portal-client` depends on
 // this crate alone, so without the re-export agent mode could only ever write
 // `Default::default()` -- the ceiling, which is the thing it exists to avoid.
-pub use isekai_p2p_core::identity::Narrowing;
 pub use initiator::{InitiatorSession, PeerDirectory, RelayLegWatch};
+pub use isekai_p2p_core::identity::Narrowing;
 pub use listener::{
     AcceptPolicy, LegDirectory, ListenerSession, SignalingEvent, SignalingState,
     MAX_CONCURRENT_PEERS,
@@ -100,9 +100,7 @@ pub mod agent {
     pub use isekai_p2p_core::identity::{
         Membership, PolicyConstraints, PolicyEvent, PolicySnapshot,
     };
-    pub use isekai_p2p_core::observed::{
-        ObservedAddress, ObservedAddressWatch, ObservedAddresses,
-    };
+    pub use isekai_p2p_core::observed::{ObservedAddress, ObservedAddressWatch, ObservedAddresses};
     // **The reading, not a replacement for `ProxyError`.** Both go out: an
     // `Outcome` says what a caller can do, and the error it was read from is
     // what `explain` came from and what the in-crate classifiers still need
@@ -132,6 +130,10 @@ pub mod agent {
         Problem, ProxyClient, ProxyError,
     };
     pub use isekai_p2p_core::proxy::{RelayCandidate, RelayRttSample};
+    // The audience a `binding` assertion is minted for when the proxy is what
+    // checks it. Out here because `portal-core` and `portal-client` both mint
+    // one and neither depends on `isekai-p2p-core`.
+    pub use isekai_p2p_core::proxy::PROXY_AUDIENCE;
     // **The readings live beside their routes** (`p2p_sdk_design.md` D15), so
     // the facade that groups those routes adds no semantics of its own -- and
     // every other caller reads a `409` the same way, which is what

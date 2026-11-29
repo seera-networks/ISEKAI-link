@@ -37,7 +37,7 @@
 //!
 //! # What is not here yet
 //!
-//! §7's later stages: `redeem()`, `connect()`, `listen()`, `inspect()`.
+//! §7's later stages: `inspect()`, `connect()`, `listen()`.
 //!
 //! # Two kinds of call, and they authenticate differently
 //!
@@ -91,7 +91,8 @@ pub use isekai_p2p::TokenError;
 // came from reads its answers, and compare it with its own.
 pub use isekai_p2p::agent::{
     Grant, Made, ProvisioningBinding, ProvisioningBounds, ProvisioningKey, ProvisioningKeyRecord,
-    ProvisioningRedemption, Ticket, TicketBounds, TicketRecord,
+    ProvisioningRedemption, RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds,
+    TicketRecord,
 };
 
 /// How each route's answers are read.
@@ -369,6 +370,100 @@ impl Sdk {
         }
     }
 
+    /// Redeem whatever a person was handed.
+    ///
+    /// **One entry for the three kinds** (D11 = A): a pairing code, a Ticket —
+    /// bare or as the `iskt1_` transfer link a QR carries — or a Provisioning
+    /// Key. The material for telling them apart is public
+    /// (`secret_prefix` and the four prefixes), which is the point: without
+    /// this, every caller writes the same three-way branch, and every caller
+    /// has to remember the fourth prefix is not redeemable.
+    ///
+    /// **An Enrollment Key is refused by name**, with nothing sent
+    /// ([`SdkError::NotRedeemable`]). So is a transfer link naming another
+    /// proxy ([`SdkError::AnotherProxy`]) — redeeming sends this Endpoint's
+    /// token to whichever proxy is used, so the address is not taken from the
+    /// ticket on its own.
+    ///
+    /// `label` is what the record will be called in the owner's own listing.
+    ///
+    /// A Provisioning Key with an `oidc` binding needs a workload identity
+    /// token, minted here for this call from the
+    /// [`AssertionSource`] the configuration carries — the proxy checks the
+    /// binding on every redemption, which is what stops a leaked key working
+    /// once the job that owned the identity has ended.
+    pub async fn redeem(&self, input: &str, label: Option<&str>) -> Result<Redeemed, SdkError> {
+        use isekai_p2p::agent as p2p;
+        match p2p::secret_prefix(input) {
+            // **Both ticket forms go through the same door.** A bare `tkt1_`
+            // comes back from `ticket_from_transfer` as a transfer naming no
+            // proxy, which is how one helper covers the pasted secret and the
+            // scanned link.
+            Some(p2p::TICKET_PREFIX | p2p::TICKET_TRANSFER_PREFIX) => {
+                let ticket = ticket_to_redeem(input, p2p::proxy_authority(&self.config.proxy_url))?;
+                self.call(&reading::TICKET_REDEEM, |proxy| {
+                    let ticket = ticket.clone();
+                    async move { proxy.redeem_ticket(&ticket, label).await }
+                })
+                .await
+                .map(Redeemed::Ticket)
+            }
+            Some(p2p::PROVISIONING_KEY_PREFIX) => {
+                let assertion = self.workload_assertion().await?;
+                self.call(&reading::KEY_REDEEM, |proxy| {
+                    let assertion = assertion.clone();
+                    async move {
+                        proxy
+                            .redeem_provisioning_key(input, assertion.as_deref(), label)
+                            .await
+                    }
+                })
+                .await
+                .map(Redeemed::ProvisioningKey)
+            }
+            Some(p2p::ENROLLMENT_KEY_PREFIX) => Err(SdkError::NotRedeemable {
+                what: "an Enrollment Key, which enrols an Endpoint rather than being redeemed \
+                       -- it belongs in the configuration an Endpoint starts with",
+            }),
+            // `secret_prefix` answers from a fixed list, so this is unreachable
+            // today; it is written out rather than matched away so that adding
+            // a fifth prefix is a compile error here instead of a secret that
+            // quietly reaches `pair_with_code`.
+            Some(_) => Err(SdkError::NotRedeemable {
+                what: "a secret of a kind this version does not redeem",
+            }),
+            // **No prefix: a pairing code.** Normalised the way the FFIs do,
+            // so a scanned URI and the eight characters with or without their
+            // dash all arrive the same. Whether it *is* one is the proxy's to
+            // say — inventing a shape check here would reject codes a later
+            // spec allows.
+            None => {
+                let code = p2p::pairing_code_from_input(input);
+                self.call(&reading::PAIRING_REDEEM, |proxy| {
+                    let code = code.clone();
+                    async move { proxy.pair_with_code(&code, label).await }
+                })
+                .await
+                .map(Redeemed::Paired)
+            }
+        }
+    }
+
+    /// A workload identity token for the proxy, when the configuration carries
+    /// a source to mint one from.
+    async fn workload_assertion(&self) -> Result<Option<String>, SdkError> {
+        let Some(source) = self.config.credential.assertion_source() else {
+            return Ok(None);
+        };
+        match source.assertion(isekai_p2p::agent::PROXY_AUDIENCE).await {
+            Ok(assertion) => Ok(Some(assertion)),
+            Err(error) => Err(SdkError::Credential {
+                explain: "could not mint a workload identity token for the proxy",
+                said: Some(format!("{error:#}")),
+            }),
+        }
+    }
+
     /// Everyone this Endpoint has let in (§3.3).
     pub fn grants(&self) -> Grants<'_> {
         Grants(self)
@@ -524,6 +619,35 @@ enum Minted {
     No,
 }
 
+/// Which ticket a string asks to redeem, and whether this handle may.
+///
+/// **Both forms arrive here.** A bare `tkt1_` comes back from
+/// `ticket_from_transfer` as a transfer naming no proxy, which is how one
+/// helper covers the pasted secret and the scanned link.
+///
+/// **The proxy is compared, not followed.** Redeeming sends this Endpoint's
+/// token to whichever proxy is used, so a link naming another deployment is
+/// refused; a caller that trusts it opens a handle on that proxy itself, which
+/// is also where the Grant it makes will live. The comparison is
+/// case-insensitive because host names are: a ticket issued against
+/// `Link.example…` must not be refused by a handle on the lowercase URL over
+/// two addresses that read the same.
+fn ticket_to_redeem(input: &str, configured: &str) -> Result<String, SdkError> {
+    let Some(transfer) = isekai_p2p::agent::ticket_from_transfer(input) else {
+        return Err(SdkError::NotRedeemable {
+            what: "not a ticket -- expected the `iskt1_` string an operator sent, or a bare \
+                   `tkt1_` secret",
+        });
+    };
+    if !transfer.proxy.is_empty() && !transfer.proxy.eq_ignore_ascii_case(configured) {
+        return Err(SdkError::AnotherProxy {
+            named: transfer.proxy,
+            configured: configured.to_owned(),
+        });
+    }
+    Ok(transfer.ticket)
+}
+
 /// Whether this answer says the cached client is of no further use.
 ///
 /// The two that do, for the reasons [`Sdk::call`] gives: a request that did not
@@ -599,6 +723,39 @@ pub enum SdkError {
         /// route, in `isekai_p2p::endpoints::reading` and its siblings.
         reading: &'static Reading,
     },
+    /// The string handed to [`Sdk::redeem`] is not something that is redeemed.
+    ///
+    /// **Nothing was sent.** An Enrollment Key is the case worth having a name
+    /// for: it is a real secret with its own prefix that enrols an Endpoint
+    /// rather than being redeemed, so "invalid string" would leave a caller
+    /// unable to tell "you pasted the wrong kind of secret" from "you pasted
+    /// rubbish" — and the first has somewhere to go (enrolment), the second
+    /// does not.
+    ///
+    /// The input is deliberately not echoed. A failed paste is exactly the
+    /// moment somebody copies a line into a bug report, and the thing that
+    /// failed may still be live;
+    /// [`redact_secrets`](isekai_p2p::agent::redact_secrets) is there for a
+    /// caller that has to show it.
+    #[non_exhaustive]
+    NotRedeemable {
+        /// What it is instead, in the words a person would use.
+        what: &'static str,
+    },
+    /// The ticket names a proxy this handle is not configured for.
+    ///
+    /// **Nothing was sent, and the address is not taken from the ticket.**
+    /// Redeeming sends this Endpoint's token to whichever proxy is used, so a
+    /// transfer link naming another deployment is refused rather than
+    /// followed: a caller that trusts it opens a handle on that proxy itself,
+    /// which is also where the Grant it makes will live.
+    #[non_exhaustive]
+    AnotherProxy {
+        /// The authority the ticket was issued against.
+        named: String,
+        /// The authority this handle is configured for.
+        configured: String,
+    },
     /// The configuration holds no credential this call could present.
     ///
     /// **Not every credential can speak for a person.** The inventory routes
@@ -644,6 +801,19 @@ impl SdkError {
             // means whether the source refused, failed, or was never the kind
             // that could answer: all three are answered by signing in, or by
             // handing this handle a configuration that can.
+            // **`Rejected` and not `Refused`**: no rule was consulted and no
+            // state moved — the fix is a different string, or a handle on the
+            // proxy the ticket names. That is what `Reading`'s `fixable` side
+            // means, and D11 asked for these two to land on it.
+            SdkError::NotRedeemable { what } => Outcome::Rejected {
+                explain: format!("that is {what}, and nothing was sent"),
+            },
+            SdkError::AnotherProxy { named, configured } => Outcome::Rejected {
+                explain: format!(
+                    "this ticket is for {named}, but this handle is configured for \
+                     {configured}; nothing was sent"
+                ),
+            },
             SdkError::Credential { explain, said } => Outcome::Reauthenticate {
                 explain: match said {
                     Some(said) => format!("{explain}: {said}"),
@@ -686,6 +856,14 @@ impl fmt::Display for SdkError {
                 Some(said) => write!(f, "{explain}: {said}"),
                 None => write!(f, "{explain}"),
             },
+            SdkError::NotRedeemable { what } => {
+                write!(f, "that is {what}, and nothing was sent")
+            }
+            SdkError::AnotherProxy { named, configured } => write!(
+                f,
+                "this ticket is for {named}, but this handle is configured for {configured}; \
+                 nothing was sent"
+            ),
         }
     }
 }
@@ -713,10 +891,30 @@ impl std::error::Error for SdkError {
             SdkError::Identity { source, .. } => source.source(),
             // **Nothing typed underneath.** The credential arm's reason is
             // already words (see its `said`), because the source traits answer
-            // with `anyhow::Error` and this surface does not name it.
-            SdkError::Credential { .. } => None,
+            // with `anyhow::Error` and this surface does not name it; the two
+            // refusals below never reached a server at all.
+            SdkError::Credential { .. }
+            | SdkError::NotRedeemable { .. }
+            | SdkError::AnotherProxy { .. } => None,
         }
     }
+}
+
+/// What a redemption turned out to be.
+///
+/// One call takes the string a person was given — scanned, pasted or typed —
+/// and the arm says which of the three kinds it was. A caller that already
+/// knows can still reach `grants()`, `tickets()` and `provisioning_keys()`
+/// directly; this is for the one that does not (D11 = A).
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum Redeemed {
+    /// A pairing code: the Grant it made.
+    Paired(Grant),
+    /// A Ticket, bare or as a transfer link.
+    Ticket(RedeemedTicket),
+    /// A Provisioning Key.
+    ProvisioningKey(RedeemedProvisioningKey),
 }
 
 /// Everyone this Endpoint has let in (spec §8.8).
@@ -1165,6 +1363,89 @@ mod tests {
         assert_eq!(good_for(10), Duration::from_secs(10));
         assert_eq!(good_for(0), Duration::ZERO);
         assert_eq!(good_for(-5), Duration::ZERO);
+    }
+
+    /// **An Enrollment Key is refused by name, and nothing is sent.** It is a
+    /// real secret with its own prefix that enrols an Endpoint rather than
+    /// being redeemed, so "invalid string" would leave a caller unable to tell
+    /// a wrong-kind paste from rubbish — and only one of those has somewhere to
+    /// go. The test reaches no network: if the check were dropped, this would
+    /// try to pair with the key as if it were a code.
+    #[tokio::test]
+    async fn an_enrollment_key_is_refused_by_name() {
+        let sdk = Sdk::open(config());
+        let error = sdk
+            .redeem("enr1_SECRET", None)
+            .await
+            .expect_err("an Enrollment Key is not redeemed");
+        let SdkError::NotRedeemable { what } = &error else {
+            panic!("the not-redeemable arm, not {error:?}");
+        };
+        assert!(what.contains("Enrollment Key"), "{what}");
+        assert!(what.contains("enrols"), "{what}");
+        assert!(matches!(error.outcome(), Outcome::Rejected { .. }));
+        // **And the secret is not in the message.** A failed paste is when a
+        // line gets copied into a bug report, and the thing that failed may
+        // still be live.
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+
+    /// **A ticket for another proxy is refused, naming both.** Redeeming sends
+    /// this Endpoint's token to whichever proxy is used, so the address is not
+    /// taken from the ticket — and the two authorities are what a caller needs
+    /// to decide whether to open a handle there instead.
+    #[tokio::test]
+    async fn a_ticket_for_another_proxy_is_refused_before_the_wire() {
+        let elsewhere = isekai_p2p::agent::ticket_transfer("other.example:6443", "tkt1_SECRET");
+        let sdk = Sdk::open(config());
+        let error = sdk
+            .redeem(&elsewhere, None)
+            .await
+            .expect_err("not this handle's proxy");
+        let SdkError::AnotherProxy { named, configured } = &error else {
+            panic!("the another-proxy arm, not {error:?}");
+        };
+        assert_eq!(named, "other.example:6443");
+        assert_eq!(configured, "link.example:6443");
+        assert!(matches!(error.outcome(), Outcome::Rejected { .. }));
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+
+    /// A string wearing the transfer prefix that does not decode is not a
+    /// ticket, and says which two shapes are expected.
+    #[tokio::test]
+    async fn a_transfer_that_does_not_decode_says_what_was_expected() {
+        let sdk = Sdk::open(config());
+        let error = sdk
+            .redeem("iskt1_not-base64!!", None)
+            .await
+            .expect_err("that is not a ticket");
+        let SdkError::NotRedeemable { what } = &error else {
+            panic!("the not-redeemable arm, not {error:?}");
+        };
+        assert!(what.contains("iskt1_"), "{what}");
+        assert!(what.contains("tkt1_"), "{what}");
+    }
+
+    /// **The host comparison is case-insensitive, and a bare ticket names no
+    /// proxy.** Checked on the decision rather than through `redeem`, because
+    /// the accepting cases go on to ask the proxy — which is the one thing
+    /// these tests cannot do.
+    #[test]
+    fn a_tickets_proxy_is_compared_the_way_host_names_are() {
+        let bare = ticket_to_redeem("tkt1_SECRET", "link.example:6443").expect("a bare ticket");
+        assert_eq!(bare, "tkt1_SECRET");
+
+        let shouting = isekai_p2p::agent::ticket_transfer("LINK.EXAMPLE:6443", "tkt1_SECRET");
+        let same =
+            ticket_to_redeem(&shouting, "link.example:6443").expect("the same host, said louder");
+        assert_eq!(same, "tkt1_SECRET");
+
+        let other = isekai_p2p::agent::ticket_transfer("other.example:6443", "tkt1_SECRET");
+        assert!(matches!(
+            ticket_to_redeem(&other, "link.example:6443"),
+            Err(SdkError::AnotherProxy { .. })
+        ));
     }
 
     /// **A credential that cannot speak for a person stops before the wire.**

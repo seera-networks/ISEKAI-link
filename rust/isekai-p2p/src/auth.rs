@@ -186,10 +186,7 @@ impl Credential {
                 registered,
                 attempted,
                 ..
-            } => {
-                registered.get().is_some()
-                    || attempted.load(std::sync::atomic::Ordering::Relaxed)
-            }
+            } => registered.get().is_some() || attempted.load(std::sync::atomic::Ordering::Relaxed),
             // Its own route out is `release_enrollment`, which gives the slot
             // back rather than revoking, and which tracks whose slot it is.
             Credential::Enrollment(_) => false,
@@ -218,6 +215,24 @@ impl Credential {
         match source {
             Some(source) => source.auth0_token().await.map(Some),
             None => Ok(Some(token.clone())),
+        }
+    }
+
+    /// The workload identity source this credential carries, if any.
+    ///
+    /// **Only an unattended credential has one.** The binding on an Enrollment
+    /// Key or a Provisioning Key is checked at every use, which is what stops a
+    /// leaked secret working once the job that owned the identity has ended —
+    /// so whatever presents one needs a source to mint from, per call and per
+    /// audience. A person signing in has no workload to prove.
+    ///
+    /// Sibling of [`Credential::current_auth0_token`]: both answer "what can
+    /// this configuration present", so that a caller does not have to match the
+    /// arms to find out.
+    pub fn assertion_source(&self) -> Option<&Arc<dyn AssertionSource>> {
+        match self {
+            Credential::Enrollment(enrollment) => enrollment.assertion.as_ref(),
+            Credential::Auth0 { .. } => None,
         }
     }
 }

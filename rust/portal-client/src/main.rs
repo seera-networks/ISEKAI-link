@@ -366,8 +366,7 @@ const DEFAULT_KEY: &str = "portal-client.pem";
 /// that sat through that would be a task nobody could tell from a hung one.
 const GRANT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The audience the **proxy** checks a binding assertion against (§8.13.4).
-const PROXY_AUDIENCE: &str = "isekai-proxy";
+use isekai_p2p::agent::PROXY_AUDIENCE;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
