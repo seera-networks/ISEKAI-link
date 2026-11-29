@@ -3,7 +3,7 @@
 - status: 設計（§9 Q1 の答え）。**判断は 17 すべて決定済み**（D17 = A: 面は
   セッションで止める）。§7 段 1 / 2a / 2b / 2b′ / 2c / 3a / 3b /
   **4a（`connect`）** 実装済み。残りは `listen()`・FFI の載せ替え・通知
-- version: 0.19
+- version: 0.20
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -986,6 +986,50 @@ refusal と読むと**持っているアクセスを諦める**ことになる�
 更新タスクはセッションが立ってから始まり、この呼び出しが提示するトークンは
 直前に発行したものである。読みは D15 どおり**ルートの隣**
 （`proxy::reading::PEER_CONNECT`）に置いた。
+
+**段 4a のレビューが正したもの（8 件）**:
+
+- **`Deadlines::connect` が誰にも読まれていなかった。** `redeem` は対応する数を
+  適用しているのに `session()` は適用せず、**計測済みの 60 秒を持つフィールドが
+  黙って無視**されていた。下に request timeout は無く、リレー脚の readiness は
+  無制限に待つ（`bind.rs` の `ready_rx.await`）ので、ストリームを受けて答えない
+  リレーに対して呼び出しがプロセスの寿命だけ開いたままになる。適用した
+  （D16 = A は「計測されていない数を発明しない」であって、計測済みの数を
+  捨てる話ではない）。
+- **connect 経路が `call` の規律を回避していた。** 401 の 1 回再試行と
+  キャッシュ無効化は `call` が持っているのに、`session()` は `control()` を
+  直接呼んで `Minted` を捨てていた —— ハンドルが取り直せるトークンについて
+  「資格情報を取り直せ」と答える形である。同じ 2 規則を connect にも適用した
+  （`forget_if_spent_by_connect` は**プロキシの腕だけ**を見る: リレー脚は
+  トークンを見せられていないし、使えない答えは通ったクライアントから来ている）。
+- **接続ごとに 2 本目の制御プレーン接続を開いていた。** `control()` が
+  キャッシュしたクライアントをトークンの読み取りにしか使わず、
+  `connect_with_grant_and_token` が内部で `MasqueH3Transport::connect` を
+  やり直していた。`connect_over` が private だったのが理由なので、
+  `InitiatorSession::connect_with_grant_over` を公開し、ハンドルの
+  クライアントをそのまま使う（PR 本文の「往復を増やさない」はトークンには
+  当たっていたが接続には当たっていなかった）。
+- **`relay_options` の落とし穴。** `RelayOptions` は `Default` を derive して
+  いて `unconnected: false` なので、`..Default::default()` で登録だけ渡すと
+  **移行が静かに不可能になる**（エラーは出ない）。アプリが実際に要るのは
+  registration なので、それだけの setter を足した。
+- **`Relay` 腕の読みが refusal も `Unreachable` にしている。** `open_connect_relay`
+  は `anyhow` を返すので、`relay-ticket-required`（`--relay-require-ticket` の
+  プロキシがチケット無しの脚を断る）、PoP 拒否、信用できない `masque_uri`、
+  ローカル bind 失敗が「届かなかった」と同じ形で来る。**`Malformed` を分けた
+  のと同じ理屈がここにも当たる**が、分けるには `open_connect_relay` を
+  型付きにする必要があり、それは独立した段である。doc に「この腕は区別できない
+  ので、`outcome()` で再試行を駆動する側は回数を縛る必要がある」と明記した。
+- **`#[error("{source}")]` ＋ `#[source]` は anyhow 下で 2 回出る**（#386 の罠）。
+  `transparent` にした。テストで 1 回だけ出ることを固定し、同時に
+  **`ProxyError::Transport` の原因は鎖から辿れない**（source として印されて
+  いない）ことも固定した —— 原因は `outcome()` 側にある。
+- **カメラ FFI の 1 箇所が鎖を落としていた**（`{e:#}` を型付きエラーに）。
+  camera-client の同型は直していたのに、こちらを見落としていた。
+- **存在しない slug を comment で名指ししていた**（`peer-listener-not-found`）。
+  この codebase が知っているのは `listener-not-found` で、それは public listener
+  のルートのもの。**別ルートのものを流用すると仮定するのは `gone_kinds` の doc が
+  戒めている推測**なので、名指しをやめた。
 
 **§3.6 の `paths()` / `observed()` について**: `observed()` に当たるものは
 セッションが既に持っている（`observed_address()`）。`paths()` は下に読み手が

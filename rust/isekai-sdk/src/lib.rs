@@ -749,6 +749,18 @@ impl Sdk {
         (Instant::now() < control.stale_at).then(|| control.client.clone())
     }
 
+    /// The same, for a connect's failure.
+    ///
+    /// **The proxy arm is the only one that says anything about the client.**
+    /// A relay leg that did not stand up says nothing about the control-plane
+    /// connection, and an answer with no relay edge came back over a client
+    /// that worked.
+    fn forget_if_spent_by_connect(&self, error: &ConnectError) {
+        if let ConnectError::Proxy { source } = error {
+            self.forget_if_spent(source);
+        }
+    }
+
     /// Drop the cached client if this answer says it is spent.
     fn forget_if_spent(&self, error: &ProxyError) {
         if spent(error) {
@@ -807,6 +819,14 @@ fn ticket_to_redeem(input: &str, configured: &str) -> Result<String, SdkError> {
 /// it would turn one refusal into a new tunnel per call.
 fn spent(error: &ProxyError) -> bool {
     matches!(error, ProxyError::Transport(_)) || token_refused(error)
+}
+
+/// Whether a connect failed because the proxy refused the Endpoint Token.
+///
+/// Only the proxy arm can: a relay leg that did not come up was never shown a
+/// token, and an unusable answer came back over one that was accepted.
+fn connect_token_refused(error: &ConnectError) -> bool {
+    matches!(error, ConnectError::Proxy { source } if token_refused(source))
 }
 
 /// Whether the proxy refused the Endpoint Token itself.
@@ -1464,11 +1484,29 @@ impl Connecting<'_> {
         self
     }
 
+    /// Open the leg on this msquic registration.
+    ///
+    /// **The one field an application usually needs**, and the reason it has a
+    /// setter of its own: binding lookup is per-registration, so a video
+    /// connection that has to share a binding with the leg must be on the same
+    /// one. Everything else about the leg is left as it was — in particular
+    /// `unconnected: true`, which migration depends on and which
+    /// `RelayOptions`' derived `Default` does *not* set. A caller that reached
+    /// for [`Connecting::relay_options`] with `..Default::default()` would
+    /// quietly lose migration; this is the path that cannot.
+    pub fn registration(mut self, registration: Arc<isekai_p2p::agent::Registration>) -> Self {
+        self.options.registration = Some(registration);
+        self
+    }
+
     /// How the relay connect leg is opened.
     ///
-    /// Replaces the whole set, including the `unconnected: true` this would
-    /// otherwise pass — a caller that wants its own registration and still
-    /// wants migration has to say both.
+    /// **Replaces the whole set**, including the `unconnected: true` this would
+    /// otherwise pass — and `RelayOptions`' derived `Default` leaves that
+    /// `false`, which makes migration impossible with nothing to see. Use
+    /// [`Connecting::registration`] for the usual case; reach for this only to
+    /// say something about the leg that has no setter of its own, and say
+    /// `unconnected` too.
     pub fn relay_options(mut self, options: RelayOptions) -> Self {
         self.options = options;
         self
@@ -1482,23 +1520,62 @@ impl Connecting<'_> {
     /// `isekai-p2p` because a capability is spent on one connect and is not
     /// something this handle holds.
     ///
-    /// No deadline is applied (D16 = A): a connect's wait is the FFIs' measured
-    /// 60 seconds, which belongs to the *stage that moves them*, and until then
-    /// a caller that needs one wraps this call.
+    /// **Bounded by [`Deadlines::connect`]**, the FFIs' measured sixty seconds
+    /// — nothing below has a request timeout, and the relay leg's readiness is
+    /// awaited without one (`bind.rs`), so a relay that accepts the stream and
+    /// never answers would otherwise hold this call open for as long as the
+    /// process lives.
+    ///
+    /// **Over the client this handle already holds**, so a connect opens
+    /// neither a second control-plane connection nor a second token. A `401` on
+    /// a cached token is retried once with a fresh one, for the reason every
+    /// other call on this handle does it: the caller cannot mint this handle's
+    /// token, so
+    /// reporting "get another credential" for one that is fine would be this
+    /// cache's bookkeeping leaking out as advice.
     pub async fn session(self) -> Result<InitiatorSession, SdkError> {
+        let within = self.sdk.deadlines.connect;
+        isekai_p2p::with_deadline(within, self.standing_up())
+            .await
+            .unwrap_or_else(|isekai_p2p::Waited(waited)| Err(SdkError::Deadline { waited }))
+    }
+
+    /// [`Connecting::session`] without its deadline.
+    async fn standing_up(self) -> Result<InitiatorSession, SdkError> {
+        let (proxy, minted) = self.sdk.control(&reading::PEER_CONNECT).await?;
+        let error = match self.stand_up(&proxy).await {
+            Ok(session) => return Ok(session),
+            Err(error) => error,
+        };
+        // The same two rules `Sdk::call` applies, against the same cache: a
+        // refused token is one this handle can replace, and a client whose
+        // request did not get out may be finished for good.
+        let worth_retrying = minted == Minted::No && connect_token_refused(&error);
+        self.sdk.forget_if_spent_by_connect(&error);
+        if !worth_retrying {
+            return Err(SdkError::Connect(error));
+        }
         let (proxy, _) = self.sdk.control(&reading::PEER_CONNECT).await?;
-        // The handle's own token, read off the client it is already set on, so
-        // a connect costs no extra issue.
-        let token = proxy.endpoint_token();
-        Ok(InitiatorSession::connect_with_grant_and_token(
+        self.stand_up(&proxy).await.map_err(|again| {
+            self.sdk.forget_if_spent_by_connect(&again);
+            SdkError::Connect(again)
+        })
+    }
+
+    /// One attempt, over a client the handle holds.
+    async fn stand_up(
+        &self,
+        proxy: &isekai_p2p::agent::ProxyClient<isekai_p2p::agent::MasqueH3Transport>,
+    ) -> Result<InitiatorSession, ConnectError> {
+        InitiatorSession::connect_with_grant_over(
             self.sdk.config(),
-            &token,
+            proxy,
             &self.listener_id,
             &self.candidates,
             self.local_bind,
-            self.options,
+            self.options.clone(),
         )
-        .await?)
+        .await
     }
 }
 
@@ -1908,6 +1985,56 @@ mod tests {
         assert_eq!(connecting.candidates.len(), 1);
         // Untouched by the two setters above.
         assert!(connecting.options.unconnected);
+    }
+
+    /// **The connect deadline is applied.** `Deadlines::connect` documents
+    /// itself as "reaching a peer, from the first request to a path that
+    /// carries traffic" and carries the FFIs' measured sixty seconds; nothing
+    /// below has a request timeout and the relay leg's readiness is awaited
+    /// without one, so a field that was read by nothing would have been a
+    /// promise this crate did not keep.
+    #[tokio::test]
+    async fn a_connect_is_bounded_by_the_handles_deadline() {
+        let sdk =
+            Sdk::open(config()).with_deadlines(Deadlines::default().with_connect(Duration::ZERO));
+        // `InitiatorSession` is not `Debug`, so the success side is matched
+        // rather than unwrapped.
+        let error = match sdk.connect("peer-listener-1").session().await {
+            Err(error) => error,
+            Ok(_) => panic!("no answer can have arrived in no time"),
+        };
+        assert!(
+            matches!(error, SdkError::Deadline { .. }),
+            "the deadline arm, not {error:?}"
+        );
+    }
+
+    /// **Only the proxy's answer says anything about the cached client.** A
+    /// relay leg that did not come up was never shown the token, and an answer
+    /// with no relay edge came back over a client that worked — throwing the
+    /// tunnel away over either would rebuild it for nothing.
+    #[test]
+    fn only_a_proxy_refusal_counts_against_the_cached_client() {
+        assert!(connect_token_refused(&ConnectError::from(
+            ProxyError::Problem {
+                status: 401,
+                problem: None,
+                retry_after: None,
+            }
+        )));
+        assert!(!connect_token_refused(&ConnectError::from(
+            ProxyError::Problem {
+                status: 403,
+                problem: None,
+                retry_after: None,
+            }
+        )));
+        assert!(!connect_token_refused(&ConnectError::Malformed {
+            explain: "no relay info".to_owned(),
+        }));
+        assert!(!connect_token_refused(&ConnectError::Relay {
+            explain: "the leg did not come up".to_owned(),
+        }));
     }
 
     /// **A connect failure keeps its own reading.** The three things that can

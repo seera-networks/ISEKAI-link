@@ -856,7 +856,12 @@ pub fn connect(
                 .await
             }
         })
-        .map_err(|e| ClientError::Connect(format!("{e:#}")))?;
+        // **Through `anyhow`, because the connect is typed now** (§7 stage 4).
+        // `{:#}` is `anyhow::Error`'s flag: on `ConnectError` it prints only
+        // the sentence that layer adds, so the Identity or dial reason under it
+        // — which is what the phone shows a person whose connect failed —
+        // arrives only this way.
+        .map_err(|e| ClientError::Connect(format!("{:#}", anyhow::Error::from(e))))?;
 
     // Who answered, against who was meant. The pin below proves the peer holds
     // the key its Endpoint signed for; this is what says that Endpoint is the

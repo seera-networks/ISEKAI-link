@@ -783,6 +783,38 @@ impl InitiatorSession {
         .await
     }
 
+    /// Connect on a Grant over a control-plane client the caller already has.
+    ///
+    /// **So that a second QUIC connection to the proxy is not opened.** Every
+    /// other entry here builds its own `MasqueH3Transport`; a caller holding
+    /// one — `isekai-sdk`'s handle caches exactly one, and `PeerDirectory`
+    /// holds one for the same reason — would otherwise pay a second handshake
+    /// per connect, which is the cost `camera-client`'s own comment names.
+    ///
+    /// The token is the one already set on `proxy`. Nothing renews it here: a
+    /// client that came from somewhere else may already have a renewal behind
+    /// it, and two would race over the same slot.
+    pub async fn connect_with_grant_over(
+        cfg: &P2pConfig,
+        proxy: &ProxyClient<MasqueH3Transport>,
+        listener_id: &str,
+        candidates: &[Candidate],
+        local_bind: SocketAddr,
+        opts: RelayOptions,
+    ) -> Result<Self, ConnectError> {
+        Self::connect_over(
+            cfg,
+            proxy,
+            None,
+            Authorization::Grant,
+            listener_id,
+            candidates,
+            local_bind,
+            opts,
+        )
+        .await
+    }
+
     /// What the two connect paths share. Only the authorization differs; the
     /// relay leg that follows does not care which one got it here.
     async fn connect_inner(
@@ -795,8 +827,7 @@ impl InitiatorSession {
         opts: RelayOptions,
     ) -> Result<Self, ConnectError> {
         let proxy = ProxyClient::new(
-            MasqueH3Transport::connect(&cfg.proxy_url)
-                .map_err(ConnectError::proxy_transport)?,
+            MasqueH3Transport::connect(&cfg.proxy_url).map_err(ConnectError::proxy_transport)?,
             cfg.key.clone(),
             endpoint_token,
         );
@@ -1079,14 +1110,11 @@ async fn attach(
                 .await?
         }
     };
-    let relay = connection
-        .relay
-        .as_ref()
-        .ok_or_else(|| {
-            ConnectError::malformed(
-                "connect response has no relay info; the proxy did not allocate a relay edge",
-            )
-        })?;
+    let relay = connection.relay.as_ref().ok_or_else(|| {
+        ConnectError::malformed(
+            "connect response has no relay info; the proxy did not allocate a relay edge",
+        )
+    })?;
     // **The ticket is what brings the leg into existence** (spec §8.14).
     // It rides along in the `connect` response, so no extra round trip.
     //

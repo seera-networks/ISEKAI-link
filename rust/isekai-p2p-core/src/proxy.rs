@@ -770,9 +770,11 @@ pub mod reading {
     /// the token this call presents was minted moments earlier, so nothing is
     /// replacing it mid-call.
     ///
-    /// The `404` is left plain: the listener that is not there would answer
-    /// `peer-listener-not-found`, which this does not name because the route
-    /// has not been observed sending it.
+    /// The `404` is left plain. The slug for a listener that is not there has
+    /// not been observed on *this* route, and it is not invented here: the one
+    /// this codebase knows, `listener-not-found`, belongs to the
+    /// public-listener route, and assuming the connect route reuses it is the
+    /// guess [`Reading::gone_kinds`] warns against.
     pub const PEER_CONNECT: Reading = PLAIN;
 
     /// [`super::ProxyClient::list_relays`] — `GET /v1/peer/relays`.

@@ -135,14 +135,14 @@ pub mod agent {
     pub use isekai_p2p_core::outcome::{Missing, Outcome, Reading, Unreachable};
     pub use isekai_p2p_core::proxy::{
         bound_to, pairing_code_from_input, pairing_code_in_uri, pairing_uri, proxy_authority,
-        ticket_is_for,
-        redact_secrets, secret_prefix, ticket_from_transfer, ticket_transfer, BindingView, Bound,
-        Candidate, CandidateType, Capability, CertBundle, ConnectionStateFilter, Grant,
-        ListenerConnections, ListenerEvent, Made, PairingCode, PeerConnection, ProvisioningBinding,
-        ProvisioningBounds, ProvisioningKey, ProvisioningKeyRecord, ProvisioningRedemption,
-        ReachableListener, RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds,
-        TicketListener, TicketRecord, TicketRedemption, TicketTransfer, ENROLLMENT_KEY_PREFIX,
-        PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
+        redact_secrets, secret_prefix, ticket_from_transfer, ticket_is_for, ticket_transfer,
+        BindingView, Bound, Candidate, CandidateType, Capability, CertBundle,
+        ConnectionStateFilter, Grant, ListenerConnections, ListenerEvent, Made, PairingCode,
+        PeerConnection, ProvisioningBinding, ProvisioningBounds, ProvisioningKey,
+        ProvisioningKeyRecord, ProvisioningRedemption, ReachableListener, RedeemedProvisioningKey,
+        RedeemedTicket, Ticket, TicketBounds, TicketListener, TicketRecord, TicketRedemption,
+        TicketTransfer, ENROLLMENT_KEY_PREFIX, PROVISIONING_KEY_PREFIX, TICKET_PREFIX,
+        TICKET_TRANSFER_PREFIX,
     };
     // `Problem` among them: it is the type of a field of `ProxyError::Problem`,
     // a public variant, and without it no caller outside this crate can name
@@ -179,4 +179,8 @@ pub mod agent {
     pub use isekai_p2p_core::transport::{
         drain_msquic, shutdown_msquic, Binding as SocketBinding, MasqueH3Transport,
     };
+    // **`RelayOptions::registration` holds one**, so a caller outside this
+    // crate cannot say which registration to use without being able to name
+    // the type — the same third-step reasoning the re-exports above give.
+    pub use msquic_async::Registration;
 }

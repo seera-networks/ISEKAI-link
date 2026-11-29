@@ -31,10 +31,16 @@ pub enum ConnectError {
     Token(#[from] crate::TokenError),
 
     /// The control plane refused the connect, or could not be reached.
-    #[error("{source}")]
+    ///
+    /// **Transparent, like `Token`.** This arm adds no sentence of its own, so
+    /// it must not add a line to the chain either: `#[error("{source}")]` with
+    /// a `#[source]` beside it prints the same words twice under `anyhow` —
+    /// measured as `transport error: dialling: transport error: dialling`, the
+    /// hazard #386 named and `SdkError` documents.
+    #[error(transparent)]
     Proxy {
         /// What the proxy said.
-        #[source]
+        #[from]
         source: ProxyError,
     },
 
@@ -56,6 +62,18 @@ pub enum ConnectError {
     /// `anyhow::Error` and this crate does not re-type the datapath, so the
     /// chain is formatted in when the failure is built — the same thing
     /// `Outcome::of_proxy` does with a transport cause.
+    ///
+    /// **And that is why its reading is `Unreachable` for things that are not
+    /// unreachable.** The leg is also refused for settled reasons — a proxy
+    /// with `--relay-require-ticket` on answers `relay-ticket-required` when
+    /// the connect carried no ticket (`bind::ticket_header`), a PoP can be
+    /// rejected, a `masque_uri` can fail `check_relay_uri`, and the local
+    /// `UdpSocket::bind` can fail — and none of those is told apart from a
+    /// relay that did not answer, because they all arrive as one
+    /// `anyhow::Error`. A caller driving retries off [`ConnectError::outcome`]
+    /// has to bound them rather than trust this arm to stop it. Typing
+    /// `open_connect_relay` is what would fix it, and that is a stage of its
+    /// own (`p2p_sdk_design.md` §3.16).
     #[error("{explain}")]
     Relay {
         /// What was being attempted, and what the attempt said.
@@ -114,12 +132,6 @@ impl ConnectError {
     }
 }
 
-impl From<ProxyError> for ConnectError {
-    fn from(source: ProxyError) -> Self {
-        ConnectError::Proxy { source }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +173,32 @@ mod tests {
             matches!(error.outcome(), Outcome::Malformed { .. }),
             "{error}"
         );
+    }
+
+    /// **And the proxy arm prints its words once.** `#[error(transparent)]`
+    /// delegates both `Display` and `source`, so a report through `anyhow` does
+    /// not repeat the sentence — the thing `#[error("{source}")]` with a
+    /// `#[source]` beside it does, and which #386 measured.
+    #[test]
+    fn a_proxy_failure_is_reported_once() {
+        let error = ConnectError::from(ProxyError::Transport(
+            anyhow::anyhow!("connection refused").context("dialling"),
+        ));
+        let outcome = error.outcome();
+        let reported = format!("{:#}", anyhow::Error::from(error));
+        assert_eq!(reported.matches("dialling").count(), 1, "{reported}");
+
+        // **And the cause is in the outcome, not in the report.**
+        // `ProxyError::Transport` holds its `anyhow::Error` without marking it
+        // a source, so nothing downstream can walk into it — which is why
+        // `Outcome::of_proxy` formats the whole chain into `explain` itself.
+        // The same split `isekai-sdk`'s own tests pin one layer up.
+        match outcome {
+            Outcome::Unreachable(isekai_p2p_core::outcome::Unreachable::Transport { explain }) => {
+                assert!(explain.contains("connection refused"), "{explain}");
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A relay leg that did not come up is the network, and carries its chain.
