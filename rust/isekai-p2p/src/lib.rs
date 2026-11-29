@@ -20,6 +20,8 @@
 pub mod auth;
 pub mod auth0;
 pub mod config;
+/// Why a session did not come up (§7 stage 4).
+pub mod connect;
 /// Reading and retiring the Endpoints an account owns (§8.1.3 / §8.1.4 / §8.7).
 pub mod endpoints;
 /// Managing Enrollment Keys from the owner's side (§8.8.2 / §8.8.9).
@@ -48,6 +50,7 @@ pub use config::{
 };
 // **The failure of the first call every session makes**, so it is nameable
 // beside the call itself rather than two modules down.
+pub use connect::ConnectError;
 pub use token::TokenError;
 
 /// Give one call a deadline.

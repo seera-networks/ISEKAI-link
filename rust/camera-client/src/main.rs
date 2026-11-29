@@ -326,11 +326,16 @@ impl MyApp {
                 // QUIC connection to the proxy. The lock is held only for as
                 // long as the connect takes to set up.
                 let mut slot = plane.lock().await;
+                // **Both arms answer in `anyhow`**, because the two halves
+                // fail differently now: opening the control plane is still
+                // `anyhow`, and the connect itself answers `ConnectError`
+                // (§7 stage 4). The status line below prints the chain either
+                // way, which is all this caller does with it.
                 match control_plane(&mut slot, &cfg).await {
-                    Ok(dir) => {
-                        dir.connect(&cfg, &listener_id, &[], local_bind, relay_options)
-                            .await
-                    }
+                    Ok(dir) => dir
+                        .connect(&cfg, &listener_id, &[], local_bind, relay_options)
+                        .await
+                        .map_err(anyhow::Error::from),
                     Err(e) => Err(e),
                 }
             } else {
@@ -343,6 +348,7 @@ impl MyApp {
                     relay_options,
                 )
                 .await
+                .map_err(anyhow::Error::from)
             };
             let session = match connect {
                 Ok(session) => session,

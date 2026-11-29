@@ -23,6 +23,7 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{issue_endpoint_token, spawn_token_renewal, P2pConfig, TokenRenewal};
+use crate::connect::ConnectError;
 use crate::relay_lease::RelayLegLease;
 
 /// An initiator-side P2P session. Holds a relay connect leg open until dropped
@@ -618,7 +619,7 @@ impl PeerDirectory {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<InitiatorSession> {
+    ) -> Result<InitiatorSession, ConnectError> {
         InitiatorSession::connect_over(
             cfg,
             &self.proxy,
@@ -645,7 +646,7 @@ impl InitiatorSession {
         listener_id: &str,
         candidates: &[Candidate],
         local_bind: SocketAddr,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConnectError> {
         let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
         Self::connect_with_token(
             cfg,
@@ -672,7 +673,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConnectError> {
         let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
         Self::connect_with_token_and_options(
             cfg,
@@ -697,7 +698,7 @@ impl InitiatorSession {
         listener_id: &str,
         candidates: &[Candidate],
         local_bind: SocketAddr,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConnectError> {
         Self::connect_with_token_and_options(
             cfg,
             endpoint_token,
@@ -720,7 +721,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConnectError> {
         Self::connect_inner(
             cfg,
             endpoint_token,
@@ -746,7 +747,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConnectError> {
         let token = issue_endpoint_token(cfg).await?;
         Self::connect_with_grant_and_token(
             cfg,
@@ -769,7 +770,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConnectError> {
         Self::connect_inner(
             cfg,
             endpoint_token,
@@ -792,9 +793,10 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConnectError> {
         let proxy = ProxyClient::new(
-            MasqueH3Transport::connect(&cfg.proxy_url)?,
+            MasqueH3Transport::connect(&cfg.proxy_url)
+                .map_err(ConnectError::proxy_transport)?,
             cfg.key.clone(),
             endpoint_token,
         );
@@ -828,7 +830,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, ConnectError> {
         // Read before `auth` is spent on the first attach. What survives it is
         // only the *kind*: a capability cannot be used twice, so keeping the
         // string would make this look like something it is not.
@@ -1036,7 +1038,7 @@ async fn attach(
     local_bind: SocketAddr,
     opts: RelayOptions,
     ended: &CancellationToken,
-) -> anyhow::Result<Attachment> {
+) -> Result<Attachment, ConnectError> {
     // **Measured here, in front of the request that decides**
     // (the relay proximity plan §4). The relay is chosen once, during
     // this `connect`, and the target is not present for it — so an
@@ -1080,7 +1082,11 @@ async fn attach(
     let relay = connection
         .relay
         .as_ref()
-        .context("connect response has no relay info; the proxy did not allocate a relay edge")?;
+        .ok_or_else(|| {
+            ConnectError::malformed(
+                "connect response has no relay info; the proxy did not allocate a relay edge",
+            )
+        })?;
     // **The ticket is what brings the leg into existence** (spec §8.14).
     // It rides along in the `connect` response, so no extra round trip.
     //
@@ -1110,7 +1116,8 @@ async fn attach(
         // the right answer when the two have nothing in common (plan Q5).
         family,
     )
-    .await?;
+    .await
+    .map_err(|e| ConnectError::relay("open the connect relay leg", e))?;
     let lease = ConnectionLease::spawn(
         proxy.clone(),
         &connection,
@@ -1411,6 +1418,11 @@ async fn stand_up_again(
         match made {
             Ok(attachment) => return Some(attachment),
             Err(e) => {
+                // **Through `anyhow`, because `ConnectError` is typed.**
+                // `{:#}` is `anyhow::Error`'s flag: on the typed error it
+                // prints only the sentence that layer adds, and what a reader
+                // of this line needs is the cause under it.
+                let e = anyhow::Error::from(e);
                 tracing::debug!(
                     attempt = attempt + 1,
                     of = REATTACH_ATTEMPTS,
