@@ -2,8 +2,8 @@
 
 - status: 設計（§9 Q1 の答え）。**判断は 17 すべて決定済み**。§7 段 1 / 2a /
   2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / **5b（カメラ FFI の D6）**
-  実装済み。残りは**段 6（通知）のみ**
-- version: 0.26
+  実装済み。残りは**段 6b（path / rtt、§3.20）のみ**
+- version: 0.27
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1173,6 +1173,31 @@ A を選べなかった理由はそこにある —— 転送リンクは秘密�
 「送る前に断る」能力**を一緒に消しうる。寄せた先が広い入口なら、
 **同じ判断を引き換えずに問える関数**を一緒に出す。
 
+### 3.20 段 6a — push に替えると、ポーリングに無かった競合が出る
+
+**ポーリングには無く、push にはある競合が 1 つある。** 終了を報告する背景
+タスクは `connect` が返る**直前**に spawn されるので、既に死んでいた
+セッションは「Kotlin が session を受け取る行」より先に `ENDED` を出せる。
+`session` を見て判断する collector はそれを「どのセッションの話か分からない」
+として捨て、**唯一の通知が消える** —— 4 秒ポーリングならその後で気づいていた。
+
+直し方は「試行に番号を振る」こと。collector は受けた `ENDED` の番号を
+（採用済みかどうかに関わらず）記録し、`connectSession` は session を採用した
+**直後に自分の番号が記録されているかを見る**。どちらも main dispatcher の上で
+走るので、半端に書かれた値を読むことはない。番号自体は「再ダイヤルが前の
+セッションの報告と重なる」ための識別でもある（古い `ENDED` が新しい
+セッションを消さない）。
+
+**`is_closed()` は残した。** 「誰も聞いていない間に終わったか」はポーリングに
+しか答えられない —— バックグラウンドから戻ってきたアプリが持っているのは
+「自分が作ったのではないセッション」である。コールバックが置き換えたのは
+4 秒ごとの tick で、ポーリングという道具ではない。
+
+**状態は 4 つにした。** camera の `ConnectionState` は 5 つで、`Connected` と
+`Streaming` の間に「接続はあるが映像はまだ」がある。forward にその隙間は無い
+（ポートは bound か否か）。代わりに camera の `Closed` / `Failed` が引かない
+線を引いた —— **誰が終わらせたか**。アプリの再接続判断が訊くのはそれである。
+
 ### 3.19 段 5b — 固定値は、間違ったプラットフォームを名乗っていた
 
 **`"ios-camera-client"` は Android のカメラアプリの登録名でもあった。** この
@@ -1238,6 +1263,16 @@ Kotlin と Swift に実装がある。`portal-client-ffi` は `is_closed()` の�
 
 A の形は `SessionObserver { on_state, on_path, on_rtt }` で、
 `on_frame` は camera 固有なので SDK の面ではなく camera 側の拡張に残す。
+
+**6a / 6b に割った**（D18）。`on_state` は FFI の背景タスクが既に知っている
+（「どちらの理由で終わったか」を select の腕が持っている）ので、すぐ出せる。
+`on_path` / `on_rtt` の出所は `portal_core::path::keep_on_the_best_path` で、
+**そこは `tracing` にしか報告していない** —— 送り先が無い。camera 側には
+先例があり（`camera_core` の `Option<mpsc::Sender<PathEvent>>`、既定 None で
+`tracing` は常に出す）、それを `portal-core` に持ち込むのが 6b である。
+**先に 6a を出す理由**: アプリが 4 秒ポーリングを捨てられるのは `on_state`
+だけで足り、6b はそれに methods を足す変更になる（両アプリがこのリポジトリ内
+なので、record のフィールド追加と同じ代償である）。
 
 ### 4.3 semver と層（Q6）— D2 = B で決着
 
@@ -1425,7 +1460,12 @@ Q5（通知）と Q7（FFI 統合）は §4.2 / §4.4 に答えがあり、`Fram
    `Cargo.lock` を持つ（`rust/Cargo.toml` がその理由を書いている: 古いままだと
    タグを切った後に `cargo build --locked` が落ちる —— 0.7.0 がそれで FFI を
    壊して出た）。facade を向け直す**同じ段でロックを作り直す**。
-6. **通知を `portal-client-ffi` に広げる**（§4.2）。`FrameSink` の一般化。
+6a. **通知を `portal-client-ffi` に広げる**（実装済み。§4.2 / §3.20）。
+   `SessionObserver { on_state }` と 4 状態。Kotlin の 4 秒ポーリングは
+   push に替わった（`is_closed()` は別の問いに答えるので残る）。
+6b. **`on_path` / `on_rtt`** — 出所は `portal_core::path` で、そこは `tracing`
+   にしか報告していない。camera の `Option<mpsc::Sender<PathEvent>>` を先例と
+   して持ち込む。
 7. **`Reading` 揃え**（D5）。先に 3 ルートの `409` の到達可能性を確かめる。
    揃った分だけ面に出し、残りは差を文書化する。
 

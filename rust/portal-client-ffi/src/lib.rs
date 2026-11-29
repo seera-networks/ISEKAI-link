@@ -209,6 +209,71 @@ fn protocols_of(config: &PortalConfig) -> Vec<String> {
         .collect()
 }
 
+/// Where a session is in its life.
+///
+/// **Four states, not the camera's five.** `isekai-client-ffi`'s
+/// `ConnectionState` has `Streaming` between `Connected` and the end, because
+/// its connection being up and *video arriving* are different moments. A
+/// forward has no such gap: the port is bound or it is not. What it has
+/// instead is a distinction the camera's `Closed`/`Failed` pair does not
+/// draw — **who ended it** — because that is the question the app's reconnect
+/// logic asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SessionState {
+    /// Opening the proxy connection and reaching the peer. Reported before
+    /// [`connect`] returns, so a caller that wants to show a wait which can
+    /// last `APP_CONNECT_DEADLINE` has something to show it from -- the
+    /// Android app does not, because the call site it blocks in already
+    /// knows.
+    Connecting,
+    /// The local port is bound and traffic can flow. The detail is the port,
+    /// which is also [`PortalSession::local_port`].
+    Forwarding,
+    /// The app asked for it to end — [`PortalSession::disconnect`], or the
+    /// handle going away.
+    Closed,
+    /// It ended on its own, and the detail says which way: a Grant that was
+    /// revoked, or the peer connection going (an idle timeout, a relay leg
+    /// the proxy moved elsewhere, a direct path that stalled with no relay
+    /// left behind it).
+    ///
+    /// **This is the one worth having a callback for.** Everything else the
+    /// app already knows, because it asked for it.
+    Ended,
+}
+
+/// What a session tells the app without being asked.
+///
+/// **The precedent is `isekai-client-ffi`'s `FrameSink`**, which has passed
+/// state, paths, round trips and log lines across this boundary since before
+/// this crate had any callback at all (`docs/p2p_sdk_design.md` §4.2). This is
+/// the half of it a forward has: `on_frame` is the camera's own, and paths and
+/// round trips are stage 6b, because the loop that knows them
+/// (`portal_core::path::keep_on_the_best_path`) reports to `tracing` and has
+/// nowhere to send them yet.
+///
+/// **Called from whichever thread the event happened on.** `Connecting` and
+/// `Forwarding` arrive on the thread that called [`connect`], before it
+/// returns; the terminal state arrives on one of the session's own. Do not
+/// block in here, and do not assume a main thread.
+#[uniffi::export(callback_interface)]
+pub trait SessionObserver: Send + Sync {
+    /// A state transition, with the detail that state documents.
+    fn on_state(&self, state: SessionState, detail: String);
+}
+
+/// Report to an observer that may not be there.
+///
+/// `None` is the shape this crate had before the callback existed, and the
+/// polling it was built on (`PortalSession::is_closed`) still works — so a
+/// caller that has not been updated loses nothing by passing it.
+fn tell(observer: &Option<Arc<dyn SessionObserver>>, state: SessionState, detail: String) {
+    tracing::info!(?state, %detail, "session state");
+    if let Some(observer) = observer {
+        observer.on_state(state, detail);
+    }
+}
+
 /// Whether the narrowing this config asks for can include the protocol it
 /// connects on.
 ///
@@ -483,10 +548,12 @@ impl PortalSession {
     /// right up until then, including for a session an explicit
     /// [`Self::disconnect`] is in the middle of tearing down.
     ///
-    /// A plain poll rather than something the app awaits: this crate has no
-    /// event-callback story to Kotlin yet, and a session dying is not urgent
-    /// enough to build one for when Android already has to poll the network
-    /// state through `ConnectivityManager` for the same "reconnect" decision.
+    /// **Nothing in this repository calls this any more**, and it stays
+    /// anyway: `observer` is optional, and for a caller that passes `None`
+    /// this is the only way to notice an end. The Android app has stopped —
+    /// its 4-second tick is a callback now — so the honest status of this
+    /// method is "the answer for a caller that is not listening", not
+    /// "deprecated".
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
     }
@@ -531,6 +598,12 @@ impl Drop for PortalSession {
 /// last time," and guessing wrong risks the 409 `pair_with_code` already
 /// avoids by registering at most once.
 ///
+/// `observer`: told `Connecting` before this call blocks, `Forwarding` once
+/// the port is bound, and then exactly one terminal state — see
+/// [`SessionObserver`] for which thread each arrives on. `None` keeps the
+/// behaviour this function had, where [`PortalSession::is_closed`] is the
+/// only way to notice an end.
+///
 /// `refresh_token`/`access_token_expires_at_unix`: when present, wired into a
 /// `RefreshingAuth0Token` so the session's periodic Endpoint Token renewals
 /// (every few minutes, for as long as the session runs) keep working past
@@ -546,6 +619,7 @@ pub fn connect(
     endpoint_key_pem: String,
     refresh_token: Option<String>,
     access_token_expires_at_unix: u64,
+    observer: Option<Box<dyn SessionObserver>>,
 ) -> Result<Arc<PortalSession>, PortalError> {
     let key = EndpointKey::from_pkcs8_pem(&endpoint_key_pem)
         .map_err(|e| PortalError::InvalidKey(e.to_string()))?;
@@ -579,10 +653,13 @@ pub fn connect(
     let peer = (!config.expected_endpoint.is_empty()).then_some(config.expected_endpoint.clone());
 
     let (closed_tx, closed_rx) = watch::channel(false);
+    let observer: Option<Arc<dyn SessionObserver>> = observer.map(Arc::from);
 
     let local_port = runtime.block_on({
         let shutdown = shutdown.clone();
+        let observer = observer.clone();
         async move {
+            tell(&observer, SessionState::Connecting, String::new());
             let connected = tokio::time::timeout(
                 APP_CONNECT_DEADLINE,
                 session_connect(
@@ -613,6 +690,12 @@ pub fn connect(
             // `keep_on_the_best_path` is also what moves the forward onto a
             // direct path once one validates; it returns when the connection
             // is no longer usable, which doubles as the "peer gone" signal.
+            tell(
+                &observer,
+                SessionState::Forwarding,
+                bound.port().to_string(),
+            );
+
             let ended = connected.session.ended();
             // Where the relay leg is as it moves, so the path watcher neither
             // falls back to a relay that has gone nor misses its replacement.
@@ -620,15 +703,30 @@ pub fn connect(
             let peer_conn = connected.peer.connection().clone();
             let watch_shutdown = shutdown.clone();
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = watch_shutdown.cancelled() => {}
+                // **Told here, not after `close()`.** The whole point of the
+                // callback is that the app stops waiting out a poll interval
+                // to learn this, and the teardown below takes its own time
+                // (the proxy report, msquic's drain). `closed` still flips
+                // after the real close, because `close_and_wait` is waiting
+                // for the teardown rather than for the news.
+                let ending = tokio::select! {
+                    _ = watch_shutdown.cancelled() => (SessionState::Closed, String::new()),
                     _ = ended.cancelled() => {
                         tracing::warn!("the session ended; the forward is going with it");
+                        (
+                            SessionState::Ended,
+                            "the session was withdrawn -- the Grant behind it is gone".to_owned(),
+                        )
                     }
                     _ = portal_core::path::keep_on_the_best_path(peer_conn, watch_shutdown.clone(), relay_leg) => {
                         tracing::warn!("the peer connection closed; the forward is going with it");
+                        (
+                            SessionState::Ended,
+                            "the connection to the peer closed".to_owned(),
+                        )
                     }
-                }
+                };
+                tell(&observer, ending.0, ending.1);
                 watch_shutdown.cancel();
                 connected.close().await;
                 // Told *after* close() returns, not before -- close_and_wait
@@ -728,6 +826,37 @@ mod tests {
         assert!(said.contains("ssh"), "{said}");
         assert!(said.contains("portal"), "{said}");
         assert!(said.contains("Nothing was sent"), "{said}");
+    }
+
+    /// An observer is optional, and the two cases have to behave the same
+    /// apart from the telling: a caller that passes `None` keeps the old
+    /// `is_closed`-only shape, and one that passes an observer gets the state
+    /// *and* its detail -- which is the half a poll cannot carry.
+    #[test]
+    fn an_observer_is_told_what_happened_and_none_is_not_an_error() {
+        #[derive(Default)]
+        struct Recording(Mutex<Vec<(SessionState, String)>>);
+        impl SessionObserver for Recording {
+            fn on_state(&self, state: SessionState, detail: String) {
+                self.0.lock().expect("not poisoned").push((state, detail));
+            }
+        }
+
+        tell(&None, SessionState::Ended, "nobody hears this".to_owned());
+
+        let recording = Arc::new(Recording::default());
+        let observer: Option<Arc<dyn SessionObserver>> = Some(recording.clone());
+        tell(&observer, SessionState::Connecting, String::new());
+        tell(&observer, SessionState::Forwarding, "8080".to_owned());
+        tell(&observer, SessionState::Ended, "the peer went".to_owned());
+        assert_eq!(
+            *recording.0.lock().expect("not poisoned"),
+            vec![
+                (SessionState::Connecting, String::new()),
+                (SessionState::Forwarding, "8080".to_owned()),
+                (SessionState::Ended, "the peer went".to_owned()),
+            ],
+        );
     }
 
     /// A Ticket pasted into the code field used to be refused with nothing
