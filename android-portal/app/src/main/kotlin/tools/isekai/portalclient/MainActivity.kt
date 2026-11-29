@@ -36,6 +36,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.portal_client_ffi.PortalConfig
+import uniffi.portal_client_ffi.PathStatus
 import uniffi.portal_client_ffi.PortalSession
 import uniffi.portal_client_ffi.SessionObserver
 import uniffi.portal_client_ffi.SessionState
@@ -83,14 +84,40 @@ private enum class Backend(val label: String, val service: String, val model: St
 }
 
 /**
- * One state transition from a session, and which connect attempt it came from.
+ * Something a session said, and which connect attempt it came from.
  *
  * **The id is not decoration.** A callback belongs to the attempt that
  * installed it, and attempts overlap: a redial can be in flight while the
  * session it is replacing is still reporting. Without the id, an `ENDED` from
- * the old one would clear the new one.
+ * the old one would clear the new one -- and a route from the old one would
+ * describe the new one's.
  */
-private data class SessionEvent(val attempt: Long, val state: SessionState, val detail: String)
+private sealed interface SessionNews {
+    val attempt: Long
+
+    data class State(
+        override val attempt: Long,
+        val state: SessionState,
+        val detail: String,
+    ) : SessionNews
+
+    data class Route(override val attempt: Long, val status: PathStatus) : SessionNews
+
+    data class Rtt(override val attempt: Long, val millis: Double) : SessionNews
+}
+
+/** "relay" or "direct", and the round trip once there is one. */
+private fun routeLine(route: PathStatus?, rttMs: Double?): String? {
+    val where = when {
+        route == null -> return null
+        route.onRelay -> if (route.relay == null) "no route" else "relay"
+        else -> "direct"
+    }
+    // **Said even without a number.** The route is the part a person can act
+    // on (a direct path means the relay is out of the way); the round trip is
+    // sampled every few seconds, so it arrives after the route does.
+    return if (rttMs == null) where else "$where -- ${rttMs.toInt()} ms"
+}
 
 /**
  * The least time to wait before redialing a session that barely lived.
@@ -300,7 +327,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
      * `isClosed()` poll -- which could only say *that* a session ended,
      * never which way.
      */
-    val sessionEvents = remember { Channel<SessionEvent>(Channel.UNLIMITED) }
+    val sessionEvents = remember { Channel<SessionNews>(Channel.UNLIMITED) }
     /** Numbers the connect attempts, so an event can name the one it is from. */
     val attempts = remember { java.util.concurrent.atomic.AtomicLong(0) }
     /** The attempt whose session is the one on screen. */
@@ -313,6 +340,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
      * before trying again.
      */
     var flapped by remember { mutableStateOf(false) }
+    /** Which paths the live session has, and the round trip of the one in use. */
+    var route by remember { mutableStateOf<PathStatus?>(null) }
+    var rttMs by remember { mutableStateOf<Double?>(null) }
     /**
      * The last attempt reported ended, whether or not its session was adopted
      * by then.
@@ -423,7 +453,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     // core.
                     observer = object : SessionObserver {
                         override fun onState(state: SessionState, detail: String) {
-                            sessionEvents.trySend(SessionEvent(attempt, state, detail))
+                            sessionEvents.trySend(SessionNews.State(attempt, state, detail))
+                        }
+
+                        override fun onPath(status: PathStatus) {
+                            sessionEvents.trySend(SessionNews.Route(attempt, status))
+                        }
+
+                        override fun onRtt(rttMs: Double) {
+                            sessionEvents.trySend(SessionNews.Rtt(attempt, rttMs))
                         }
                     },
                 )
@@ -459,6 +497,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             session = s
             liveAttempt = attempt
             adoptedAt = SystemClock.elapsedRealtime()
+            // Whatever the last session's route was, it is not this one's.
+            route = null
+            rttMs = null
             localPort = s.localPort().toInt()
             statusIsError = false
             status = "Connected -- forwarding to \"${backend.service}\" on 127.0.0.1:${localPort}"
@@ -637,8 +678,20 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // not polled: `LaunchedEffect(Unit)` because the channel outlives any one
     // session, and the attempt id is what tells them apart.
     LaunchedEffect(Unit) {
-        for (event in sessionEvents) {
-            // `ENDED` is the only one this app has nothing else to learn it
+        for (news in sessionEvents) {
+            // The route and the numbers are only about the session on screen.
+            // An attempt that was never adopted, or one already replaced, has
+            // nothing to describe.
+            if (news is SessionNews.Route) {
+                if (news.attempt == liveAttempt) route = news.status
+                continue
+            }
+            if (news is SessionNews.Rtt) {
+                if (news.attempt == liveAttempt) rttMs = news.millis
+                continue
+            }
+            val event = news as SessionNews.State
+            // `ENDED` is the only state this app has nothing else to learn it
             // from. `CONNECTING` and `FORWARDING` happen inside the
             // `portalConnect` call it is blocked on, and `CLOSED` is the
             // answer to Disconnect, which it asked for -- a UI that wanted a
@@ -666,6 +719,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 val ending = session
                 session = null
                 localPort = null
+                route = null
+                rttMs = null
                 flapped = SystemClock.elapsedRealtime() - adoptedAt < REDIAL_FLOOR_MS
                 // **Dropping it is not free any more.** `ENDED` is reported
                 // before the teardown, so this handle is still mid-close:
@@ -952,6 +1007,17 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 status,
                 style = MaterialTheme.typography.bodySmall,
                 color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        // **Only while something is forwarding.** A route with no session is
+        // either stale or about to be, and a line that lingers after the
+        // tunnel is gone is worse than no line.
+        routeLine(route, rttMs)?.takeIf { session != null }?.let {
+            Text(
+                it,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

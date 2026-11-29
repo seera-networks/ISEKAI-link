@@ -242,6 +242,57 @@ pub enum SessionState {
     Ended,
 }
 
+/// One end of one path, as text because an address is for showing.
+///
+/// The same record `isekai-client-ffi` has, and for the same reason: a phone
+/// has no other way to see which route it is on.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PathInfo {
+    pub local: String,
+    pub remote: String,
+}
+
+impl PathInfo {
+    fn new((local, remote): (SocketAddr, SocketAddr)) -> Self {
+        Self {
+            local: local.to_string(),
+            remote: remote.to_string(),
+        }
+    }
+}
+
+/// Which route the forward is on, and which ones it could move to.
+///
+/// **`on_relay` says where the traffic is, not what exists.** A direct path
+/// that has validated is held open and kept warm whether or not it is
+/// carrying anything, which is what makes moving onto it instant.
+///
+/// `relay` is `None` for a connection whose relay leg has gone with nothing in
+/// its place -- **not the same as being on a direct path**, and the difference
+/// is the one `portal_core::path` exists to keep: there is nothing left to
+/// fall back to.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PathStatus {
+    /// The relay path, while it can still be fallen back to.
+    pub relay: Option<PathInfo>,
+    /// Every direct path that has validated. More than one is possible; the
+    /// camera's equivalent says `Option` because its loop only ever keeps the
+    /// latest.
+    pub direct: Vec<PathInfo>,
+    /// Whether the relay is carrying traffic right now.
+    pub on_relay: bool,
+}
+
+impl From<portal_core::path::PathSnapshot> for PathStatus {
+    fn from(snapshot: portal_core::path::PathSnapshot) -> Self {
+        Self {
+            relay: snapshot.relay.map(PathInfo::new),
+            direct: snapshot.direct.into_iter().map(PathInfo::new).collect(),
+            on_relay: snapshot.carrying.is_none(),
+        }
+    }
+}
+
 /// What a session tells the app without being asked.
 ///
 /// **The precedent is `isekai-client-ffi`'s `FrameSink`**, which has passed
@@ -267,6 +318,21 @@ pub enum SessionState {
 pub trait SessionObserver: Send + Sync {
     /// A state transition, with the detail that state documents.
     fn on_state(&self, state: SessionState, detail: String);
+    /// The route changed: a direct path validated, the traffic moved, or the
+    /// relay leg did.
+    ///
+    /// **Only on a change.** The loop that knows this republishes nothing, so
+    /// a session that sits on one path reports once.
+    fn on_path(&self, status: PathStatus);
+    /// A round trip of the path **carrying traffic**, in milliseconds, about
+    /// once every few seconds.
+    ///
+    /// Not the best path's: a direct path held as backup has a round trip
+    /// too, and reporting that would say the forward is faster than it is.
+    /// A sample the loop cannot attribute to a path is not reported at all,
+    /// so the last number can outlive the certainty behind it — the same
+    /// property `isekai-client-ffi`'s `on_rtt` has.
+    fn on_rtt(&self, rtt_ms: f64);
 }
 
 /// Report to an observer that may not be there.
@@ -662,6 +728,23 @@ pub fn connect(
 
     let (closed_tx, closed_rx) = watch::channel(false);
     let observer: Option<Arc<dyn SessionObserver>> = observer.map(Arc::from);
+    // **Built only when somebody is listening.** `PathReports::default()` is
+    // what the CLIs pass, and it makes the loop publish nothing at all rather
+    // than into a channel nobody reads.
+    let (reports, routes) = match &observer {
+        None => (portal_core::path::PathReports::default(), None),
+        Some(_) => {
+            let (paths_tx, paths_rx) = watch::channel(Default::default());
+            let (rtt_tx, rtt_rx) = watch::channel(None);
+            (
+                portal_core::path::PathReports {
+                    paths: Some(paths_tx),
+                    rtt: Some(rtt_tx),
+                },
+                Some((paths_rx, rtt_rx)),
+            )
+        }
+    };
 
     let local_port = runtime.block_on({
         let shutdown = shutdown.clone();
@@ -672,7 +755,10 @@ pub fn connect(
                 APP_CONNECT_DEADLINE,
                 session_connect(
                     &cfg,
-                    Reach::Grant { peer: peer.as_deref(), wait: None },
+                    Reach::Grant {
+                        peer: peer.as_deref(),
+                        wait: None,
+                    },
                     portal_core::session::Routing::PreferDirect,
                     &shutdown,
                 ),
@@ -709,6 +795,32 @@ pub fn connect(
             // falls back to a relay that has gone nor misses its replacement.
             let relay_leg = connected.session.relay_leg();
             let peer_conn = connected.peer.connection().clone();
+            // **Forwarded from tasks of their own**, because the loop that
+            // publishes them is the same one that notices the session ending
+            // -- calling across the FFI boundary from inside it would put the
+            // app's code on the path that is deciding which path to use.
+            if let (Some((mut paths_rx, mut rtt_rx)), Some(observer)) = (routes, observer.clone()) {
+                let telling = observer.clone();
+                tokio::spawn(async move {
+                    // `changed` errors once the loop's sender is dropped,
+                    // which is the session ending -- no shutdown arm needed.
+                    while paths_rx.changed().await.is_ok() {
+                        let status = paths_rx.borrow_and_update().clone();
+                        telling.on_path(status.into());
+                    }
+                });
+                tokio::spawn(async move {
+                    while rtt_rx.changed().await.is_ok() {
+                        let sample = *rtt_rx.borrow_and_update();
+                        // Unattributable samples are not reported; see
+                        // `on_rtt`.
+                        if let Some(rtt) = sample {
+                            observer.on_rtt(rtt.as_secs_f64() * 1_000.0);
+                        }
+                    }
+                });
+            }
+
             let watch_shutdown = shutdown.clone();
             tokio::spawn(async move {
                 // **Told here, not after `close()`.** The whole point of the
@@ -734,7 +846,12 @@ pub fn connect(
                             "the session was withdrawn -- the Grant behind it is gone".to_owned(),
                         )
                     }
-                    _ = portal_core::path::keep_on_the_best_path(peer_conn, watch_shutdown.clone(), relay_leg) => {
+                    _ = portal_core::path::keep_on_the_best_path(
+                        peer_conn,
+                        watch_shutdown.clone(),
+                        relay_leg,
+                        reports,
+                    ) => {
                         tracing::warn!("the peer connection closed; the forward is going with it");
                         (
                             SessionState::Ended,
@@ -780,6 +897,10 @@ mod tests {
         assert!(policy.url_ja.ends_with("privacy-policy.ja.md"));
         assert!(policy.url_en.ends_with("privacy-policy.en.md"));
         assert!(!policy.text_en.is_empty() && !policy.text_ja.is_empty());
+    }
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
     }
 
     fn a_config() -> PortalConfig {
@@ -844,6 +965,49 @@ mod tests {
         assert!(said.contains("Nothing was sent"), "{said}");
     }
 
+    /// **`carrying: None` is the relay**, which is the one thing a reader of
+    /// `PathSnapshot` can get backwards -- and getting it backwards would put
+    /// "direct" on screen for a session on the relay.
+    #[test]
+    fn nothing_preferred_is_the_relay_carrying() {
+        let relay = (addr(1), addr(2));
+        let direct = (addr(3), addr(4));
+        let on_relay: PathStatus = portal_core::path::PathSnapshot {
+            relay: Some(relay),
+            direct: vec![direct],
+            carrying: None,
+        }
+        .into();
+        assert!(on_relay.on_relay);
+        assert_eq!(on_relay.relay, Some(PathInfo::new(relay)));
+        assert_eq!(on_relay.direct, vec![PathInfo::new(direct)]);
+
+        let moved: PathStatus = portal_core::path::PathSnapshot {
+            relay: Some(relay),
+            direct: vec![direct],
+            carrying: Some(direct),
+        }
+        .into();
+        assert!(!moved.on_relay);
+    }
+
+    /// **A relay that has gone is absent, and still "carrying".** There is
+    /// nothing left to fall back to, and the pair of answers is what says so
+    /// -- a reader that only looked at `on_relay` would report a healthy
+    /// relay for a connection that has no route at all.
+    #[test]
+    fn a_relay_that_has_gone_is_absent_rather_than_present() {
+        let status: PathStatus = portal_core::path::PathSnapshot {
+            relay: None,
+            direct: vec![],
+            carrying: None,
+        }
+        .into();
+        assert_eq!(status.relay, None);
+        assert!(status.direct.is_empty());
+        assert!(status.on_relay);
+    }
+
     /// An observer is optional, and the two cases have to behave the same
     /// apart from the telling: a caller that passes `None` keeps the old
     /// `is_closed`-only shape, and one that passes an observer gets the state
@@ -856,6 +1020,10 @@ mod tests {
             fn on_state(&self, state: SessionState, detail: String) {
                 self.0.lock().expect("not poisoned").push((state, detail));
             }
+            // The route and the numbers are not what this test is about; the
+            // mapping they go through has tests of its own above.
+            fn on_path(&self, _status: PathStatus) {}
+            fn on_rtt(&self, _rtt_ms: f64) {}
         }
 
         tell(&None, SessionState::Ended, "nobody hears this".to_owned());

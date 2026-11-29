@@ -263,6 +263,69 @@ impl Stalled {
 /// id and how one without multipath is named for ever.
 type Pair = (SocketAddr, SocketAddr);
 
+/// Which paths there are and which one is carrying traffic, for a caller that
+/// shows the route.
+///
+/// **A snapshot, not a stream of transitions.** This loop already holds the
+/// whole picture, so handing it over whole saves a caller from rebuilding it
+/// out of events and then disagreeing with this module about what the state
+/// is -- which is what `isekai-client-ffi` has to do with `camera_core`'s
+/// `PathEvent`, because the loop there does not keep one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathSnapshot {
+    /// The relay path, while it can still be fallen back to. `None` is a
+    /// connection whose leg has gone with nothing in its place -- which is
+    /// not the same as being on a direct path, and the difference is what
+    /// `Paths::fall_back` exists to answer.
+    pub relay: Option<Pair>,
+    /// Every direct path that has validated and has an id.
+    pub direct: Vec<Pair>,
+    /// The path carrying traffic. **`None` is the relay**, which is where
+    /// QUIC sends when nothing has been preferred.
+    pub carrying: Option<Pair>,
+}
+
+/// Where [`keep_on_the_best_path`] reports what it sees.
+///
+/// **`watch`, and both halves optional.** A caller that shows a route wants
+/// the latest answer rather than every transition on the way to it (§4.2 =
+/// A), and `send_if_modified` is what keeps a snapshot that has not changed
+/// from waking it. `Default` is the shape for the CLIs, which read this out
+/// of the log instead.
+#[derive(Default)]
+pub struct PathReports {
+    /// The route, whenever it changes.
+    pub paths: Option<tokio::sync::watch::Sender<PathSnapshot>>,
+    /// The round trip of the path carrying traffic, once per
+    /// `STATS_INTERVAL`. `None` is a sample this loop could not attribute
+    /// to a path -- `preferred_entry` is where the two ways that happens are
+    /// written down.
+    pub rtt: Option<tokio::sync::watch::Sender<Option<Duration>>>,
+}
+
+impl PathReports {
+    /// Publish the route, if it has changed and anyone is listening.
+    fn publish(&self, paths: &Paths) {
+        let Some(tx) = &self.paths else { return };
+        let next = paths.snapshot();
+        tx.send_if_modified(|held| {
+            if *held == next {
+                return false;
+            }
+            *held = next;
+            true
+        });
+    }
+
+    /// Publish a round trip. Sent even when it has not changed: unlike the
+    /// route, the point of a sample is that it is current.
+    fn sample(&self, rtt: Option<Duration>) {
+        if let Some(tx) = &self.rtt {
+            let _ = tx.send(rtt);
+        }
+    }
+}
+
 /// Which paths this connection has, and which one is carrying traffic.
 ///
 /// **Its own type so the decisions can be tested at all.** They were written
@@ -485,6 +548,15 @@ impl Paths {
     }
 
     /// Whether the grace window is running for this pair.
+    /// What a caller that shows the route needs, taken whole.
+    fn snapshot(&self) -> PathSnapshot {
+        PathSnapshot {
+            relay: self.fall_back().map(|relay| relay.pair),
+            direct: self.direct.keys().copied().collect(),
+            carrying: self.preferred,
+        }
+    }
+
     fn stop_waiting_for(&mut self, pair: Pair) {
         if self.awaiting_id.is_some_and(|(waiting, _)| waiting == pair) {
             self.awaiting_id = None;
@@ -720,6 +792,11 @@ pub async fn keep_on_the_best_path(
     // session gets it. Until this existed the fallback was assumed to be there
     // for ever.
     mut relay_leg: RelayLegWatch,
+    // **Where to say what this loop sees**, for a caller that puts the route
+    // on a screen. `PathReports::default()` says nobody is asking, which is
+    // what the CLIs pass -- they have the log, which says all of this and
+    // more.
+    reports: PathReports,
 ) {
     // No event names the path the handshake ran on — `PathAdded` reports paths
     // opened after a probe validated, and this one was never probed — so it is
@@ -767,6 +844,12 @@ pub async fn keep_on_the_best_path(
     reporting.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
+        // **At the top, because every arm below can `continue`.** Publishing
+        // at the bottom would skip every event that takes a shortcut, and
+        // there are several; publishing here also sends the state the loop
+        // starts in, which is the one a caller needs first.
+        reports.publish(&paths);
+
         let event = tokio::select! {
             _ = shutdown.cancelled() => return,
             // **Recorded, not acted on** -- see `Paths::relay_is_gone`. A
@@ -814,7 +897,7 @@ pub async fn keep_on_the_best_path(
                         Err(e) => tracing::debug!("could not read connection stats: {e}"),
                     }
                 }
-                if report_paths(&conn, paths.preferred, &paths.direct, &mut stalled) {
+                if report_paths(&conn, paths.preferred, &paths.direct, &mut stalled, &reports) {
                     let stale = paths.preferred;
                     match paths.fall_back() {
                         Some(relay) => {
@@ -1101,6 +1184,7 @@ fn report_paths(
     preferred: Option<(SocketAddr, SocketAddr)>,
     direct: &BTreeMap<(SocketAddr, SocketAddr), u32>,
     stalled: &mut Stalled,
+    reports: &PathReports,
 ) -> bool {
     let paths = match conn.get_path_statistics() {
         Ok(paths) => paths,
@@ -1121,6 +1205,20 @@ fn report_paths(
             "path",
         );
     }
+    // **The one carrying traffic, not the best of them.** A direct path held
+    // as backup has a round trip too, and reporting that would say the
+    // forward is faster than it is. Nothing preferred is the relay carrying,
+    // which keeps `RELAY_PATH_ID` under multipath and is the only entry
+    // without it.
+    let carrying = match preferred {
+        Some(pair) => preferred_entry(&paths, pair, direct),
+        None => paths
+            .iter()
+            .find(|p| p.PathId == RELAY_PATH_ID)
+            .or_else(|| paths.first()),
+    };
+    reports.sample(carrying.map(|p| Duration::from_micros(p.Rtt)));
+
     judge(
         &paths,
         preferred,
@@ -1577,6 +1675,99 @@ mod tests {
     /// A connection on the relay, with nothing else known yet.
     fn watching() -> Paths {
         Paths::new((addr(1), addr(2)))
+    }
+
+    /// **What a caller is shown has to be what this loop believes**, which is
+    /// why the snapshot is taken from `Paths` rather than assembled from
+    /// events: `None` carrying means the relay, a relay whose leg has gone is
+    /// absent rather than present-and-dead, and a path that has only been
+    /// opened is in neither list until it has an id.
+    #[test]
+    fn the_snapshot_says_what_the_loop_believes() {
+        let mut paths = watching();
+        let relay = paths.relay.pair;
+        assert_eq!(
+            paths.snapshot(),
+            PathSnapshot {
+                relay: Some(relay),
+                direct: vec![],
+                carrying: None
+            },
+        );
+
+        let direct = (addr(3), addr(4));
+        paths.added(direct, 7);
+        paths.now_carrying(direct);
+        assert_eq!(
+            paths.snapshot(),
+            PathSnapshot {
+                relay: Some(relay),
+                direct: vec![direct],
+                carrying: Some(direct),
+            },
+        );
+
+        // **The leg going is the relay leaving the snapshot**, not a relay
+        // that is still there and not usable -- a caller offering "fall back"
+        // would otherwise offer a path that carries nothing.
+        paths.relay_is_gone();
+        assert_eq!(
+            paths.snapshot(),
+            PathSnapshot {
+                relay: None,
+                direct: vec![direct],
+                carrying: Some(direct)
+            },
+        );
+
+        // **A replacement leg comes back as the relay, not as a second direct
+        // path** -- `the_relay_moves_pair_and_id_together` is that rule, and
+        // this is the snapshot agreeing with it. Reading it as direct is the
+        // hazard `relay_remotes` exists for: it would label a relay leg as a
+        // direct path on whatever shows the route.
+        let replacement = (addr(8), addr(9));
+        paths.opening_to(replacement.1, at(tokio::time::Instant::now(), 10));
+        paths.added(replacement, 11);
+        let moved = paths.snapshot();
+        assert_eq!(moved.relay, Some(replacement));
+        assert_eq!(moved.direct, vec![direct]);
+        assert_eq!(moved.carrying, Some(direct));
+    }
+
+    /// **A snapshot that has not changed must not wake anyone.** The loop
+    /// publishes at the top of every iteration, so most of them publish the
+    /// same thing -- and a caller crossing an FFI boundary for each would pay
+    /// for every event this module decides means nothing.
+    #[test]
+    fn an_unchanged_route_is_not_republished() {
+        let (tx, mut rx) = tokio::sync::watch::channel(PathSnapshot::default());
+        let reports = PathReports {
+            paths: Some(tx),
+            rtt: None,
+        };
+        let mut paths = watching();
+
+        reports.publish(&paths);
+        assert!(rx.has_changed().expect("the sender is held"));
+        assert_eq!(rx.borrow_and_update().relay, Some(paths.relay.pair));
+
+        reports.publish(&paths);
+        assert!(!rx.has_changed().expect("the sender is held"));
+
+        paths.relay_is_gone();
+        reports.publish(&paths);
+        assert!(rx.has_changed().expect("the sender is held"));
+        assert_eq!(rx.borrow_and_update().relay, None);
+    }
+
+    /// Nobody listening is the CLIs' shape, and it has to cost nothing rather
+    /// than panic on a missing channel.
+    #[test]
+    fn reports_nobody_asked_for_go_nowhere() {
+        let reports = PathReports::default();
+        reports.publish(&watching());
+        reports.sample(Some(Duration::from_millis(12)));
+        reports.sample(None);
     }
 
     /// **The fallback is a question now, and it used to be an assumption.**

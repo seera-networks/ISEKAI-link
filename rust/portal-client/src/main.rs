@@ -957,7 +957,14 @@ async fn run(
         // usable — which is what this arm is here for. They cannot be two
         // tasks: a connection's events are a single queue, so a second poller
         // would take events belonging to the first.
-        _ = portal_core::path::keep_on_the_best_path(peer, shutdown.clone(), relay_leg) => {
+        _ = portal_core::path::keep_on_the_best_path(
+            peer,
+            shutdown.clone(),
+            relay_leg,
+            // The CLI has the log, which says the route and the numbers and
+            // why they changed -- more than a channel could carry.
+            portal_core::path::PathReports::default(),
+        ) => {
             tracing::warn!("the peer connection closed; the forwards are going with it");
         }
     }
