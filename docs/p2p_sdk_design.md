@@ -4,7 +4,7 @@
   セッションで止める）。§7 段 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a /
   **4b（`listen`）** 実装済み。**§3 の面は出し切った**。残りは FFI の
   載せ替え（D6）と通知
-- version: 0.21
+- version: 0.22
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1045,6 +1045,47 @@ listener の `create` には対応するものが無い）。
 `issue_capability` / `poll_signaling` / 更新が全部その上で走る）のに対し、
 connect は一瞬借りるだけである。ハンドルが貸すのは**トークン**で、そこが
 節約に値する Identity の往復である。
+
+**4b のレビューが正したもの（7 件）。最大のものは「貸したトークン」だった。**
+
+**キャッシュしたトークンを listener に貸してはいけない。** ハンドルのキャッシュは
+**残り 60 秒**のトークンを配り得る（`good_for` のマージンがそれ）。一方
+listener の更新タスクは**まず眠る** —— しかも寿命が分からないときの間隔
+（240 秒）で。つまり cached トークンの尻尾で立った listener は、**数分間
+期限切れのトークンを持ち**、その間 `bind`（視聴者を入れる呼び出し）も
+`issue_capability` も `poll_signaling` も `401` を返す。「往復を 1 つ節約した」
+つもりが、listener が働かない窓を作っていた。**新しく発行する**ようにした
+（1 listener につき 1 往復であって、1 呼び出しにつきではない）。これで
+ハンドルの制御プレーン接続を「文字列を借りるため」に開く必要もなくなった。
+
+**そして同じ穴が `isekai-p2p` に元からあった。** `create_with_options` は
+`issue_endpoint_token` を呼びながら `.endpoint_token` だけ取り、**`expires_in` を
+捨てて** `spawn_token_renewal(.., None)` を呼んでいた —— 短い `token_ttl` では
+最初の更新の前に期限が切れる。4 つの入口が共有する `create_inner` に
+`expires_in` を通し、発行する変種は実数を渡す（トークンを渡される 2 つの入口は
+`None` のままで、その前提を doc に書いた）。
+
+**`Reading` を腕に載せた。** `SessionError::Proxy` は connect の読みを
+ハードコードしていたので、listener の refusal が**別ルートの読み**で読まれて
+いた（今はどちらも `PLAIN` なので無害 —— つまり**無料で作れて見えない**誤り
+だった）。
+
+**`thiserror` はフィールド名 `source` を鎖に繋ぐ** —— `#[error("{source}")]` と
+書いても、である。言葉を足さない腕に鎖を通すと anyhow が同じ文を 2 回出すので
+（実測した）、フィールド名を `answer` にした。`ProxyError` は自分の原因を
+印していないので、下に辿るものは元から無い。
+
+**トランスポート構築の鎖を言葉に焼いた。** `ProxyError::Transport` の `Display`
+は内側 anyhow の 1 行だけなので、`camera-core::server` と
+`portal-core::session`（どちらも `{:#}` で出す）が
+`relative URL without a base` を失っていた。構築時に `{e:#}` で畳む。
+
+**`ListenerSession` だけ出しても駆動できなかった**（`AcceptPolicy` /
+`SignalingState` / `SignalingEvent` / `LegDirectory` が無い）。棚卸しの record と
+同じ規則（「答えに出る型は名指しできなければならない」）を適用した。
+
+**`bind` はまだ `anyhow::Result`** なので `SessionError::Relay` は受け側から
+到達しない。doc がそう書いていなかったので明記した（型付けは follow-up）。
 
 **`listen()` に締め切りは掛けない**（D16 = A）。`Deadlines` の 2 数は
 「引き換え」と「接続」で、どちらも FFI が「人が待つ時間」から計測した。

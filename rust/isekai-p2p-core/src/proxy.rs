@@ -778,7 +778,7 @@ pub mod reading {
     pub const PEER_CONNECT: Reading = PLAIN;
 
     /// [`super::ProxyClient::create_peer_listener`] —
-    /// `POST /v1/peer/listeners`.
+    /// `POST /v1/peer-listeners` (spec §8.3.1).
     ///
     /// Nothing to add to the statuses: a `403` is the ceiling or the
     /// entitlement refusing the protocol asked for, which asking again asks

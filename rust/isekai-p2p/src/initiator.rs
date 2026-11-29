@@ -9,7 +9,6 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
 use isekai_p2p_core::bind::{open_connect_relay, ConnectRelay, RelayOptions};
 use isekai_p2p_core::observed::ObservedAddressWatch;
 use isekai_p2p_core::proxy::{
@@ -23,8 +22,8 @@ use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{issue_endpoint_token, spawn_token_renewal, P2pConfig, TokenRenewal};
-use crate::session::SessionError;
 use crate::relay_lease::RelayLegLease;
+use crate::session::SessionError;
 
 /// An initiator-side P2P session. Holds a relay connect leg open until dropped
 /// or [`close`](InitiatorSession::close)d.
@@ -827,7 +826,9 @@ impl InitiatorSession {
         opts: RelayOptions,
     ) -> Result<Self, SessionError> {
         let proxy = ProxyClient::new(
-            MasqueH3Transport::connect(&cfg.proxy_url).map_err(SessionError::proxy_transport)?,
+            MasqueH3Transport::connect(&cfg.proxy_url).map_err(|e| {
+                SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT)
+            })?,
             cfg.key.clone(),
             endpoint_token,
         );
@@ -1086,29 +1087,27 @@ async fn attach(
     )
     .await;
     let connection = match auth {
-        Authorization::Capability(capability) => {
-            proxy
-                .peer_connect_measured(
-                    capability,
-                    listener_id,
-                    &cfg.protocol,
-                    candidates,
-                    &relay_rtt,
-                    &relay_reach,
-                )
-                .await?
-        }
-        Authorization::Grant => {
-            proxy
-                .peer_connect_with_grant_measured(
-                    listener_id,
-                    &cfg.protocol,
-                    candidates,
-                    &relay_rtt,
-                    &relay_reach,
-                )
-                .await?
-        }
+        Authorization::Capability(capability) => proxy
+            .peer_connect_measured(
+                capability,
+                listener_id,
+                &cfg.protocol,
+                candidates,
+                &relay_rtt,
+                &relay_reach,
+            )
+            .await
+            .map_err(|e| SessionError::proxy(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT))?,
+        Authorization::Grant => proxy
+            .peer_connect_with_grant_measured(
+                listener_id,
+                &cfg.protocol,
+                candidates,
+                &relay_rtt,
+                &relay_reach,
+            )
+            .await
+            .map_err(|e| SessionError::proxy(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT))?,
     };
     let relay = connection.relay.as_ref().ok_or_else(|| {
         SessionError::malformed(

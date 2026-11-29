@@ -379,8 +379,21 @@ impl ListenerSession {
         ttl: Option<u64>,
         opts: RelayOptions,
     ) -> Result<Self, SessionError> {
-        let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
-        Self::create_with_token_and_options(cfg, &endpoint_token, forward_to, ttl, opts).await
+        // **The lifetime goes down with the token.** `issue_endpoint_token`
+        // answers with both and this used to keep only the string, so the
+        // renewal fell back to the interval for a lifetime nobody knows —
+        // 240 s, which is safe for a token of the length the spec recommends
+        // and not for a `token_ttl` a caller set low or a server clamped.
+        let token = issue_endpoint_token(cfg).await?;
+        Self::create_inner(
+            cfg,
+            &token.endpoint_token,
+            Some(token.expires_in),
+            forward_to,
+            ttl,
+            opts,
+        )
+        .await
     }
 
     /// Like [`create`](Self::create) but with an Endpoint Token the caller
@@ -414,17 +427,40 @@ impl ListenerSession {
         ttl: Option<u64>,
         opts: RelayOptions,
     ) -> Result<Self, SessionError> {
+        // **`None`: a token handed over has no stated lifetime here.** The
+        // renewal then takes the interval that is safe without knowing, which
+        // is right for a caller that just minted one and is a gamble for a
+        // caller passing on a token that has been in hand for a while — see
+        // `create_renewing`.
+        Self::create_inner(cfg, endpoint_token, None, forward_to, ttl, opts).await
+    }
+
+    /// The body the four entries share.
+    async fn create_inner(
+        cfg: &P2pConfig,
+        endpoint_token: &str,
+        expires_in: Option<i64>,
+        forward_to: SocketAddr,
+        ttl: Option<u64>,
+        opts: RelayOptions,
+    ) -> Result<Self, SessionError> {
         let proxy = ProxyClient::new(
-            MasqueH3Transport::connect(&cfg.proxy_url).map_err(SessionError::proxy_transport)?,
+            MasqueH3Transport::connect(&cfg.proxy_url).map_err(|e| {
+                SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::LISTENER_CREATE)
+            })?,
             cfg.key.clone(),
             endpoint_token,
         );
-        let listener = proxy.create_peer_listener(&cfg.protocol, ttl).await?;
+        let listener = proxy
+            .create_peer_listener(&cfg.protocol, ttl)
+            .await
+            .map_err(|e| {
+                SessionError::proxy(e, &isekai_p2p_core::proxy::reading::LISTENER_CREATE)
+            })?;
         // A listener outlives its Endpoint Token by hours. Without this the
         // token lapses after minutes and every proxy call fails — the signaling
         // poll first, and then the bind that would have admitted a new viewer.
-        // The caller's token has no stated lifetime here, hence `None`.
-        let renewal = spawn_token_renewal(cfg.clone(), proxy.clone(), None);
+        let renewal = spawn_token_renewal(cfg.clone(), proxy.clone(), expires_in);
         // Cloned rather than shared by reference: the token lives behind the
         // client's own handle, so this clone follows every renewal above.
         let relay_rtt = crate::relay_rtt::RelayRttReporter::spawn(

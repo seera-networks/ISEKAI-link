@@ -104,6 +104,13 @@ pub use isekai_p2p::{SessionError, TokenError};
 // caller wants.
 pub use isekai_p2p::agent::{Candidate, CandidateType, RelayOptions};
 pub use isekai_p2p::{InitiatorSession, ListenerSession};
+// **A session has to be drivable from here.** `poll_signaling` is how a
+// listener notices a waiting peer, and without these a caller depending on the
+// facade alone could hold a `ListenerSession` and not name an `AcceptPolicy`
+// to call it with, or match what it answers — the same rule the records above
+// go out under.
+pub use isekai_p2p::agent::{ListenerEvent, PairingCode};
+pub use isekai_p2p::{AcceptPolicy, LegDirectory, SignalingEvent, SignalingState};
 // **What the accessors answer with has to be nameable.** A caller that depends
 // on the facade alone would otherwise be unable to write the type of a `Grant`
 // it just made, or to match on `Made`. `reading` goes out for the same reason
@@ -781,8 +788,8 @@ impl Sdk {
     /// connection, and an answer with no relay edge came back over a client
     /// that worked.
     fn forget_if_spent_by_session(&self, error: &SessionError) {
-        if let SessionError::Proxy { source } = error {
-            self.forget_if_spent(source);
+        if let SessionError::Proxy { answer, .. } = error {
+            self.forget_if_spent(answer);
         }
     }
 
@@ -851,7 +858,7 @@ fn spent(error: &ProxyError) -> bool {
 /// Only the proxy arm can: a relay leg that did not come up was never shown a
 /// token, and an unusable answer came back over one that was accepted.
 fn session_token_refused(error: &SessionError) -> bool {
-    matches!(error, SessionError::Proxy { source } if token_refused(source))
+    matches!(error, SessionError::Proxy { answer, .. } if token_refused(answer))
 }
 
 /// Whether the proxy refused the Endpoint Token itself.
@@ -956,7 +963,9 @@ pub enum SdkError {
     /// Read through [`SessionError::outcome`]: its arms say whether the control
     /// plane refused, whether the answer was unusable, or whether the relay leg
     /// did not stand up — three things a caller does different things about.
-    /// `Malformed` is the initiating side's alone; the rest reach both.
+    /// `Malformed` is the initiating side's alone, and so is `Relay` for now:
+    /// `ListenerSession::bind` still answers `anyhow::Result`, so a listener's
+    /// bind-leg failure does not arrive as that arm yet.
     Session(SessionError),
     /// The call did not answer inside the deadline this handle applies.
     ///
@@ -1527,42 +1536,30 @@ impl Listening<'_> {
     /// nobody has measured, and inventing one here is what that decision set
     /// out to avoid. A caller that needs one wraps this call.
     ///
-    /// **The listener opens its own control-plane connection**, unlike a
-    /// connect, and that is the right shape rather than an oversight: it holds
-    /// that client for the session's life — `bind`, `issue_capability`,
-    /// `poll_signaling` and the renewal all run on it — where a connect borrows
-    /// one for a moment. What the handle lends is the token, which is the
-    /// Identity round trip worth saving.
+    /// **The listener mints its own token, and keeps its own control-plane
+    /// connection.** Both are the shape rather than an oversight, and the first
+    /// one is a correction: lending this handle's cached token looked like a
+    /// saved round trip, but the cache hands one out with as little as a
+    /// minute of life left, while a listener's renewal starts by *sleeping* —
+    /// for the interval that is safe when a lifetime is unknown. A listener
+    /// stood up on the tail of a cached token would have carried an expired one
+    /// for minutes, and `bind` — the call that admits a viewer — would have
+    /// answered `401` through all of it.
+    ///
+    /// A freshly minted token comes with its lifetime, which the session's
+    /// renewal then uses. That is one Identity round trip per *listener*, not
+    /// per call, and it is the one the correctness depends on. The connection
+    /// is the listener's own because it holds it for the session's life —
+    /// `bind`, `issue_capability`, `poll_signaling` and the renewal all run on
+    /// it — where a connect borrows one for a moment.
     pub async fn session(self) -> Result<ListenerSession, SdkError> {
-        let (proxy, minted) = self.sdk.control(&reading::LISTENER_CREATE).await?;
-        let token = proxy.endpoint_token();
-        let error = match self.stand_up(&token).await {
-            Ok(session) => return Ok(session),
-            Err(error) => error,
-        };
-        let worth_retrying = minted == Minted::No && session_token_refused(&error);
-        self.sdk.forget_if_spent_by_session(&error);
-        if !worth_retrying {
-            return Err(SdkError::Session(error));
-        }
-        let (proxy, _) = self.sdk.control(&reading::LISTENER_CREATE).await?;
-        let token = proxy.endpoint_token();
-        self.stand_up(&token).await.map_err(|again| {
-            self.sdk.forget_if_spent_by_session(&again);
-            SdkError::Session(again)
-        })
-    }
-
-    /// One attempt, on a token the handle holds.
-    async fn stand_up(&self, token: &str) -> Result<ListenerSession, SessionError> {
-        ListenerSession::create_with_token_and_options(
+        Ok(ListenerSession::create_with_options(
             self.sdk.config(),
-            token,
             self.forward_to,
             self.ttl,
-            self.options.clone(),
+            self.options,
         )
-        .await
+        .await?)
     }
 }
 
@@ -2139,20 +2136,16 @@ mod tests {
     /// tunnel away over either would rebuild it for nothing.
     #[test]
     fn only_a_proxy_refusal_counts_against_the_cached_client() {
-        assert!(session_token_refused(&SessionError::from(
-            ProxyError::Problem {
-                status: 401,
+        let refused = |status| SessionError::Proxy {
+            answer: ProxyError::Problem {
+                status,
                 problem: None,
                 retry_after: None,
-            }
-        )));
-        assert!(!session_token_refused(&SessionError::from(
-            ProxyError::Problem {
-                status: 403,
-                problem: None,
-                retry_after: None,
-            }
-        )));
+            },
+            reading: &reading::PEER_CONNECT,
+        };
+        assert!(session_token_refused(&refused(401)));
+        assert!(!session_token_refused(&refused(403)));
         assert!(!session_token_refused(&SessionError::Malformed {
             explain: "no relay info".to_owned(),
         }));
@@ -2167,11 +2160,14 @@ mod tests {
     /// passes `SessionError`'s verdict through rather than re-deciding it.
     #[test]
     fn a_connect_failure_reads_through_to_the_caller() {
-        let refused: SdkError = SessionError::from(ProxyError::Problem {
-            status: 403,
-            problem: None,
-            retry_after: None,
-        })
+        let refused: SdkError = SessionError::Proxy {
+            answer: ProxyError::Problem {
+                status: 403,
+                problem: None,
+                retry_after: None,
+            },
+            reading: &reading::PEER_CONNECT,
+        }
         .into();
         assert!(matches!(refused.outcome(), Outcome::Refused { .. }));
 

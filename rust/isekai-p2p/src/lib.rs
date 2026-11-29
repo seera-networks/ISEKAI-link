@@ -20,8 +20,6 @@
 pub mod auth;
 pub mod auth0;
 pub mod config;
-/// Why a session did not come up (§7 stage 4).
-pub mod session;
 /// Reading and retiring the Endpoints an account owns (§8.1.3 / §8.1.4 / §8.7).
 pub mod endpoints;
 /// Managing Enrollment Keys from the owner's side (§8.8.2 / §8.8.9).
@@ -40,6 +38,8 @@ pub mod public;
 /// Holding a relay leg's lease open (proxy spec §8.14).
 pub mod relay_lease;
 pub mod secret;
+/// Why a session did not come up (§7 stage 4).
+pub mod session;
 /// Why no Endpoint Token came back (`docs/p2p_sdk_design.md` D14).
 pub mod token;
 
