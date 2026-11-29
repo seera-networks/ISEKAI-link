@@ -104,7 +104,9 @@ use isekai_p2p::agent::{MasqueH3Transport, ProxyClient};
 // §3.3 needs an Endpoint Token before it can ask anything, so this is the error
 // a caller of the facade meets first — and reading it takes
 // [`TokenError::outcome`], which is the same `Outcome` vocabulary as the rest.
-pub use isekai_p2p::{SessionError, TokenError};
+// `RelayError` with them: it is what `SessionError::Relay` carries, and a
+// caller that reads the arm without it would be back to matching on words.
+pub use isekai_p2p::{LegRefusal, RelayError, SessionError, TokenError};
 // **The session is `isekai-p2p`'s type, not a wrapper** (D9 = A, §3.5 stage 2).
 // Wrapping it would mean keeping a second name in step with it for no gain —
 // what this crate adds is one way in, and the readers a session already has
@@ -2205,7 +2207,10 @@ mod tests {
             explain: "no relay info".to_owned(),
         }));
         assert!(!session_token_refused(&SessionError::Relay {
-            explain: "the leg did not come up".to_owned(),
+            attempt: "open the connect leg",
+            answer: RelayError::Unreachable {
+                explain: "the leg did not come up".to_owned(),
+            },
         }));
     }
 

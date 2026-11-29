@@ -3,7 +3,7 @@
 - status: 設計（§9 Q1 の答え）。**判断は 18 すべて決定済み**。
   **§7 の段は 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / 5b / 6a / 6b
   —— すべて実装済み**
-- version: 0.28
+- version: 0.29
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1013,13 +1013,11 @@ refusal と読むと**持っているアクセスを諦める**ことになる�
   いて `unconnected: false` なので、`..Default::default()` で登録だけ渡すと
   **移行が静かに不可能になる**（エラーは出ない）。アプリが実際に要るのは
   registration なので、それだけの setter を足した。
-- **`Relay` 腕の読みが refusal も `Unreachable` にしている。** `open_connect_relay`
-  は `anyhow` を返すので、`relay-ticket-required`（`--relay-require-ticket` の
-  プロキシがチケット無しの脚を断る）、PoP 拒否、信用できない `masque_uri`、
-  ローカル bind 失敗が「届かなかった」と同じ形で来る。**`Malformed` を分けた
-  のと同じ理屈がここにも当たる**が、分けるには `open_connect_relay` を
-  型付きにする必要があり、それは独立した段である。doc に「この腕は区別できない
-  ので、`outcome()` で再試行を駆動する側は回数を縛る必要がある」と明記した。
+- **`Relay` 腕の読みが refusal も `Unreachable` にしていた**（§3.22 で解消）。
+  `open_connect_relay` が `anyhow` を返していたので、`relay-ticket-required`
+  （`--relay-require-ticket` のプロキシがチケット無しの脚を断る）、PoP 拒否、
+  信用できない `masque_uri`、ローカル bind 失敗が「届かなかった」と同じ形で
+  来ていた。**`Malformed` を分けたのと同じ理屈がここにも当たる**。
 - **`#[error("{source}")]` ＋ `#[source]` は anyhow 下で 2 回出る**（#386 の罠）。
   `transparent` にした。テストで 1 回だけ出ることを固定し、同時に
   **`ProxyError::Transport` の原因は鎖から辿れない**（source として印されて
@@ -1083,8 +1081,9 @@ listener の更新タスクは**まず眠る** —— しかも寿命が分か�
 `SignalingState` / `SignalingEvent` / `LegDirectory` が無い）。棚卸しの record と
 同じ規則（「答えに出る型は名指しできなければならない」）を適用した。
 
-**`bind` はまだ `anyhow::Result`** なので `SessionError::Relay` は受け側から
-到達しない。doc がそう書いていなかったので明記した（型付けは follow-up）。
+**`bind` は `anyhow::Result` だった**ので `SessionError::Relay` は受け側から
+到達しなかった。doc がそう書いていなかったので明記し、**§3.22 で型付けして
+受け側からも到達するようにした**。
 
 **`listen()` に締め切りは掛けない**（D16 = A）。`Deadlines` の 2 数は
 「引き換え」と「接続」で、どちらも FFI が「人が待つ時間」から計測した。
@@ -1272,6 +1271,55 @@ protocol を含み得ない一覧」を**送る前に断る**検査を、2 つ�
 **両辺が同じに見える**文になる。`protocols_of` に寄せ、空白だけの要素は落とす
 （残すと「`""` という protocol を持つトークン」＝繋がらないトークンになる）。
 **同じ穴が portal 側（#398）にもあった**ので一緒に直した。
+
+### 3.22 relay 脚の失敗に型を付ける（follow-up の消化）
+
+**根はもっと下だった。** `SessionError::Relay` が refusal も `Unreachable` と
+読むのは `open_connect_relay` が `anyhow` を返すからで、その `anyhow` は
+`channel-masque` が **status を文字列に潰していた**ことから来ていた ——
+`anyhow!("CONNECT-UDP request failed with status: {}", resp.status())`。
+`h3_util::Error` は `Box<dyn Error>` なので、**型を入れたまま運べる**:
+`channel_masque::Refused { status, method }` を返し、上で `downcast_ref` する。
+
+**鎖を辿る必要がある。** transport の層が更に包むので、最外殻の `downcast_ref`
+だけでは取り落とす。`find_refusal` が `source()` を辿る（テストで固定）。
+
+**`RelayError` は 4 つ** —— 呼び出し側の手が違うものを分けた:
+
+| 腕 | いつ | `outcome()` |
+| --- | --- | --- |
+| `Target` | `masque_uri` が壊れている / `check_relay_uri` が落ちる | `Malformed`（制御プレーンの答えが使えない） |
+| `Local` | ローカル socket bind、connector 構築、ヘッダ組み立て —— **何も送っていない** | `Unreachable::Transport`（下記） |
+| `Refused` | リレーが status で断った | 401 → `Reauthenticate` / 429・503 → `Busy` / その他 → `Refused` |
+| `Unreachable` | 答えが無い、確立前に終わった | `Unreachable::Transport` |
+
+**`Local` だけは妥協である。** `Outcome` に「この host が自分を用意できなかった」
+腕が無く、足すと型の全読者に届く。`Unreachable` は少なくとも**遠端について嘘を
+言わない**（何も出ていない）し、塞がれたポートは空くこともあるので再試行が常に
+無駄とも言えない —— doc にそう書いた。
+
+**status は `u16` で持つ。** `http::StatusCode` にすると、この型を再輸出する
+`isekai-sdk` の利用者が `http` を名指しできないと match できない —— D2 = B
+（依存 1 本）が壊れる。status は数で失うものが無い。
+
+**受け側（`ListenerSession::bind`）は失敗源が 2 つだった。** 脚そのものと、脚が
+要る**チケット**。後者は `relay_lease::verdict` が既に 3 つに分けていたので、
+**その結論を型で運ぶ**ことにした（`LegRefusal`）—— 2 つ目の `Reading` を作って
+同じ知識を二重に持つと、どちらかが規則を得た瞬間に食い違う。
+
+| `LegRefusal` | 意味 | `outcome()` |
+| --- | --- | --- |
+| `PermissionGone` | 接続が閉じた / grant 撤回 / Endpoint 失効 | `Refused` |
+| `LegGone` | 脚だけが無い。接続は direct path で生きているかもしれない | `Vanished` |
+| `Elsewhere` | プロキシは edge を持つが、ここではない | `Rejected` |
+
+**挙動は変えていない。** `bind` の 2 つの呼び出し元はどちらも失敗を文字列に
+している（`SignalingEvent::BindFailed { error: String }` と command の reply）。
+型付けは「読みを使えるようにする」までで、**「撤回された grant への再 bind を
+毎巡やめる」は別の判断**である（`BindFailed` の形を変える話になる）。
+
+**`channel-masque` が `thiserror` を得たので FFI の tracked lock も作り直した**
+（`rust/Cargo.toml` が書いているとおり、0.7.0 がこれで壊れた）。
 
 ## 4. 横断的な事項
 

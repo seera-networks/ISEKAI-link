@@ -560,7 +560,7 @@ impl ListenerSession {
         relay_base_url: Option<&str>,
         relay_family: Option<&str>,
         info_family: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), crate::SessionError> {
         if self.binds.contains_key(connection_id) {
             return Ok(());
         }
@@ -585,12 +585,30 @@ impl ListenerSession {
         let (ticket, renewable) = match self.proxy.issue_relay_ticket(connection_id).await {
             Ok(ticket) => (Some(ticket), true),
             Err(e) => match crate::relay_lease::verdict(&e) {
-                crate::relay_lease::Verdict::Refused
+                // **Which refusal, carried rather than flattened.** The
+                // verdict above has already told them apart for the renewal
+                // loop; saying so in the type is what lets a caller stop on a
+                // withdrawn grant instead of re-binding every pass.
+                verdict @ (crate::relay_lease::Verdict::Refused
                 | crate::relay_lease::Verdict::LegGone
-                | crate::relay_lease::Verdict::Elsewhere => {
-                    return Err(anyhow::anyhow!(
-                        "the proxy will not authorize a relay leg for {connection_id}: {e}"
-                    ));
+                | crate::relay_lease::Verdict::Elsewhere) => {
+                    return Err(crate::SessionError::Unauthorized {
+                        refusal: match verdict {
+                            crate::relay_lease::Verdict::Refused => {
+                                crate::session::LegRefusal::PermissionGone
+                            }
+                            crate::relay_lease::Verdict::LegGone => {
+                                crate::session::LegRefusal::LegGone
+                            }
+                            // The arm above admits three, and the other two
+                            // are the opening-anyway cases below.
+                            _ => crate::session::LegRefusal::Elsewhere,
+                        },
+                        explain: format!(
+                            "the proxy will not authorize a relay leg for \
+                             {connection_id}: {e}"
+                        ),
+                    });
                 }
                 // No such route: this proxy does not lease legs at all.
                 crate::relay_lease::Verdict::NotLeased => {
@@ -628,7 +646,8 @@ impl ListenerSession {
             self.opts.clone(),
             family,
         )
-        .await?;
+        .await
+        .map_err(|e| crate::SessionError::relay("open the bind leg", e))?;
         let inbound = session.inbound_activity();
         // Taken before the session moves into the task below. **The leg's own
         // answer to "where did this go"**, which is where its lease has to be
@@ -1439,6 +1458,14 @@ pub async fn run(
                                     c.relay.as_ref().and_then(|r| r.family.as_deref()),
                                 )
                                 .await
+                                // **The type stops at this channel.** The
+                                // command's reply carries the other arm's
+                                // failure too -- reading a connection, which
+                                // is a `ProxyError` -- so widening it would
+                                // mean a type that says "one of two
+                                // unrelated things" for a caller that logs
+                                // the words either way.
+                                .map_err(anyhow::Error::from)
                         }
                         Err(e) => Err(anyhow::anyhow!(
                             "could not read {connection_id} to find its relay: {e}"

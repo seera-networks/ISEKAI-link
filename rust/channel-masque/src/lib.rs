@@ -4,8 +4,8 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
     sync::atomic::{AtomicU64, Ordering},
+    sync::Arc,
     task::{Context, Poll},
 };
 
@@ -16,14 +16,14 @@ use futures::{
     stream::StreamExt,
 };
 use hyper::{
-    Request, Response, Uri,
     body::{Body, Bytes},
     rt::Executor,
+    Request, Response, Uri,
 };
 use tower::{
-    Service,
-    buffer::{Buffer, future::ResponseFuture as BufferResponseFuture},
+    buffer::{future::ResponseFuture as BufferResponseFuture, Buffer},
     util::BoxService,
+    Service,
 };
 
 use h3::ext::Protocol;
@@ -737,13 +737,32 @@ where
     }
 }
 
+/// The proxy answered a CONNECT, and the answer was not a session.
+///
+/// **A type rather than a sentence, because the status is the only part a
+/// caller can act on.** Both `start` and `start_connect_udp` used to format it
+/// into an `anyhow!` string, which meant everything above them read "the relay
+/// refused this leg" and "the relay never answered" as the same thing -- and a
+/// caller driving retries cannot tell a `403 relay-ticket-required` from a
+/// network that is down. `h3_util::Error` is a boxed `dyn Error`, so this
+/// travels inside it and a caller asks with `downcast_ref`.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the proxy refused the {method} with status {status}")]
+pub struct Refused {
+    /// What it answered with.
+    pub status: http::StatusCode,
+    /// Which request was refused -- `CONNECT` or `CONNECT-UDP`, so the words
+    /// still say which leg this was without a caller having to know.
+    pub method: &'static str,
+}
+
 pub struct MasqueClient<S, RespBody, ReqBodyErr = Infallible>
 where
     S: Service<
-            Request<StreamBody<ReceiverStream<Result<Frame<Bytes>, ReqBodyErr>>>>,
-            Response = Response<RespBody>,
-            Error = h3_util::Error,
-        >,
+        Request<StreamBody<ReceiverStream<Result<Frame<Bytes>, ReqBodyErr>>>>,
+        Response = Response<RespBody>,
+        Error = h3_util::Error,
+    >,
     ReqBodyErr: Into<h3_util::Error> + Send + Sync + 'static,
     RespBody: Body<Data = Bytes> + Send + 'static + Unpin,
     RespBody::Error: Send + 'static + fmt::Debug,
@@ -862,10 +881,10 @@ impl InboundActivity {
 impl<S, RespBody, ReqBodyErr> MasqueClient<S, RespBody, ReqBodyErr>
 where
     S: Service<
-            Request<StreamBody<ReceiverStream<Result<Frame<Bytes>, ReqBodyErr>>>>,
-            Response = Response<RespBody>,
-            Error = h3_util::Error,
-        >,
+        Request<StreamBody<ReceiverStream<Result<Frame<Bytes>, ReqBodyErr>>>>,
+        Response = Response<RespBody>,
+        Error = h3_util::Error,
+    >,
     ReqBodyErr: Into<h3_util::Error> + Send + Sync + 'static,
     RespBody: Body<Data = Bytes> + Send + 'static + Unpin,
     RespBody::Error: Send + 'static + fmt::Debug,
@@ -965,9 +984,13 @@ where
 
         futures::future::poll_fn(|cx| self.channel.poll_ready(cx)).await?;
         let mut resp = self.channel.call(req).await?;
-        resp.status().is_success().then_some(()).ok_or_else(|| {
-            anyhow::anyhow!("CONNECT-UDP request failed with status: {}", resp.status())
-        })?;
+        resp.status()
+            .is_success()
+            .then_some(())
+            .ok_or_else(|| Refused {
+                status: resp.status(),
+                method: "CONNECT-UDP",
+            })?;
 
         let Some(proxy_state) = resp
             .extensions_mut()
@@ -1059,9 +1082,13 @@ where
         futures::future::poll_fn(|cx| self.channel.poll_ready(cx)).await?;
         let mut resp = self.channel.call(req).await?;
 
-        resp.status().is_success().then(|| ()).ok_or_else(|| {
-            anyhow::anyhow!("CONNECT request failed with status: {}", resp.status())
-        })?;
+        resp.status()
+            .is_success()
+            .then_some(())
+            .ok_or_else(|| Refused {
+                status: resp.status(),
+                method: "CONNECT",
+            })?;
 
         let Some(proxy_state) = resp
             .extensions_mut()

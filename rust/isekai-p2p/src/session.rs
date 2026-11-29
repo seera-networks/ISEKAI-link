@@ -4,16 +4,16 @@
 //! funnels through one function — `connect_over`'s only fallible call is
 //! `attach` — and `attach` fails three ways: the control plane refusing or not
 //! answering, an answer carrying no relay edge, and the relay leg not standing
-//! up. The listening path is the same list minus one: `create` can fail at the
-//! control plane, and `bind` at the relay leg — **`bind` still answers
-//! `anyhow::Result` today**, so `Relay` is reachable only from the initiating
-//! side until it is typed too. A reader matching on it to decide "retry the
-//! bind leg" would wait for something that cannot arrive.
+//! up. The listening path is the same list with one more and one fewer:
+//! `create` can fail at the control plane, `bind` at the relay leg *and* at
+//! the ticket the leg needs (`Unauthorized`), and no answer it reads carries a
+//! relay edge to be missing.
 //!
 //! So one type covers both, and each arm says which path can produce it.
 //! Folding them into one `anyhow::Error` left every caller walking the chain,
 //! which is what D12 and D14 took out of the layers above.
 
+use isekai_p2p_core::bind::RelayError;
 use isekai_p2p_core::outcome::{Outcome, Reading};
 use isekai_p2p_core::proxy::ProxyError;
 
@@ -83,40 +83,98 @@ pub enum SessionError {
         explain: String,
     },
 
-    /// The relay leg did not stand up.
+    /// The control plane will not authorize a relay leg for this connection.
     ///
-    /// Words rather than a type: `open_connect_relay` answers with
-    /// `anyhow::Error` and this crate does not re-type the datapath, so the
-    /// chain is formatted in when the failure is built — the same thing
-    /// `Outcome::of_proxy` does with a transport cause.
+    /// **Only the listening path produces this.** A listener asks for a relay
+    /// ticket before it opens its leg (proxy spec §8.14.2) — the initiator's
+    /// arrives in the `connect` response, so it has nothing to ask for.
     ///
-    /// **And that is why its reading is `Unreachable` for things that are not
-    /// unreachable.** The leg is also refused for settled reasons — a proxy
-    /// with `--relay-require-ticket` on answers `relay-ticket-required` when
-    /// the connect carried no ticket (`bind::ticket_header`), a PoP can be
-    /// rejected, a `masque_uri` can fail `check_relay_uri`, and the local
-    /// `UdpSocket::bind` can fail — and none of those is told apart from a
-    /// relay that did not answer, because they all arrive as one
-    /// `anyhow::Error`. A caller driving retries off [`SessionError::outcome`]
-    /// has to bound them rather than trust this arm to stop it. Typing
-    /// `open_connect_relay` is what would fix it, and that is a stage of its
-    /// own (`p2p_sdk_design.md` §3.16).
+    /// **Settled either way, and which way matters**, which is why the
+    /// refusal is read where the knowledge is: `relay_lease::verdict` already
+    /// tells these three apart for the renewal loop, and this carries its
+    /// conclusion rather than re-deriving it from a second `Reading` that
+    /// would drift from it.
     #[error("{explain}")]
-    Relay {
-        /// What was being attempted, and what the attempt said.
+    Unauthorized {
+        /// Which way the proxy refused.
+        refusal: LegRefusal,
+        /// The connection it was asked about, and what the proxy said.
         explain: String,
     },
+
+    /// The relay leg did not stand up.
+    ///
+    /// **Four readings, not one.** This arm used to carry a formatted string,
+    /// so a proxy with `--relay-require-ticket` answering `403`, a
+    /// `masque_uri` that fails `check_relay_uri`, a local `UdpSocket::bind`
+    /// that could not take the port, and a relay that never answered were one
+    /// failure read as `Unreachable` — and a caller driving retries off
+    /// [`SessionError::outcome`] had to bound them itself because this arm
+    /// would never say stop. [`RelayError`] is what tells them apart, and
+    /// [`RelayError::outcome`] is the reading.
+    ///
+    /// **`answer`, not `source`, for the reason the arm above gives.**
+    /// `thiserror` links a field of that name as the cause whatever the
+    /// `#[error(..)]` string says, and this string already prints it — which
+    /// is how #386 came to print the same sentence twice.
+    #[error("{attempt}: {answer}")]
+    Relay {
+        /// What was being attempted.
+        attempt: &'static str,
+        /// Why it did not stand up.
+        answer: RelayError,
+    },
+}
+
+/// Why the control plane would not authorize a relay leg.
+///
+/// The three refusing answers of `relay_lease::verdict`, which is where they
+/// are read. The other two it returns — "this proxy does not lease legs" and
+/// "might work next time" — are not refusals: the leg is opened anyway, so
+/// they never reach here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegRefusal {
+    /// **Permission is gone**, not just the leg: the connection was closed,
+    /// the grant withdrawn, this Endpoint revoked. Asking again asks the same
+    /// rule.
+    PermissionGone,
+    /// **The leg is gone, and only the leg.** The proxy holds no edge for this
+    /// session — it restarted, or the other party's lease lapsed. The
+    /// connection itself may be alive on a direct path, which is why this says
+    /// nothing about the session.
+    LegGone,
+    /// **The proxy has an edge, just not where this asked.** The session was
+    /// moved to another data plane; the operation can be repeated against the
+    /// relay the answer names, which nothing in this crate can re-home a live
+    /// leg onto.
+    Elsewhere,
+}
+
+impl LegRefusal {
+    /// What the caller can do about it.
+    fn outcome(&self, explain: &str) -> Outcome {
+        match self {
+            LegRefusal::PermissionGone => Outcome::Refused {
+                explain: explain.to_owned(),
+            },
+            LegRefusal::LegGone => Outcome::Vanished {
+                explain: explain.to_owned(),
+            },
+            LegRefusal::Elsewhere => Outcome::Rejected {
+                explain: explain.to_owned(),
+            },
+        }
+    }
 }
 
 impl SessionError {
     /// What the caller can do about it.
     ///
-    /// **The two that are not the proxy's answer are `Unreachable` and
-    /// `Malformed`**, and they are different on purpose: a relay leg that did
-    /// not come up is a network failure to try again, while an answer with no
-    /// relay edge is the control plane handing back something unusable —
-    /// retrying reaches the same allocator, and a caller that reads it as a
-    /// refusal gives up on access it actually has.
+    /// **Every arm has somewhere to ask.** `Token` and `Relay` both defer to
+    /// the type they carry, and `Malformed` is the one this enum answers for
+    /// itself: an answer with no relay edge is the control plane handing back
+    /// something unusable, so retrying reaches the same allocator and a
+    /// caller that reads it as a refusal gives up on access it actually has.
     pub fn outcome(&self) -> Outcome {
         match self {
             SessionError::Token(error) => error.outcome(),
@@ -124,19 +182,14 @@ impl SessionError {
             SessionError::Malformed { explain } => Outcome::Malformed {
                 explain: explain.clone(),
             },
-            SessionError::Relay { explain } => {
-                Outcome::Unreachable(isekai_p2p_core::outcome::Unreachable::Transport {
-                    explain: explain.clone(),
-                })
-            }
+            SessionError::Unauthorized { refusal, explain } => refusal.outcome(explain),
+            SessionError::Relay { answer, .. } => answer.outcome(),
         }
     }
 
-    /// The relay leg's failure, with its chain formatted in.
-    pub(crate) fn relay(attempt: &str, error: anyhow::Error) -> Self {
-        SessionError::Relay {
-            explain: format!("{attempt}: {error:#}"),
-        }
+    /// The relay leg's failure, kept as itself.
+    pub(crate) fn relay(attempt: &'static str, answer: RelayError) -> Self {
+        SessionError::Relay { attempt, answer }
     }
 
     /// A control-plane transport that would not even build.
@@ -241,19 +294,68 @@ mod tests {
         }
     }
 
-    /// A relay leg that did not come up is the network, and carries its chain.
+    /// **The three refusals are three different things to do**, and flattening
+    /// them was what made a withdrawn grant look like a relay that had
+    /// restarted — the first must stop, the second says nothing about the
+    /// session at all.
+    #[test]
+    fn the_three_ways_a_leg_is_refused_read_differently() {
+        let refused = |refusal| SessionError::Unauthorized {
+            refusal,
+            explain: "conn_abc: the proxy said so".to_owned(),
+        };
+        assert!(matches!(
+            refused(LegRefusal::PermissionGone).outcome(),
+            Outcome::Refused { .. },
+        ));
+        assert!(matches!(
+            refused(LegRefusal::LegGone).outcome(),
+            Outcome::Vanished { .. },
+        ));
+        assert!(matches!(
+            refused(LegRefusal::Elsewhere).outcome(),
+            Outcome::Rejected { .. },
+        ));
+    }
+
+    /// A relay leg that did not come up is the network, and carries its cause.
     #[test]
     fn a_relay_that_did_not_stand_up_is_unreachable_with_its_cause() {
         let error = SessionError::relay(
             "open the connect leg",
-            anyhow::anyhow!("connection refused").context("dialling the relay"),
+            RelayError::Unreachable {
+                explain: "dialling the relay: connection refused".to_owned(),
+            },
         );
         match error.outcome() {
             Outcome::Unreachable(isekai_p2p_core::outcome::Unreachable::Transport { explain }) => {
-                assert!(explain.contains("open the connect leg"), "{explain}");
                 assert!(explain.contains("dialling the relay"), "{explain}");
                 assert!(explain.contains("connection refused"), "{explain}");
             }
+            other => panic!("{other:?}"),
+        }
+        // The attempt is in the words either way, which is what the arm's own
+        // `Display` is for.
+        assert!(
+            error.to_string().contains("open the connect leg"),
+            "{error}"
+        );
+    }
+
+    /// **A refused leg is not a network failure**, which is the whole reason
+    /// this arm carries a type. A caller that retried a `403` would spend
+    /// round trips being told the same thing.
+    #[test]
+    fn a_refused_leg_is_settled_rather_than_unreachable() {
+        let error = SessionError::relay(
+            "open the connect leg",
+            RelayError::Refused {
+                status: 403,
+                explain: "the proxy refused the CONNECT-UDP with status 403 Forbidden".to_owned(),
+            },
+        );
+        match error.outcome() {
+            Outcome::Refused { explain } => assert!(explain.contains("403"), "{explain}"),
             other => panic!("{other:?}"),
         }
     }

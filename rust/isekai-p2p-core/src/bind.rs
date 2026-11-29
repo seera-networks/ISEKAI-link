@@ -28,7 +28,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use bytes::Bytes;
 use channel_masque::{
-    CONNECT_UDP_BIND_PATH, ForwardLimits, H3Channel, MasqueClient, MasqueClientMode,
+    ForwardLimits, H3Channel, MasqueClient, MasqueClientMode, CONNECT_UDP_BIND_PATH,
 };
 /// Re-exported so a caller of [`BindSession::inbound_activity`] can name what it
 /// gets back, and one draining [`BindSession::events`] can match on them,
@@ -37,10 +37,10 @@ pub use channel_masque::{InboundActivity, MasqueClientEvent};
 // The hook lives in [`crate::datapath`], beside the other carrier. Named here
 // because `RelayOptions` below holds one.
 use crate::datapath::DatapathHook;
-use h3_util::msquic_async::H3MsQuicAsyncConnector;
 use h3_util::msquic_async::h3_msquic_async::msquic_async;
-use http::Uri;
+use h3_util::msquic_async::H3MsQuicAsyncConnector;
 use http::header::{HeaderName, HeaderValue};
+use http::Uri;
 use http_body::Frame;
 use http_body_util::StreamBody;
 use tokio::sync::{mpsc, oneshot};
@@ -51,9 +51,9 @@ use tower::ServiceBuilder;
 use tower_http::auth::AddAuthorizationLayer;
 
 use crate::endpoint::EndpointKey;
-use crate::observed::{ObservedAddressWatch, spawn_observed_address_watch};
+use crate::observed::{spawn_observed_address_watch, ObservedAddressWatch};
 use crate::pop;
-use crate::transport::{AddressFamily, Liveness, make_client_config};
+use crate::transport::{make_client_config, AddressFamily, Liveness};
 
 /// How a relay leg's underlying QUIC connection is set up.
 ///
@@ -107,6 +107,142 @@ pub struct RelayOptions {
 ///
 /// So the signal is the explicit one. No relay chosen, dial what we are
 /// configured to trust.
+/// Why a relay leg did not stand up.
+///
+/// **Four answers, because what a caller should do differs for each.** Until
+/// this existed the two openers answered with one `anyhow::Error`, so a
+/// `403 relay-ticket-required` from a proxy with `--relay-require-ticket` on, a
+/// `masque_uri` that fails `check_relay_uri`, a local `UdpSocket::bind` that
+/// could not take the port, and a relay that never answered all arrived as the
+/// same thing -- and everything above read all four as "unreachable, try
+/// again". `isekai_p2p::SessionError::Relay` said so in its own documentation
+/// and asked for this.
+#[derive(Debug, thiserror::Error)]
+pub enum RelayError {
+    /// The target this leg was told to dial cannot be used.
+    ///
+    /// **Settled, and not the relay's fault.** The address came from the
+    /// control plane's answer (or the configuration), so the same answer names
+    /// the same unusable target: retrying reaches the same allocator.
+    #[error("{explain}")]
+    Target {
+        /// What was wrong with it.
+        explain: String,
+    },
+
+    /// Something this host had to do first failed, so **nothing was sent**.
+    ///
+    /// Binding the local socket, building the connector, assembling the
+    /// headers. Not the relay's answer and not the network's, which is why it
+    /// is apart from both.
+    #[error("{explain}")]
+    Local {
+        /// What failed here.
+        explain: String,
+    },
+
+    /// The relay answered, and refused.
+    ///
+    /// **This is the arm the whole type exists for.** A refusal is settled:
+    /// the same credential and the same ticket get the same answer, so a
+    /// caller that retries it is spending round trips to be told the same
+    /// thing. `status` is what to read -- the leg's protocol carries no
+    /// problem-details body a caller could consult.
+    #[error("{explain}")]
+    Refused {
+        /// What the relay answered with.
+        ///
+        /// **A number, not `http::StatusCode`.** This type is re-exported up
+        /// through `isekai-p2p` to `isekai-sdk`, whose whole promise is that
+        /// an app needs one dependency (D2 = B) -- a field typed on `http`
+        /// would make matching on it need that crate too, and a status is a
+        /// number with nothing lost.
+        status: u16,
+        /// The attempt and the answer, in words.
+        explain: String,
+    },
+
+    /// The relay did not answer, or stopped before the leg was established.
+    #[error("{explain}")]
+    Unreachable {
+        /// What was being attempted, and what the attempt said.
+        explain: String,
+    },
+}
+
+impl RelayError {
+    /// What the caller can do about it.
+    ///
+    /// **`Local` is reported as a transport failure, and that is the one
+    /// stretch here.** `Outcome` has no arm for "this host could not set
+    /// itself up", and inventing one would reach every reader of the type;
+    /// `Unreachable` at least does not lie about the remote -- nothing left
+    /// this host -- and the words say which half failed. A bound port can
+    /// also come free, so retrying is not always wrong.
+    ///
+    /// **A status is read, not a body.** The relay leg is MASQUE, not the
+    /// control plane's JSON, so there is no `kind` to consult: `401` means the
+    /// Endpoint Token is the thing to replace, `429`/`503` mean come back, and
+    /// everything else a relay says is a rule that will answer the same way.
+    /// `Busy::after` is `None` because this layer never sees the headers.
+    pub fn outcome(&self) -> crate::outcome::Outcome {
+        use crate::outcome::{Outcome, Unreachable};
+        match self {
+            RelayError::Target { explain } => Outcome::Malformed {
+                explain: explain.clone(),
+            },
+            RelayError::Local { explain } | RelayError::Unreachable { explain } => {
+                Outcome::Unreachable(Unreachable::Transport {
+                    explain: explain.clone(),
+                })
+            }
+            RelayError::Refused { status, explain } => match status {
+                401 => Outcome::Reauthenticate {
+                    explain: explain.clone(),
+                },
+                429 | 503 => Outcome::Busy {
+                    after: None,
+                    explain: explain.clone(),
+                },
+                _ => Outcome::Refused {
+                    explain: explain.clone(),
+                },
+            },
+        }
+    }
+
+    /// Read a MASQUE start failure for what it says.
+    ///
+    /// `channel_masque::Refused` travels inside `h3_util::Error`'s box, so the
+    /// status survives the trip and this is where it is asked for. Anything
+    /// else got no answer.
+    fn from_start(attempt: &str, error: &(dyn std::error::Error + 'static)) -> Self {
+        match find_refusal(error) {
+            Some(refused) => RelayError::Refused {
+                status: refused.status.as_u16(),
+                explain: format!("{attempt}: {refused}"),
+            },
+            None => RelayError::Unreachable {
+                explain: format!("{attempt}: {error}"),
+            },
+        }
+    }
+}
+
+/// The refusal in a chain, however deep the transport buried it.
+fn find_refusal<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a channel_masque::Refused> {
+    let mut at = Some(error);
+    while let Some(error) = at {
+        if let Some(refused) = error.downcast_ref::<channel_masque::Refused>() {
+            return Some(refused);
+        }
+        at = error.source();
+    }
+    None
+}
+
 fn relay_target(masque: &Uri, proxy_url: &str, dp_id: Option<&str>) -> anyhow::Result<Uri> {
     let Some(_) = dp_id else {
         return proxy_url.parse().context("invalid proxy target URI");
@@ -476,7 +612,7 @@ pub async fn open_bind_session(
     // it arrives in the connect *response*, while the options are built by the
     // application before that (plan Q7). `None` is today's behaviour.
     family: Option<AddressFamily>,
-) -> anyhow::Result<BindSession> {
+) -> Result<BindSession, RelayError> {
     open_bound_udp(
         target,
         endpoint_token,
@@ -547,7 +683,7 @@ pub async fn open_public_bind_session(
     // it arrives in the connect *response*, while the options are built by the
     // application before that (plan Q7). `None` is today's behaviour.
     family: Option<AddressFamily>,
-) -> anyhow::Result<BindSession> {
+) -> Result<BindSession, RelayError> {
     open_bound_udp(
         target,
         endpoint_token,
@@ -615,15 +751,19 @@ async fn open_bound_udp(
     // it arrives in the connect *response*, while the options are built by the
     // application before that (plan Q7). `None` is today's behaviour.
     family: Option<AddressFamily>,
-) -> anyhow::Result<BindSession> {
-    let uri: Uri = target.parse().context("invalid proxy target URI")?;
+) -> Result<BindSession, RelayError> {
+    let uri: Uri = target.parse().map_err(|e| RelayError::Target {
+        explain: format!("invalid proxy target URI: {e}"),
+    })?;
     // **Checked on this path too.** The connect leg validates inside
     // `relay_target`; a bind leg took its target on trust, so a
     // `relay_base_url` with no scheme — which `http::Uri` parses happily from
     // `host:port` — got as far as the transport and failed per request. The
     // lease loop would then retry that to the lapse, arriving at the same
     // ten-minute death this route was fixed to avoid.
-    check_relay_uri(&uri)?;
+    check_relay_uri(&uri).map_err(|e| RelayError::Target {
+        explain: format!("{e:#}"),
+    })?;
     // Taken before the URI is moved into the connector.
     let dialled = origin_of(&uri);
     let pop = sign_connect_udp(key, CONNECT_UDP_BIND_PATH);
@@ -639,7 +779,11 @@ async fn open_bound_udp(
         BoundUdp::BindLeg { .. } | BoundUdp::ConnectLeg { .. } => Liveness::RelayLeg,
     };
     let (connector, observed) =
-        relay_connector(uri.clone(), &opts, family, shutdown.clone(), liveness)?;
+        relay_connector(uri.clone(), &opts, family, shutdown.clone(), liveness).map_err(|e| {
+            RelayError::Local {
+                explain: format!("could not build the relay connector: {e:#}"),
+            }
+        })?;
     // **Armed against this function being dropped before it returns.**
     // Everything below runs on a task of its own holding a clone of
     // `shutdown`, and a `CancellationToken` does not cancel when a clone is
@@ -657,7 +801,9 @@ async fn open_bound_udp(
     // layers, what a request sends could only be checked by reading the stack —
     // so a test could confirm every helper and still miss a layer deleted from
     // the assembly, which is the one edit that turns a public bind into a leg.
-    let headers = bound_udp_headers(&pop, kind, ticket)?;
+    let headers = bound_udp_headers(&pop, kind, ticket).map_err(|e| RelayError::Local {
+        explain: format!("could not assemble the leg's headers: {e:#}"),
+    })?;
     let channel = ServiceBuilder::new()
         .layer(AddAuthorizationLayer::bearer(endpoint_token))
         .map_request(move |mut req: http::Request<_>| {
@@ -711,8 +857,11 @@ async fn open_bound_udp(
                 }
             }
             Err(e) => {
-                let _ = ready_tx.send(Err(anyhow::anyhow!(
-                    "failed to start MASQUE bind session: {e:?}"
+                // See the connect leg: the refusal is typed until something
+                // formats it.
+                let _ = ready_tx.send(Err(RelayError::from_start(
+                    "failed to start MASQUE bind session",
+                    &*e,
                 )));
             }
         }
@@ -736,9 +885,9 @@ async fn open_bound_udp(
         }
         Err(_) => {
             shutdown.cancel();
-            Err(anyhow::anyhow!(
-                "MASQUE bind session ended before it was established"
-            ))
+            Err(RelayError::Unreachable {
+                explain: "MASQUE bind session ended before it was established".to_owned(),
+            })
         }
     }
 }
@@ -865,8 +1014,10 @@ pub async fn open_connect_relay(
     // it arrives in the connect *response*, while the options are built by the
     // application before that (plan Q7). `None` is today's behaviour.
     family: Option<AddressFamily>,
-) -> anyhow::Result<ConnectRelay> {
-    let masque: Uri = masque_uri.parse().context("invalid masque_uri")?;
+) -> Result<ConnectRelay, RelayError> {
+    let masque: Uri = masque_uri.parse().map_err(|e| RelayError::Target {
+        explain: format!("invalid masque_uri: {e}"),
+    })?;
     let target_path = masque
         .path_and_query()
         .map(|pq| pq.as_str().to_owned())
@@ -885,7 +1036,9 @@ pub async fn open_connect_relay(
     //
     // `proxy_url` remains the fallback for a `masque_uri` with no authority,
     // which is what a control plane that has no registered relay still returns.
-    let uri = relay_target(&masque, proxy_url, dp_id)?;
+    let uri = relay_target(&masque, proxy_url, dp_id).map_err(|e| RelayError::Target {
+        explain: format!("{e:#}"),
+    })?;
     // Kept as the leg's own answer to "where did this go", so nothing has to
     // work it out again — see [`ConnectRelay::relay_origin`].
     let dialled = origin_of(&uri);
@@ -898,7 +1051,10 @@ pub async fn open_connect_relay(
         family,
         shutdown.clone(),
         Liveness::RelayLeg,
-    )?;
+    )
+    .map_err(|e| RelayError::Local {
+        explain: format!("could not build the relay connector: {e:#}"),
+    })?;
     // **Armed against this function being dropped before it returns.**
     // Everything below runs on a task of its own holding a clone of
     // `shutdown`, and a `CancellationToken` does not cancel when a clone is
@@ -914,7 +1070,12 @@ pub async fn open_connect_relay(
     // **An initiator's leg, which is not a bind leg.** It meets its peer on
     // the same session, and asks nothing about public addresses: it binds
     // an ephemeral loopback source rather than being handed an address.
-    let headers = bound_udp_headers(&pop, BoundUdp::ConnectLeg { connection_id }, ticket)?;
+    let headers =
+        bound_udp_headers(&pop, BoundUdp::ConnectLeg { connection_id }, ticket).map_err(|e| {
+            RelayError::Local {
+                explain: format!("could not assemble the leg's headers: {e:#}"),
+            }
+        })?;
     let channel = ServiceBuilder::new()
         .layer(AddAuthorizationLayer::bearer(endpoint_token))
         .map_request(move |mut req: http::Request<_>| {
@@ -925,14 +1086,17 @@ pub async fn open_connect_relay(
         })
         .service(channel);
 
-    let socket = Arc::new(
-        tokio::net::UdpSocket::bind(local_bind)
-            .await
-            .context("failed to bind local relay socket")?,
-    );
-    let local_addr = socket
-        .local_addr()
-        .context("failed to read local relay socket address")?;
+    let socket =
+        Arc::new(
+            tokio::net::UdpSocket::bind(local_bind)
+                .await
+                .map_err(|e| RelayError::Local {
+                    explain: format!("failed to bind local relay socket: {e}"),
+                })?,
+        );
+    let local_addr = socket.local_addr().map_err(|e| RelayError::Local {
+        explain: format!("failed to read local relay socket address: {e}"),
+    })?;
 
     let session_shutdown = shutdown.clone();
     // Moved out before the spawn, since `opts` is not `'static`-friendly as a
@@ -940,7 +1104,7 @@ pub async fn open_connect_relay(
     let datapath_hook = opts.datapath_hook.clone();
     // Signals that `start_connect_udp` has established the leg (or failed to),
     // and hands back the token that says when it stopped.
-    let (ready_tx, ready_rx) = oneshot::channel::<anyhow::Result<CancellationToken>>();
+    let (ready_tx, ready_rx) = oneshot::channel::<Result<CancellationToken, RelayError>>();
     let task = tokio::spawn(async move {
         let mut client = MasqueClient::new(channel, None);
         if let Some(hook) = datapath_hook {
@@ -954,8 +1118,14 @@ pub async fn open_connect_relay(
                 let _ = ready_tx.send(Ok(ended));
             }
             Err(e) => {
-                let _ = ready_tx.send(Err(anyhow::anyhow!(
-                    "failed to start CONNECT-UDP relay leg: {e:?}"
+                // **Read where the type still exists.** `channel_masque`'s
+                // refusal travels inside this boxed error, and formatting it
+                // here -- which is what this line used to do -- is what left
+                // every reader above unable to tell a refused leg from an
+                // unanswered one.
+                let _ = ready_tx.send(Err(RelayError::from_start(
+                    "failed to start CONNECT-UDP relay leg",
+                    &*e,
                 )));
                 return;
             }
@@ -980,9 +1150,9 @@ pub async fn open_connect_relay(
         }
         Err(_) => {
             shutdown.cancel();
-            Err(anyhow::anyhow!(
-                "CONNECT-UDP relay leg ended before it was established"
-            ))
+            Err(RelayError::Unreachable {
+                explain: "CONNECT-UDP relay leg ended before it was established".to_owned(),
+            })
         }
     }
 }
@@ -990,6 +1160,96 @@ pub async fn open_connect_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **The refusal has to survive the transport's own wrapping.** The
+    /// status comes back inside `h3_util::Error`'s box, and whatever layer
+    /// returned it may have wrapped it again -- so this walks the chain. A
+    /// `downcast_ref` on the outermost error alone would have missed it and
+    /// read every refusal as "no answer", which is the bug this type exists
+    /// to end.
+    #[test]
+    fn a_refusal_is_found_however_deep_the_transport_buried_it() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("sending the request")]
+        struct Wrapped(#[source] channel_masque::Refused);
+
+        let refused = channel_masque::Refused {
+            status: http::StatusCode::FORBIDDEN,
+            method: "CONNECT-UDP",
+        };
+        let read = RelayError::from_start("open the leg", &Wrapped(refused));
+        match read {
+            RelayError::Refused { status, explain } => {
+                assert_eq!(status, 403);
+                assert!(explain.contains("open the leg"), "{explain}");
+                assert!(explain.contains("403"), "{explain}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Anything that is not a refusal got no answer, which is the other half
+    /// of the same decision.
+    #[test]
+    fn a_failure_with_no_status_is_unreachable() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("connection refused")]
+        struct Transport;
+
+        match RelayError::from_start("open the leg", &Transport) {
+            RelayError::Unreachable { explain } => {
+                assert!(explain.contains("connection refused"), "{explain}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// **A status is read for what the caller should do**, and the three that
+    /// mean something different are worth pinning: a token to replace, a wait,
+    /// and a rule that will answer the same way.
+    #[test]
+    fn the_statuses_that_mean_something_different_are_read_differently() {
+        use crate::outcome::Outcome;
+        let refused = |status| RelayError::Refused {
+            status,
+            explain: "the relay said so".to_owned(),
+        };
+        assert!(matches!(
+            refused(401).outcome(),
+            Outcome::Reauthenticate { .. }
+        ));
+        assert!(matches!(refused(429).outcome(), Outcome::Busy { .. }));
+        assert!(matches!(refused(503).outcome(), Outcome::Busy { .. }));
+        assert!(matches!(refused(403).outcome(), Outcome::Refused { .. }));
+        assert!(matches!(refused(400).outcome(), Outcome::Refused { .. }));
+    }
+
+    /// **The target and the local half are not the network.** Reading either
+    /// as unreachable is what a caller's retry loop then spends its attempts
+    /// on; the target one is a disagreement with the control plane, which is
+    /// what `Malformed` says.
+    #[test]
+    fn a_bad_target_is_malformed_and_a_local_failure_says_so() {
+        use crate::outcome::{Outcome, Unreachable};
+        match (RelayError::Target {
+            explain: "relay URL has no scheme".to_owned(),
+        })
+        .outcome()
+        {
+            Outcome::Malformed { explain } => assert!(explain.contains("scheme"), "{explain}"),
+            other => panic!("{other:?}"),
+        }
+        match (RelayError::Local {
+            explain: "failed to bind local relay socket: address in use".to_owned(),
+        })
+        .outcome()
+        {
+            Outcome::Unreachable(Unreachable::Transport { explain }) => {
+                assert!(explain.contains("address in use"), "{explain}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 
     /// The names a request would carry, in order.
     fn names(headers: &[(HeaderName, HeaderValue)]) -> Vec<&str> {
@@ -1149,10 +1409,10 @@ mod tests {
             "a relay leg must not be opened over plaintext",
         );
     }
-    use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use p256::ecdsa::Signature;
+    use base64::Engine as _;
     use p256::ecdsa::signature::Verifier;
+    use p256::ecdsa::Signature;
 
     /// What the proxy verifies: the signature covers `CONNECT`, the exact path
     /// on the wire, and an empty body — never the capsule stream.
@@ -1172,11 +1432,9 @@ mod tests {
         );
         let sig = Signature::from_der(&URL_SAFE_NO_PAD.decode(&pop.signature).unwrap()).unwrap();
         let public = p256::PublicKey::from_jwk_str(&key.public_jwk().to_string()).unwrap();
-        assert!(
-            p256::ecdsa::VerifyingKey::from(public)
-                .verify(canonical.as_bytes(), &sig)
-                .is_ok()
-        );
+        assert!(p256::ecdsa::VerifyingKey::from(public)
+            .verify(canonical.as_bytes(), &sig)
+            .is_ok());
         // A signature made for the bind path must not verify for a relay leg's
         // concrete target: the path is bound by the signature.
         let other = pop::canonical_pop_string(
