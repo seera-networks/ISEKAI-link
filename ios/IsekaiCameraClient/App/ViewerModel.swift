@@ -54,7 +54,7 @@ final class ViewerModel: ObservableObject {
     /// grant's label, the other the Endpoint's name), but they are both "which
     /// device is this", and two different answers on the same server is how a
     /// person ends up unable to match them up.
-    private var thisDevice: String { UIDevice.current.name }
+    private let thisDevice = UIDevice.current.name
 
     private var session: ViewerSession?
     private var sink: ViewerSink?
@@ -116,6 +116,10 @@ final class ViewerModel: ObservableObject {
     func pair(with code: String) {
         let code = code.trimmed
         guard !code.isEmpty else { return }
+        // Read out here rather than reached for through `self` inside the
+        // closure: the closure escapes, and everything else it needs arrives
+        // as a parameter for exactly that reason.
+        let device = thisDevice
         runControlPlane { config, pem, token in
             // Pairing answers with the list as well, so there is no second
             // round trip to read back what it just changed.
@@ -124,7 +128,7 @@ final class ViewerModel: ObservableObject {
                 endpointKeyPem: pem,
                 auth0Token: token,
                 code: code,
-                label: thisDevice
+                label: device
             )
             return { model in
                 model.cameras = paired.cameras
