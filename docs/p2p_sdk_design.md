@@ -1,9 +1,9 @@
 # SDK の設計 — 7 群から面を決める
 
 - status: 設計（§9 Q1 の答え）。**判断は 17 すべて決定済み**。§7 段 1 / 2a /
-  2b / 2b′ / 2c / 3a / 3b / 4a / 4b / **5a（portal FFI の載せ替え ＋ D6）**
-  実装済み。残りは 5b（カメラ FFI の D6）と段 6（通知）
-- version: 0.24
+  2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / **5b（カメラ FFI の D6）**
+  実装済み。残りは**段 6（通知）のみ**
+- version: 0.25
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1171,6 +1171,29 @@ A を選べなかった理由はそこにある —— 転送リンクは秘密�
 「送る前に断る」能力**を一緒に消しうる。寄せた先が広い入口なら、
 **同じ判断を引き換えずに問える関数**を一緒に出す。
 
+### 3.19 段 5b — 固定値は、間違ったプラットフォームを名乗っていた
+
+**`"ios-camera-client"` は Android のカメラアプリの登録名でもあった。** この
+FFI は iOS と Android の**両方**から呼ばれるのに、名前はクレートの中に 1 つ
+固定されていたからである。D6 が外に出す理由としてはこれが最も具体的で、
+portal 側（`portal-client-android`、Android だけ）には無かった問題である。
+
+**それでも既定値は変えていない。** 変えると**既に pair した人の登録名が
+改名される** —— 相手の一覧に出る文字列なので、これは製品judgement である。
+Swift / Kotlin の呼び出し側に「`UIDevice.current.model` / `Build.MODEL` を
+渡せば直る」と書いて選べるようにした（段 5a と同じ形）。
+
+**narrowing の検査も持ち込んだ**（§3.18 の 2 つ目）。`Narrowing` の doc が
+「空の *リスト* はサーバが文字どおり受け取り、`200` で、繋がらないトークンに
+なる」と書いているので、**空 → `None`**（上限）の対応と、「このセッションの
+protocol を含み得ない一覧」を**送る前に断る**検査を、2 つの `P2pConfig` を
+組む箇所で共有する 3 つの関数（`device_name_of` / `narrowing_of` /
+`check_narrowing`）にまとめた。**2 箇所が別々に組んでいた**ことが、固定値が
+2 箇所に散っていた原因そのものである。
+
+**`Narrowing` は `camera-core` が再輸出していなかった。** `P2pConfig` の
+フィールドが名乗っている型なので、アプリがそれを埋めるなら型も要る。出した。
+
 ## 4. 横断的な事項
 
 ### 4.1 エラー — 既決（Q2）
@@ -1371,10 +1394,10 @@ Q5（通知）と Q7（FFI 統合）は §4.2 / §4.4 に答えがあり、`Fram
    `PortalConfig` が `device_name` と `protocols` を受ける。lock も作り直した。
    レビューで**「送る前に断る」が 2 つ戻った** —— `redeems_as` と
    narrowing の検査（§3.18）。
-5b. **カメラ FFI の D6** — `isekai-client-ffi` も同じ 2 値を固定している
-   （`ios-camera-client` ＋ `narrowing: Default`、2 箇所）。**載せ替える先は無い**
-   （この FFI は `camera-core` 経由で、`isekai-p2p` に直接依存していない）ので、
-   やるのは D6 だけである。
+5b. **カメラ FFI の D6**（実装済み）— `isekai-client-ffi` も同じ 2 値を固定して
+   いた（`ios-camera-client` ＋ `narrowing: Default`、2 箇所）。**載せ替える先は
+   無い**（この FFI は `camera-core` 経由で、`isekai-p2p` に直接依存していない）
+   ので、やったのは D6 だけ。**固定値の方が portal より悪かった**（§3.19）。
 5（旧）. **FFI 2 本を facade に載せ替える** + **D6 の 2 項目**を同時に出す（§3.5）。
    Kotlin / Swift に届く変更はこの 1 回にまとめる。
    **`portal-client-ffi` は自分のワークスペース**で、自分の tracked な

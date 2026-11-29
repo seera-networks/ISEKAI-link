@@ -56,6 +56,8 @@ pub use isekai_p2p::agent::{CertBundle, EndpointToken, ObservedAddressWatch, Rel
 /// Token renewable for longer than one access token's lifetime.
 pub use isekai_p2p::{auth0, AssertionSource, Auth0TokenSource, Credential, StaticAuth0Token};
 pub use isekai_p2p::{issue_endpoint_token, load_or_generate_key, InitiatorSession, P2pConfig};
+// Named by `P2pConfig`'s own field, so an app that fills it in needs the type.
+pub use isekai_p2p::Narrowing;
 
 /// Open the msquic registration an application should run everything on.
 ///

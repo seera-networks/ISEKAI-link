@@ -446,6 +446,15 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
             listenerId = s.listenerId.trim(),
             expectedEndpoint = s.expectedEndpoint.trim(),
             register = s.register,
+            // The values that keep today's behaviour. Both are worth changing
+            // on purpose: `Build.MODEL` so a person with two devices can tell
+            // their registrations apart -- and so this app stops registering
+            // as `ios-camera-client`, which is what the shared default says --
+            // and a protocol list so a stolen token reaches nothing else.
+            // Both change what people see, so they are a product decision
+            // rather than a refactor's.
+            deviceName = "",
+            protocols = emptyList(),
             insecureSkipVerify = allowsInsecureTls && s.insecureSkipVerify,
             enableMigration = s.enableMigration,
             logFilter = s.logFilter.trim(),

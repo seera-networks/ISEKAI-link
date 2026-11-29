@@ -319,6 +319,15 @@ final class ViewerModel: ObservableObject {
             listenerId: settings.listenerID.trimmed,
             expectedEndpoint: settings.expectedEndpoint.trimmed,
             register: settings.register,
+            // The values that keep today's behaviour. Both are worth changing
+            // on purpose: `UIDevice.current.model` so a person with two
+            // devices can tell their registrations apart (and so an Android
+            // viewer stops registering as `ios-camera-client`), and a protocol
+            // list so a stolen token reaches nothing else. Both change what
+            // people see, so they are a product decision rather than a
+            // refactor's.
+            deviceName: "",
+            protocols: [],
             insecureSkipVerify: Self.allowsInsecureTLS && settings.insecureSkipVerify,
             enableMigration: settings.enableMigration,
             logFilter: settings.logFilter.trimmed
