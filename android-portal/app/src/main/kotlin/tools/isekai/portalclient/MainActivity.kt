@@ -344,6 +344,19 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     var route by remember { mutableStateOf<PathStatus?>(null) }
     var rttMs by remember { mutableStateOf<Double?>(null) }
     /**
+     * Which attempt `route`/`rttMs` describe.
+     *
+     * **Held rather than filtered, because the first route can arrive too
+     * early.** The loop that publishes it starts as soon as the forward is
+     * bound, which is *inside* the `portalConnect` call -- so the collector
+     * can see it before `connectSession` resumes and sets `liveAttempt`.
+     * Dropping it there would be permanent: `on_path` is only called on a
+     * change, so a session that connects over the relay and never gets a
+     * direct path has exactly one route to report in its whole life. Kept
+     * with its attempt id and shown once that attempt is the live one.
+     */
+    var newsAttempt by remember { mutableStateOf(0L) }
+    /**
      * The last attempt reported ended, whether or not its session was adopted
      * by then.
      *
@@ -497,9 +510,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             session = s
             liveAttempt = attempt
             adoptedAt = SystemClock.elapsedRealtime()
-            // Whatever the last session's route was, it is not this one's.
-            route = null
-            rttMs = null
             localPort = s.localPort().toInt()
             statusIsError = false
             status = "Connected -- forwarding to \"${backend.service}\" on 127.0.0.1:${localPort}"
@@ -682,12 +692,24 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // The route and the numbers are only about the session on screen.
             // An attempt that was never adopted, or one already replaced, has
             // nothing to describe.
+            // **Kept against the attempt, not matched against the live one.**
+            // See `newsAttempt`: the first route can arrive before the session
+            // it describes has been adopted, and there may never be a second.
+            // Anything from an attempt already superseded is dropped.
             if (news is SessionNews.Route) {
-                if (news.attempt == liveAttempt) route = news.status
+                if (news.attempt >= newsAttempt) {
+                    if (news.attempt != newsAttempt) rttMs = null
+                    newsAttempt = news.attempt
+                    route = news.status
+                }
                 continue
             }
             if (news is SessionNews.Rtt) {
-                if (news.attempt == liveAttempt) rttMs = news.millis
+                if (news.attempt >= newsAttempt) {
+                    if (news.attempt != newsAttempt) route = null
+                    newsAttempt = news.attempt
+                    rttMs = news.millis
+                }
                 continue
             }
             val event = news as SessionNews.State
@@ -719,8 +741,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 val ending = session
                 session = null
                 localPort = null
-                route = null
-                rttMs = null
                 flapped = SystemClock.elapsedRealtime() - adoptedAt < REDIAL_FLOOR_MS
                 // **Dropping it is not free any more.** `ENDED` is reported
                 // before the teardown, so this handle is still mid-close:
@@ -1010,16 +1030,21 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             )
         }
 
-        // **Only while something is forwarding.** A route with no session is
-        // either stale or about to be, and a line that lingers after the
-        // tunnel is gone is worse than no line.
-        routeLine(route, rttMs)?.takeIf { session != null }?.let {
-            Text(
-                it,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        // **Only while the session it describes is the live one.** A route
+        // with no session is either stale or about to be, and a line that
+        // lingers after the tunnel is gone is worse than no line -- while a
+        // route that arrived before its session was adopted is the only one
+        // there will be, so it is held until this is true rather than
+        // dropped.
+        routeLine(route, rttMs)
+            ?.takeIf { session != null && newsAttempt == liveAttempt }
+            ?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
     }
 }
 

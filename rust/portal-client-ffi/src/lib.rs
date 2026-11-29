@@ -275,9 +275,13 @@ impl PathInfo {
 pub struct PathStatus {
     /// The relay path, while it can still be fallen back to.
     pub relay: Option<PathInfo>,
-    /// Every direct path that has validated. More than one is possible; the
-    /// camera's equivalent says `Option` because its loop only ever keeps the
-    /// latest.
+    /// The direct paths this connection has, **including the one carrying
+    /// traffic**. More than one is possible, which is why this is a list
+    /// where the camera's equivalent is an `Option`.
+    ///
+    /// Against a peer with no multipath there are no path ids to table, so
+    /// the only entry is the one in use -- see `Paths::snapshot`, which is
+    /// what keeps this from saying "on a direct path" beside an empty list.
     pub direct: Vec<PathInfo>,
     /// Whether the relay is carrying traffic right now.
     pub on_relay: bool,
@@ -298,10 +302,8 @@ impl From<portal_core::path::PathSnapshot> for PathStatus {
 /// **The precedent is `isekai-client-ffi`'s `FrameSink`**, which has passed
 /// state, paths, round trips and log lines across this boundary since before
 /// this crate had any callback at all (`docs/p2p_sdk_design.md` §4.2). This is
-/// the half of it a forward has: `on_frame` is the camera's own, and paths and
-/// round trips are stage 6b, because the loop that knows them
-/// (`portal_core::path::keep_on_the_best_path`) reports to `tracing` and has
-/// nowhere to send them yet.
+/// the half of it a forward has: `on_frame` is the camera's own, and the rest
+/// is here.
 ///
 /// **A terminal state follows `Forwarding`, not `Connecting`.** A [`connect`]
 /// that fails before the port is bound — the dial timing out, the proxy
@@ -312,8 +314,15 @@ impl From<portal_core::path::PathSnapshot> for PathStatus {
 ///
 /// **Called from whichever thread the event happened on.** `Connecting` and
 /// `Forwarding` arrive on the thread that called [`connect`], before it
-/// returns; the terminal state arrives on one of the session's own. Do not
-/// block in here, and do not assume a main thread.
+/// returns; the terminal state, the routes and the round trips arrive on
+/// workers of the session's own runtime. Do not block in here, and do not
+/// assume a main thread.
+///
+/// **A route can arrive before `connect` returns, too.** The loop that
+/// publishes it starts as soon as the forward is bound, which is inside that
+/// call -- so a caller that files these against a session it has not been
+/// handed yet has to hold the route rather than drop it. There may never be
+/// a second one: `on_path` is only called on a change.
 #[uniffi::export(callback_interface)]
 pub trait SessionObserver: Send + Sync {
     /// A state transition, with the detail that state documents.

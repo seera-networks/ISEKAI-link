@@ -547,16 +547,30 @@ impl Paths {
         self.preferred = Some(pair);
     }
 
-    /// Whether the grace window is running for this pair.
     /// What a caller that shows the route needs, taken whole.
+    ///
+    /// **The path in use is in `direct` even when the table is not.** Against
+    /// a peer with no multipath there are no path ids, so the `awaiting_id`
+    /// grace expires and the old switch carries the traffic without anything
+    /// ever being inserted -- which would publish "on a direct path" beside
+    /// an empty list of them. `preferred` is only ever a direct pair (both
+    /// `now_carrying` callers are a `MoveOnto` and that switch), so adding it
+    /// is saying what is there rather than inventing it.
     fn snapshot(&self) -> PathSnapshot {
+        let mut direct: Vec<Pair> = self.direct.keys().copied().collect();
+        if let Some(carrying) = self.preferred {
+            if !direct.contains(&carrying) {
+                direct.push(carrying);
+            }
+        }
         PathSnapshot {
             relay: self.fall_back().map(|relay| relay.pair),
-            direct: self.direct.keys().copied().collect(),
+            direct,
             carrying: self.preferred,
         }
     }
 
+    /// Whether the grace window is running for this pair.
     fn stop_waiting_for(&mut self, pair: Pair) {
         if self.awaiting_id.is_some_and(|(waiting, _)| waiting == pair) {
             self.awaiting_id = None;
@@ -897,7 +911,18 @@ pub async fn keep_on_the_best_path(
                         Err(e) => tracing::debug!("could not read connection stats: {e}"),
                     }
                 }
-                if report_paths(&conn, paths.preferred, &paths.direct, &mut stalled, &reports) {
+                if report_paths(
+                    &conn,
+                    paths.preferred,
+                    &paths.direct,
+                    // **Which path the relay is on now**, which is not
+                    // `RELAY_PATH_ID` once a restarted one has been
+                    // re-attached -- and `None` once there is no relay left
+                    // to fall back to.
+                    paths.fall_back(),
+                    &mut stalled,
+                    &reports,
+                ) {
                     let stale = paths.preferred;
                     match paths.fall_back() {
                         Some(relay) => {
@@ -1183,6 +1208,7 @@ fn report_paths(
     conn: &Connection,
     preferred: Option<(SocketAddr, SocketAddr)>,
     direct: &BTreeMap<(SocketAddr, SocketAddr), u32>,
+    relay: Option<RelayPath>,
     stalled: &mut Stalled,
     reports: &PathReports,
 ) -> bool {
@@ -1207,15 +1233,23 @@ fn report_paths(
     }
     // **The one carrying traffic, not the best of them.** A direct path held
     // as backup has a round trip too, and reporting that would say the
-    // forward is faster than it is. Nothing preferred is the relay carrying,
-    // which keeps `RELAY_PATH_ID` under multipath and is the only entry
-    // without it.
-    let carrying = match preferred {
-        Some(pair) => preferred_entry(&paths, pair, direct),
-        None => paths
-            .iter()
-            .find(|p| p.PathId == RELAY_PATH_ID)
-            .or_else(|| paths.first()),
+    // forward is faster than it is.
+    let carrying = match (preferred, relay) {
+        (Some(pair), _) => preferred_entry(&paths, pair, direct),
+        // **Nothing preferred is the relay carrying, and its id moves.** A
+        // restarted relay is re-attached as a path of its own (P4), so
+        // `RELAY_PATH_ID` would name the abandoned leg -- whose numbers are
+        // frozen, because nothing is acknowledged there any more.
+        (None, Some(relay)) => entry_with_id(&paths, relay.path_id).or_else(|| {
+            // One path and no id to match is the connection with no
+            // multipath: it is the one carrying, whatever it is called. The
+            // same reading `preferred_entry` makes for a switched path.
+            (paths.len() == 1).then(|| paths.first()).flatten()
+        }),
+        // No preference and no relay left to fall back to: nothing is
+        // carrying anything, and a number here would describe a path that is
+        // not in use.
+        (None, None) => None,
     };
     reports.sample(carrying.map(|p| Duration::from_micros(p.Rtt)));
 
@@ -1296,12 +1330,21 @@ fn preferred_entry<'a>(
         // the swap described above.
         return paths.first();
     };
+    entry_with_id(paths, path_id)
+}
+
+/// The one entry with this id, or nothing.
+///
+/// **Nothing covers two cases, and both mean "do not guess".** No entry with
+/// the id, and *two* of them -- which `a_shared_path_id_is_refused_rather_than_guessed`
+/// pins, because the wrong path here is a healthy one.
+fn entry_with_id(
+    paths: &[msquic::ffi::QUIC_PATH_STATISTICS],
+    path_id: u32,
+) -> Option<&msquic::ffi::QUIC_PATH_STATISTICS> {
     let mut matching = paths.iter().filter(|p| p.PathId == path_id);
     let first = matching.next()?;
-    match matching.next() {
-        None => Some(first),
-        Some(_) => None,
-    }
+    matching.next().is_none().then_some(first)
 }
 
 /// Wait until `deadline`, or forever if there is none.
@@ -1732,6 +1775,53 @@ mod tests {
         assert_eq!(moved.relay, Some(replacement));
         assert_eq!(moved.direct, vec![direct]);
         assert_eq!(moved.carrying, Some(direct));
+    }
+
+    /// **The path in use is always in the list.** Without multipath there are
+    /// no ids, so nothing is ever inserted into `direct` and the old switch
+    /// carries the traffic -- which used to publish `carrying: Some(..)`
+    /// beside an empty `direct`, so anything rendering the list said "direct"
+    /// with no direct path to show.
+    #[test]
+    fn the_path_in_use_is_in_the_list_even_with_no_multipath() {
+        let mut paths = watching();
+        let switched = (addr(3), addr(4));
+        // What the no-multipath branch does: prefer it without `added`.
+        paths.now_carrying(switched);
+        assert!(paths.direct.is_empty(), "no id, so nothing was tabled");
+
+        let snapshot = paths.snapshot();
+        assert_eq!(snapshot.carrying, Some(switched));
+        assert_eq!(snapshot.direct, vec![switched]);
+
+        // And it is not listed twice once the id does arrive.
+        paths.added(switched, 7);
+        assert_eq!(paths.snapshot().direct, vec![switched]);
+    }
+
+    /// **The relay's id moves.** Since a restarted relay is re-attached as a
+    /// path of its own, the sample for "nothing preferred" has to be read
+    /// from the path the relay is on *now* -- `RELAY_PATH_ID` would name the
+    /// abandoned leg, whose numbers stop moving because nothing is
+    /// acknowledged there any more.
+    #[test]
+    fn the_relay_carrying_is_read_from_the_path_it_is_on_now() {
+        let mut paths = watching();
+        assert_eq!(paths.fall_back().map(|r| r.path_id), Some(RELAY_PATH_ID));
+
+        // The leg moves, the way `on_the_relay_leg_moving` arranges it.
+        let replacement = (addr(8), addr(9));
+        paths.opening_to(replacement.1, at(tokio::time::Instant::now(), 10));
+        paths.added(replacement, 11);
+        assert_eq!(paths.fall_back().map(|r| r.path_id), Some(11));
+
+        // Which is the id the sample is taken from: the old entry is still
+        // in the statistics and would have been chosen by its name.
+        let stats = [entry(RELAY_PATH_ID, 90_000), entry(11, 7_000)];
+        assert_eq!(
+            entry_with_id(&stats, paths.fall_back().expect("a relay").path_id).map(|e| e.Rtt),
+            Some(7_000),
+        );
     }
 
     /// **A snapshot that has not changed must not wake anyone.** The loop
