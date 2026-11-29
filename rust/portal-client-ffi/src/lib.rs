@@ -20,10 +20,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use isekai_p2p::agent::{pairing_code_from_input, EndpointKey};
-use isekai_p2p::auth::Auth0TokenSource;
-use isekai_p2p::auth0::{Auth0Config, Auth0Tokens, RefreshingAuth0Token};
-use isekai_p2p::{P2pConfig, PeerDirectory};
+use isekai_sdk::{
+    Auth0Config, Auth0TokenSource, Auth0Tokens, Credential, Deadlines, EndpointKey, Narrowing,
+    P2pConfig, Redeemed, RefreshingAuth0Token, Sdk,
+};
 use portal_core::session::{connect as session_connect, Reach};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -65,8 +65,29 @@ pub struct PortalConfig {
     pub service: String,
     pub expected_endpoint: String,
     pub register: bool,
+    /// What this Endpoint is called in the owner's own listing.
+    ///
+    /// **The app's decision, not the SDK's default** (D6 = A). It was fixed
+    /// here as `portal-client-android`, which is a reasonable thing for *this*
+    /// app to say and not something a library should decide for every caller:
+    /// a person with two phones cannot tell their registrations apart. Empty
+    /// keeps the old string, so a caller that does not care need not choose.
+    pub device_name: String,
+    /// The protocols to narrow the Endpoint Token to, if any.
+    ///
+    /// **Empty is the ceiling**, which is what this app had: a token carrying
+    /// every protocol its user is entitled to. Naming one — the service this
+    /// app actually forwards — keeps a stolen token from reaching the rest
+    /// (§3.1 of the identity spec, and `portal-client --agent` does the same
+    /// for the same reason).
+    ///
+    /// The other two axes of a narrowing, `permissions` and `gateways`, are not
+    /// here: nothing in this app has a use for them yet, and a record field
+    /// cannot be added later without a change that reaches Kotlin and Swift —
+    /// which is the trade this chose deliberately (`p2p_sdk_design.md` D6).
+    pub protocols: Vec<String>,
 }
-isekai_p2p::redacted_debug!(
+isekai_sdk::redacted_debug!(
     PortalConfig {
         identity_url,
         proxy_url,
@@ -74,6 +95,8 @@ isekai_p2p::redacted_debug!(
         service,
         expected_endpoint,
         register,
+        device_name,
+        protocols,
     } redacting { auth0_token }
 );
 
@@ -136,14 +159,38 @@ fn build_p2p_config(
         identity_url: config.identity_url.clone(),
         identity_http3: false,
         proxy_url: config.proxy_url.clone(),
-        credential: isekai_p2p::Credential::auth0(config.auth0_token.clone(), auth0, register),
+        credential: Credential::auth0(config.auth0_token.clone(), auth0, register),
         protocol: config.protocol.clone(),
-        device_name: Some("portal-client-android".to_owned()),
+        device_name: Some(match config.device_name.trim() {
+            "" => DEFAULT_DEVICE_NAME.to_owned(),
+            named => named.to_owned(),
+        }),
         token_ttl: None,
         key,
-        narrowing: Default::default(),
+        narrowing: Narrowing {
+            // **Empty means the ceiling, not "no protocols".** `None` is what
+            // asks for everything the user is entitled to, which is what this
+            // app had before it could say otherwise.
+            protocols: (!config.protocols.is_empty()).then(|| config.protocols.clone()),
+            ..Default::default()
+        },
     }
 }
+
+/// What the owner's own listing calls the Grant this app redeems.
+///
+/// **Not `device_name`, which names the *Endpoint*.** The two were the same
+/// string before and answer different questions: one is what the person who
+/// let this app in sees beside the Grant, the other is how this Endpoint is
+/// registered. Only the second is D6's, so this one stays fixed — an app label
+/// is this app's to choose, and it has chosen.
+const PAIRING_LABEL: &str = "portal-client-android";
+
+/// What this Endpoint is called when the app does not say.
+///
+/// Kept so that an app that passes an empty `device_name` registers under the
+/// name it always did, rather than under none.
+const DEFAULT_DEVICE_NAME: &str = "portal-client-android";
 
 /// How long [`pair_with_code`] waits for the whole redemption (an optional
 /// Endpoint registration, opening the proxy connection, then the pairing
@@ -187,49 +234,46 @@ pub fn pair_with_code(
     let register = config.register;
 
     runtime.block_on(async {
-        tokio::time::timeout(APP_PAIR_DEADLINE, async {
-            let cfg = build_p2p_config(&config, key, register, None);
-            if register {
-                isekai_p2p::issue_endpoint_token(&cfg)
-                    .await
-                    // **Through `anyhow`, because `TokenError` is typed.**
-                    // `{:#}` is `anyhow::Error`'s flag: on the typed error it
-                    // prints only the one sentence that layer adds, so the
-                    // status and the problem document -- the whole of what the
-                    // phone can show a person who was refused -- arrive only
-                    // this way. The other `{e:#}` sites here are on
-                    // `anyhow::Result` calls and are right as they stand.
-                    .map_err(|e| PortalError::Pair(format!("{:#}", anyhow::Error::from(e))))?;
+        // **One call, and the deadline is the handle's.** `Deadlines::redeem`
+        // is this constant -- the facade took the number from here (D7 = C) --
+        // so the wait, the elapse and the message for it are the SDK's now
+        // instead of a `timeout` wrapped around three calls.
+        //
+        // The registration is not a separate step either: the credential says
+        // `register`, and the token the redemption needs is issued once with
+        // it. What the two calls here used to arrange -- register, then build a
+        // second config so the pairing would not register again -- is what the
+        // credential's own cell does.
+        let sdk = Sdk::open(build_p2p_config(&config, key, register, None))
+            .with_deadlines(Deadlines::default().with_redeem(APP_PAIR_DEADLINE));
+        // Whatever the user scanned, pasted or typed: a pairing URI, or the
+        // eight characters with or without their dash. `redeem` normalises it
+        // and refuses the kinds of secret that are not pairing codes by name,
+        // which is a thing this app could not say before.
+        let grant = match sdk.redeem(&code, Some(PAIRING_LABEL)).await {
+            Ok(Redeemed::Paired(grant)) => grant,
+            // Nothing else can come back from a pairing code, and saying so
+            // beats a silent `_`: if the facade ever answers something new
+            // here, this is where it should stop.
+            Ok(other) => {
+                return Err(PortalError::Pair(format!(
+                    "that redeemed as something other than a pairing: {other:?}"
+                )))
             }
-            let cfg = P2pConfig {
-                credential: isekai_p2p::Credential::auth0(config.auth0_token.clone(), None, false),
-                ..cfg
-            };
+            Err(e) => {
+                // **Through `anyhow`, because `SdkError` is typed.** `{:#}` is
+                // `anyhow::Error`'s flag; on the typed error it prints only the
+                // sentence that layer adds, so the status, the problem document
+                // and the reason behind a refusal -- the whole of what the phone
+                // can show a person -- arrive only this way.
+                return Err(PortalError::Pair(format!("{:#}", anyhow::Error::from(e))));
+            }
+        };
 
-            // Accepts whatever the user scanned, pasted or typed: a pairing
-            // URI, or the eight characters with or without their dash —
-            // same normalization `portal-client --pair` applies.
-            let code = pairing_code_from_input(&code);
-
-            let pd = PeerDirectory::open(&cfg)
-                .await
-                .map_err(|e| PortalError::Pair(format!("{e:#}")))?;
-            let grant = pd
-                .pair(&code, Some("portal-client-android"))
-                .await
-                .map_err(|e| PortalError::Pair(format!("{e:#}")))?;
-
-            Ok(PortalConfig {
-                expected_endpoint: grant.owner_endpoint,
-                register: false,
-                ..config
-            })
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(PortalError::Pair(format!(
-                "no response from the proxy within {APP_PAIR_DEADLINE:?}"
-            )))
+        Ok(PortalConfig {
+            expected_endpoint: grant.owner_endpoint,
+            register: false,
+            ..config
         })
     })
 }

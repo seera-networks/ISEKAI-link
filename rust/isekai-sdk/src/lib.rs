@@ -81,6 +81,14 @@ pub use isekai_p2p::{
 // or `from_pkcs8_pem`, whose error type is re-exported nowhere. A facade that
 // forces a second dependency for one function is not the facade D2 = B chose.
 pub use isekai_p2p::load_or_generate_key;
+// **The refreshing token source, and what it takes to build one.** D4 = A put
+// both credential seams out as traits; an app that signs a person in needs the
+// *implementation* too — `StaticAuth0Token` above is only useful for a token
+// somebody else keeps current. Without these three, "I want refreshing tokens"
+// means a second dependency, which is the thing D2 = B set out to remove.
+pub use isekai_p2p::auth0::{Auth0Config, Auth0Tokens, RefreshingAuth0Token};
+// `Debug` that leaves secrets out, for an app whose own config holds one.
+pub use isekai_p2p::redacted_debug;
 // **Both credential seams go out, and both are traits** (D4 = A). `Auth0` is
 // the path a person signs in on and `AssertionSource` the one an unattended
 // workload proves itself on; exporting only one of them would leave a caller

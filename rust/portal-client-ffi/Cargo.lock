@@ -1423,6 +1423,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "isekai-sdk"
+version = "0.1.0"
+dependencies = [
+ "isekai-p2p",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1842,8 +1849,8 @@ name = "portal-client-ffi"
 version = "0.10.2"
 dependencies = [
  "anyhow",
- "isekai-p2p",
  "isekai-privacy",
+ "isekai-sdk",
  "msquic-async",
  "portal-core",
  "thiserror 2.0.20",

@@ -28,7 +28,11 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tracing = "0.1.40"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "time", "tracing-log"] }
 msquic-async = { path = "../../submodules/msquic-async-rs/msquic-async", default-features = false, features = ["tokio", "msquic-seera"] }
-isekai-p2p = { path = "../isekai-p2p" }
+# **The facade, not `isekai-p2p`** (§7 stage 5). What this crate reaches —
+# the credential seams, a config, redeeming a code, the readings — is what
+# `isekai-sdk` promises; `portal-core` stays beside it because the port
+# forwarding is portal's own protocol and not the SDK's (D17 = A).
+isekai-sdk = { path = "../isekai-sdk" }
 portal-core = { path = "../portal-core" }
 # The privacy policy the app asks agreement to before anything else, shared
 # with the camera apps and the CLIs so they all show the same text.

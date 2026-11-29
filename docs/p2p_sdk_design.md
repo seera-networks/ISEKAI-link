@@ -1,10 +1,9 @@
 # SDK の設計 — 7 群から面を決める
 
-- status: 設計（§9 Q1 の答え）。**判断は 17 すべて決定済み**（D17 = A: 面は
-  セッションで止める）。§7 段 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a /
-  **4b（`listen`）** 実装済み。**§3 の面は出し切った**。残りは FFI の
-  載せ替え（D6）と通知
-- version: 0.22
+- status: 設計（§9 Q1 の答え）。**判断は 17 すべて決定済み**。§7 段 1 / 2a /
+  2b / 2b′ / 2c / 3a / 3b / 4a / 4b / **5a（portal FFI の載せ替え ＋ D6）**
+  実装済み。残りは 5b（カメラ FFI の D6）と段 6（通知）
+- version: 0.23
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1097,6 +1096,49 @@ D16 = A が避けたことである。
 無いので、要るときに下から作る。どちらも**ハンドルではなくセッションのもの**
 （ハンドルは複数のセッションを持ち得る）で、§3.6 の素案はそこを取り違えていた。
 
+### 3.17 段 5a — 載せ替えが測ってみて分かったこと
+
+**`portal-client-ffi` の実依存は 7 項目だけだった。** `isekai_p2p::peer::dial` と
+`CONNECT_DEADLINE` は**doc の言及**で、コードは
+`agent::{pairing_code_from_input, EndpointKey}` / `auth::Auth0TokenSource` /
+`auth0::{Auth0Config, Auth0Tokens, RefreshingAuth0Token}` / `{P2pConfig,
+PeerDirectory}` / `redacted_debug!` / `Credential::auth0` /
+`issue_endpoint_token` を使っていた。
+
+**facade に足りなかったのは Auth0 ソースの 3 点**（＋ `redacted_debug!`）。
+D4 = A は「両方の seam を trait で出す」だったが、**人をサインインさせる app は
+実装も要る** —— `StaticAuth0Token` は「誰かが別で更新しているトークン」用で、
+更新するソースが無いと「refreshing を使うなら 2 本目の依存」になり、D2 = B の
+理由が消える。出した。
+
+**pair は 1 呼び出しになった。** 旧コードは「登録 → `register: false` の 2 つ目の
+config を組む → `PeerDirectory::open` → `pair`」を `tokio::time::timeout` で
+包んでいた。facade では `Sdk::open(cfg).with_deadlines(..).redeem(code, label)`
+の 1 本で、**登録は資格情報の cell が 1 度だけ行い**、締め切りは
+`Deadlines::redeem`（facade がこの定数から取った数、D7 = C）が持つ。
+正規化（`pairing_code_from_input`）も `redeem` の中である。
+
+**D6 = B の形**: `device_name: String`（空なら従来の
+`portal-client-android`）と `protocols: Vec<String>`（空なら上限のまま）。
+`permissions` / `gateways` は出していない —— このアプリに使う理由が無く、
+uniffi の record へのフィールド追加は Kotlin / Swift に届く変更なので、
+**必要が出たときに払う**という選択である（その代償は記録した）。
+
+**`device_name` と pair の label は別物だった。** どちらも
+`"portal-client-android"` に固定されていたが、前者は *Endpoint* の登録名、
+後者は**相手の一覧に出る Grant の名前**である。D6 は前者だけなので、label は
+`PAIRING_LABEL` として固定のまま残し、理由を書いた。
+
+**Kotlin 側は「今の挙動を保つ値」を明示的に渡す。** `deviceName = ""` と
+`protocols = emptyList()` で、見た目は変わらない。`Build.MODEL` を渡せば
+「2 台持ちの人が自分の登録を見分けられる」し、`PROTOCOL` を渡せば「盗まれた
+トークンが他に届かない」—— どちらも**人に見える変更＝製品judgement**なので、
+コメントでそう書いて選べるようにした。
+
+**§7 の「届く変更は 1 回に」の読み**: portal アプリ（Android）とカメラアプリ
+（iOS + Android）は**別のアプリ**なので、片方を今・片方を 5b とするのは
+「各アプリの bindings が二度変わる」ことにはならない。
+
 ## 4. 横断的な事項
 
 ### 4.1 エラー — 既決（Q2）
@@ -1292,7 +1334,14 @@ Q5（通知）と Q7（FFI 統合）は §4.2 / §4.4 に答えがあり、`Fram
 4b. **セッション面（受け側）**（実装済み）— `sdk.listen(forward_to)` の builder と
    `session()`。4 変種（`create` / `_with_options` / `_with_token` /
    `_with_token_and_options`）を 1 つに束ね、ハンドルのトークンを使う。
-5. **FFI 2 本を facade に載せ替える** + **D6 の 2 項目**を同時に出す（§3.5）。
+5a. **portal FFI の載せ替え ＋ D6**（実装済み）。`portal-client-ffi` は
+   `isekai-sdk` に依存し（`portal-core` は protocol のため残る）、
+   `PortalConfig` が `device_name` と `protocols` を受ける。lock も作り直した。
+5b. **カメラ FFI の D6** — `isekai-client-ffi` も同じ 2 値を固定している
+   （`ios-camera-client` ＋ `narrowing: Default`、2 箇所）。**載せ替える先は無い**
+   （この FFI は `camera-core` 経由で、`isekai-p2p` に直接依存していない）ので、
+   やるのは D6 だけである。
+5（旧）. **FFI 2 本を facade に載せ替える** + **D6 の 2 項目**を同時に出す（§3.5）。
    Kotlin / Swift に届く変更はこの 1 回にまとめる。
    **`portal-client-ffi` は自分のワークスペース**で、自分の tracked な
    `Cargo.lock` を持つ（`rust/Cargo.toml` がその理由を書いている: 古いままだと

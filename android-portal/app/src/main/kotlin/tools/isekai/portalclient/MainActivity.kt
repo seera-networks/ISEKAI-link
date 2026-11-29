@@ -243,6 +243,22 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 service = Backend.OLLAMA.service,
                 expectedEndpoint = pairedEndpoint,
                 register = register,
+                /*
+                 * Both of these were fixed inside the FFI and are this app's to
+                 * choose now (p2p_sdk_design.md D6). They are passed as "keep
+                 * what we did" rather than changed here: an empty name
+                 * registers under the same `portal-client-android` as before,
+                 * and no protocols means the token carries the ceiling it
+                 * always has.
+                 *
+                 * Worth revisiting on purpose rather than by accident:
+                 * `Build.MODEL` would let a person with two phones tell their
+                 * registrations apart, and naming `PROTOCOL` here would stop a
+                 * stolen token reaching anything else this user is entitled to.
+                 * Both change what people see, so they are product decisions.
+                 */
+                deviceName = "",
+                protocols = emptyList(),
             )
         )
     }
