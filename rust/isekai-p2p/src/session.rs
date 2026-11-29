@@ -1,18 +1,22 @@
 //! Why a session did not come up (`docs/p2p_sdk_design.md` §7 stage 4).
 //!
-//! **The connect path funnels through one function.** `connect_over` has a
-//! single fallible call — `attach` — and `attach` has three ways to fail: the
-//! control plane refusing or not answering, an answer that carries no relay
-//! edge, and the relay leg not standing up. Three shapes, and two of them are
-//! already typed below; folding them into one `anyhow::Error` left every caller
-//! walking the chain, which is what D12 and D14 took out of the layers above.
+//! **Both sides stand a session up the same few ways.** The initiating path
+//! funnels through one function — `connect_over`'s only fallible call is
+//! `attach` — and `attach` fails three ways: the control plane refusing or not
+//! answering, an answer carrying no relay edge, and the relay leg not standing
+//! up. The listening path is the same list minus one: `create` can fail at the
+//! control plane, and `bind` at the relay leg.
+//!
+//! So one type covers both, and each arm says which path can produce it.
+//! Folding them into one `anyhow::Error` left every caller walking the chain,
+//! which is what D12 and D14 took out of the layers above.
 
 use isekai_p2p_core::outcome::Outcome;
 use isekai_p2p_core::proxy::ProxyError;
 
 /// Why a session did not come up.
 ///
-/// **Read it with [`ConnectError::outcome`]** rather than by matching the arms:
+/// **Read it with [`SessionError::outcome`]** rather than by matching the arms:
 /// the arms say where it failed and the [`Outcome`] says what the caller can do
 /// — which for this call is the difference between "ask again", "ask somebody
 /// for access" and "this will not work from here".
@@ -22,7 +26,7 @@ use isekai_p2p_core::proxy::ProxyError;
 /// cause behind it.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
-pub enum ConnectError {
+pub enum SessionError {
     /// No Endpoint Token, so no connect was attempted.
     ///
     /// Only the entries that mint one can answer this; the ones that take a
@@ -45,6 +49,10 @@ pub enum ConnectError {
     },
 
     /// The proxy answered, and the answer carried no relay edge.
+    ///
+    /// **Only the initiating path produces this**: a connect's answer names the
+    /// relay to dial, and a listener's `create` has nothing of the kind to
+    /// carry.
     ///
     /// **Not a refusal and not a network failure.** The request stood up and
     /// the answer did not: there is nothing to dial, so retrying reaches the
@@ -70,7 +78,7 @@ pub enum ConnectError {
     /// rejected, a `masque_uri` can fail `check_relay_uri`, and the local
     /// `UdpSocket::bind` can fail — and none of those is told apart from a
     /// relay that did not answer, because they all arrive as one
-    /// `anyhow::Error`. A caller driving retries off [`ConnectError::outcome`]
+    /// `anyhow::Error`. A caller driving retries off [`SessionError::outcome`]
     /// has to bound them rather than trust this arm to stop it. Typing
     /// `open_connect_relay` is what would fix it, and that is a stage of its
     /// own (`p2p_sdk_design.md` §3.16).
@@ -81,7 +89,7 @@ pub enum ConnectError {
     },
 }
 
-impl ConnectError {
+impl SessionError {
     /// What the caller can do about it.
     ///
     /// **The two that are not the proxy's answer are `Unreachable` and
@@ -92,14 +100,14 @@ impl ConnectError {
     /// refusal gives up on access it actually has.
     pub fn outcome(&self) -> Outcome {
         match self {
-            ConnectError::Token(error) => error.outcome(),
-            ConnectError::Proxy { source } => {
+            SessionError::Token(error) => error.outcome(),
+            SessionError::Proxy { source } => {
                 Outcome::of_proxy(source, &isekai_p2p_core::proxy::reading::PEER_CONNECT)
             }
-            ConnectError::Malformed { explain } => Outcome::Malformed {
+            SessionError::Malformed { explain } => Outcome::Malformed {
                 explain: explain.clone(),
             },
-            ConnectError::Relay { explain } => {
+            SessionError::Relay { explain } => {
                 Outcome::Unreachable(isekai_p2p_core::outcome::Unreachable::Transport {
                     explain: explain.clone(),
                 })
@@ -109,7 +117,7 @@ impl ConnectError {
 
     /// The relay leg's failure, with its chain formatted in.
     pub(crate) fn relay(attempt: &str, error: anyhow::Error) -> Self {
-        ConnectError::Relay {
+        SessionError::Relay {
             explain: format!("{attempt}: {error:#}"),
         }
     }
@@ -119,14 +127,14 @@ impl ConnectError {
     /// `ProxyError::Transport` is the honest arm: what failed is reaching the
     /// proxy, and every reading reports that as a wait.
     pub(crate) fn proxy_transport(error: anyhow::Error) -> Self {
-        ConnectError::Proxy {
+        SessionError::Proxy {
             source: ProxyError::Transport(error),
         }
     }
 
     /// An answer this call cannot use.
     pub(crate) fn malformed(explain: impl Into<String>) -> Self {
-        ConnectError::Malformed {
+        SessionError::Malformed {
             explain: explain.into(),
         }
     }
@@ -152,11 +160,11 @@ mod tests {
     #[test]
     fn a_refusal_here_is_not_a_wait_for_a_token_nobody_is_replacing() {
         assert!(matches!(
-            ConnectError::from(refused(401)).outcome(),
+            SessionError::from(refused(401)).outcome(),
             Outcome::Reauthenticate { .. }
         ));
         assert!(matches!(
-            ConnectError::from(refused(403)).outcome(),
+            SessionError::from(refused(403)).outcome(),
             Outcome::Refused { .. }
         ));
     }
@@ -166,7 +174,7 @@ mod tests {
     /// same allocator.
     #[test]
     fn an_answer_without_a_relay_is_malformed() {
-        let error = ConnectError::Malformed {
+        let error = SessionError::Malformed {
             explain: "connect response has no relay info".to_owned(),
         };
         assert!(
@@ -181,7 +189,7 @@ mod tests {
     /// `#[source]` beside it does, and which #386 measured.
     #[test]
     fn a_proxy_failure_is_reported_once() {
-        let error = ConnectError::from(ProxyError::Transport(
+        let error = SessionError::from(ProxyError::Transport(
             anyhow::anyhow!("connection refused").context("dialling"),
         ));
         let outcome = error.outcome();
@@ -204,7 +212,7 @@ mod tests {
     /// A relay leg that did not come up is the network, and carries its chain.
     #[test]
     fn a_relay_that_did_not_stand_up_is_unreachable_with_its_cause() {
-        let error = ConnectError::relay(
+        let error = SessionError::relay(
             "open the connect leg",
             anyhow::anyhow!("connection refused").context("dialling the relay"),
         );

@@ -857,7 +857,7 @@ pub fn connect(
             }
         })
         // **Through `anyhow`, because the connect is typed now** (§7 stage 4).
-        // `{:#}` is `anyhow::Error`'s flag: on `ConnectError` it prints only
+        // `{:#}` is `anyhow::Error`'s flag: on `SessionError` it prints only
         // the sentence that layer adds, so the Identity or dial reason under it
         // — which is what the phone shows a person whose connect failed —
         // arrives only this way.

@@ -777,6 +777,15 @@ pub mod reading {
     /// guess [`Reading::gone_kinds`] warns against.
     pub const PEER_CONNECT: Reading = PLAIN;
 
+    /// [`super::ProxyClient::create_peer_listener`] —
+    /// `POST /v1/peer/listeners`.
+    ///
+    /// Nothing to add to the statuses: a `403` is the ceiling or the
+    /// entitlement refusing the protocol asked for, which asking again asks
+    /// again; `429` and `503` are waits by status. Standing a listener up names
+    /// nothing that could already be gone.
+    pub const LISTENER_CREATE: Reading = PLAIN;
+
     /// [`super::ProxyClient::list_relays`] — `GET /v1/peer/relays`.
     ///
     /// **Its `None` is a success, not an absence.** A proxy that does not

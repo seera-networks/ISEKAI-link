@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{issue_endpoint_token, spawn_token_renewal, P2pConfig, TokenRenewal};
 use crate::relay_lease::RelayLegLease;
+use crate::session::SessionError;
 
 /// How long [`ListenerSession::close`] waits for the proxy to take the listener
 /// down before giving up and letting the lease do it.
@@ -360,7 +361,7 @@ impl ListenerSession {
         cfg: &P2pConfig,
         forward_to: SocketAddr,
         ttl: Option<u64>,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
         Self::create_with_token(cfg, &endpoint_token, forward_to, ttl).await
     }
@@ -377,7 +378,7 @@ impl ListenerSession {
         forward_to: SocketAddr,
         ttl: Option<u64>,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
         Self::create_with_token_and_options(cfg, &endpoint_token, forward_to, ttl, opts).await
     }
@@ -393,7 +394,7 @@ impl ListenerSession {
         endpoint_token: &str,
         forward_to: SocketAddr,
         ttl: Option<u64>,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         Self::create_with_token_and_options(
             cfg,
             endpoint_token,
@@ -412,9 +413,9 @@ impl ListenerSession {
         forward_to: SocketAddr,
         ttl: Option<u64>,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         let proxy = ProxyClient::new(
-            MasqueH3Transport::connect(&cfg.proxy_url)?,
+            MasqueH3Transport::connect(&cfg.proxy_url).map_err(SessionError::proxy_transport)?,
             cfg.key.clone(),
             endpoint_token,
         );

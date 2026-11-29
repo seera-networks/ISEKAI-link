@@ -328,7 +328,7 @@ impl MyApp {
                 let mut slot = plane.lock().await;
                 // **Both arms answer in `anyhow`**, because the two halves
                 // fail differently now: opening the control plane is still
-                // `anyhow`, and the connect itself answers `ConnectError`
+                // `anyhow`, and the connect itself answers `SessionError`
                 // (§7 stage 4). The status line below prints the chain either
                 // way, which is all this caller does with it.
                 match control_plane(&mut slot, &cfg).await {
