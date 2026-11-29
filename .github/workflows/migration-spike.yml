@@ -217,7 +217,31 @@ jobs:
               out="<no client output; server tail: $(tail -1 "$srv"); client tail: $(tail -3 "$cli" | tr '\n' ' ')>"
             fi
             echo "$label -> $out"
-            case "$out" in PASS*) ;; *) fail=1 ;; esac
+            case "$out" in
+              PASS*) ;;
+              *)
+                fail=1
+                # **What the server saw, which was being thrown away** (#380).
+                # The client's own `FAIL` line says the connection was lost and
+                # nothing about why; the server's log is written for every case
+                # and was printed only when the client produced no output at
+                # all -- so the ordinary failure, the one that has flaked five
+                # times, reported one line from the client and none from the
+                # other process. Nothing uploads these either (the artifact
+                # step carries `spike-report.md` alone), so they go with the
+                # runner: printing is the only way they are ever seen.
+                #
+                # `|| true` on each, because GitHub runs this step under
+                # `bash -e` whatever `set -uo pipefail` says, and a `tail` of a
+                # log the server never got as far as writing would otherwise
+                # kill the step before the rest of the diagnostics.
+                echo "--- $label: server log tail ($srv) ---"
+                tail -60 "$srv" || true
+                echo "--- $label: client stderr tail ($cli) ---"
+                tail -20 "$cli" || true
+                echo "--- $label: end of diagnostics ---"
+                ;;
+            esac
           }
           run_case 'two-process baseline            ' 57701 DUMMY=1
           # The two DestCidUpdate cases are gone with `SPIKE_PIN_DCID`: no
