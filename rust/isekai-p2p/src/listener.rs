@@ -854,7 +854,13 @@ impl ListenerSession {
                     // again, which is what a transient proxy failure wants.
                     events.push(SignalingEvent::BindFailed {
                         connection_id: connection.connection_id.clone(),
-                        error: format!("{e:#}"),
+                        // **`{e}`, because `{e:#}` was a no-op here.** It said
+                        // "print the chain", which `anyhow` honours and
+                        // `thiserror` ignores -- and `SessionError::Relay`
+                        // names its field `answer` precisely so there is no
+                        // chain to walk. What the transport said is inside
+                        // the words now (`RelayError::from_start`).
+                        error: e.to_string(),
                     });
                 }
             }

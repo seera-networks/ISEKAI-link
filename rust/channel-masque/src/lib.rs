@@ -4,8 +4,8 @@ use std::{
     future::Future,
     net::SocketAddr,
     pin::Pin,
-    sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     task::{Context, Poll},
 };
 
@@ -16,14 +16,14 @@ use futures::{
     stream::StreamExt,
 };
 use hyper::{
+    Request, Response, Uri,
     body::{Body, Bytes},
     rt::Executor,
-    Request, Response, Uri,
 };
 use tower::{
-    buffer::{future::ResponseFuture as BufferResponseFuture, Buffer},
-    util::BoxService,
     Service,
+    buffer::{Buffer, future::ResponseFuture as BufferResponseFuture},
+    util::BoxService,
 };
 
 use h3::ext::Protocol;
@@ -747,22 +747,26 @@ where
 /// network that is down. `h3_util::Error` is a boxed `dyn Error`, so this
 /// travels inside it and a caller asks with `downcast_ref`.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
-#[error("the proxy refused the {method} with status {status}")]
+#[error("the proxy refused the {leg} with status {status}")]
 pub struct Refused {
     /// What it answered with.
     pub status: http::StatusCode,
-    /// Which request was refused -- `CONNECT` or `CONNECT-UDP`, so the words
-    /// still say which leg this was without a caller having to know.
-    pub method: &'static str,
+    /// Which leg was refused.
+    ///
+    /// **Not the method.** Both requests are a `CONNECT` carrying
+    /// `Protocol::CONNECT_UDP`, so naming the method said nothing and named
+    /// one of the two wrongly; what a reader needs is which leg this was,
+    /// since the two fail for different reasons.
+    pub leg: &'static str,
 }
 
 pub struct MasqueClient<S, RespBody, ReqBodyErr = Infallible>
 where
     S: Service<
-        Request<StreamBody<ReceiverStream<Result<Frame<Bytes>, ReqBodyErr>>>>,
-        Response = Response<RespBody>,
-        Error = h3_util::Error,
-    >,
+            Request<StreamBody<ReceiverStream<Result<Frame<Bytes>, ReqBodyErr>>>>,
+            Response = Response<RespBody>,
+            Error = h3_util::Error,
+        >,
     ReqBodyErr: Into<h3_util::Error> + Send + Sync + 'static,
     RespBody: Body<Data = Bytes> + Send + 'static + Unpin,
     RespBody::Error: Send + 'static + fmt::Debug,
@@ -881,10 +885,10 @@ impl InboundActivity {
 impl<S, RespBody, ReqBodyErr> MasqueClient<S, RespBody, ReqBodyErr>
 where
     S: Service<
-        Request<StreamBody<ReceiverStream<Result<Frame<Bytes>, ReqBodyErr>>>>,
-        Response = Response<RespBody>,
-        Error = h3_util::Error,
-    >,
+            Request<StreamBody<ReceiverStream<Result<Frame<Bytes>, ReqBodyErr>>>>,
+            Response = Response<RespBody>,
+            Error = h3_util::Error,
+        >,
     ReqBodyErr: Into<h3_util::Error> + Send + Sync + 'static,
     RespBody: Body<Data = Bytes> + Send + 'static + Unpin,
     RespBody::Error: Send + 'static + fmt::Debug,
@@ -989,7 +993,7 @@ where
             .then_some(())
             .ok_or_else(|| Refused {
                 status: resp.status(),
-                method: "CONNECT-UDP",
+                leg: "connect leg",
             })?;
 
         let Some(proxy_state) = resp
@@ -1087,7 +1091,7 @@ where
             .then_some(())
             .ok_or_else(|| Refused {
                 status: resp.status(),
-                method: "CONNECT",
+                leg: "bound-UDP leg",
             })?;
 
         let Some(proxy_state) = resp

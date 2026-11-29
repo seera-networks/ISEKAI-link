@@ -48,12 +48,12 @@ pub use config::{
     issue_endpoint_token, list_policies, load_or_generate_key, policy_stream, proxy_client,
     P2pConfig, PolicyStream,
 };
-// **The failure of the first call every session makes**, so it is nameable
-// beside the call itself rather than two modules down.
 // **Named by `SessionError::Relay`**, so a caller that matches on it needs
 // this type too -- and a caller of `isekai-sdk` needs it without naming
 // `isekai-p2p-core` (D2 = B).
 pub use isekai_p2p_core::bind::RelayError;
+// **The failure of the first call every session makes**, so it is nameable
+// beside the call itself rather than two modules down.
 pub use session::{LegRefusal, SessionError};
 pub use token::TokenError;
 

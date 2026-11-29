@@ -28,7 +28,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use bytes::Bytes;
 use channel_masque::{
-    ForwardLimits, H3Channel, MasqueClient, MasqueClientMode, CONNECT_UDP_BIND_PATH,
+    CONNECT_UDP_BIND_PATH, ForwardLimits, H3Channel, MasqueClient, MasqueClientMode,
 };
 /// Re-exported so a caller of [`BindSession::inbound_activity`] can name what it
 /// gets back, and one draining [`BindSession::events`] can match on them,
@@ -37,10 +37,10 @@ pub use channel_masque::{InboundActivity, MasqueClientEvent};
 // The hook lives in [`crate::datapath`], beside the other carrier. Named here
 // because `RelayOptions` below holds one.
 use crate::datapath::DatapathHook;
-use h3_util::msquic_async::h3_msquic_async::msquic_async;
 use h3_util::msquic_async::H3MsQuicAsyncConnector;
-use http::header::{HeaderName, HeaderValue};
+use h3_util::msquic_async::h3_msquic_async::msquic_async;
 use http::Uri;
+use http::header::{HeaderName, HeaderValue};
 use http_body::Frame;
 use http_body_util::StreamBody;
 use tokio::sync::{mpsc, oneshot};
@@ -51,9 +51,9 @@ use tower::ServiceBuilder;
 use tower_http::auth::AddAuthorizationLayer;
 
 use crate::endpoint::EndpointKey;
-use crate::observed::{spawn_observed_address_watch, ObservedAddressWatch};
+use crate::observed::{ObservedAddressWatch, spawn_observed_address_watch};
 use crate::pop;
-use crate::transport::{make_client_config, AddressFamily, Liveness};
+use crate::transport::{AddressFamily, Liveness, make_client_config};
 
 /// How a relay leg's underlying QUIC connection is set up.
 ///
@@ -93,20 +93,6 @@ pub struct RelayOptions {
     pub datapath_hook: Option<Arc<dyn DatapathHook>>,
 }
 
-/// Where a relay leg is actually dialled.
-///
-/// **Only when the control plane says it chose a relay**, which `dp_id` is.
-///
-/// Not "when the `masque_uri` has an authority" — it always does. With no
-/// registered relay the control plane builds it from `--p2p-relay-base-url`,
-/// whose default is a hardcoded production host, so a local development
-/// instance emits a URI pointing at that host. Reading the authority as an
-/// instruction would send a dev client's Endpoint Token and PoP there: an
-/// origin nobody configured, and a credential that never should have left the
-/// one that was.
-///
-/// So the signal is the explicit one. No relay chosen, dial what we are
-/// configured to trust.
 /// Why a relay leg did not stand up.
 ///
 /// **Four answers, because what a caller should do differs for each.** Until
@@ -181,9 +167,25 @@ impl RelayError {
     /// also come free, so retrying is not always wrong.
     ///
     /// **A status is read, not a body.** The relay leg is MASQUE, not the
-    /// control plane's JSON, so there is no `kind` to consult: `401` means the
-    /// Endpoint Token is the thing to replace, `429`/`503` mean come back, and
-    /// everything else a relay says is a rule that will answer the same way.
+    /// control plane's JSON, so there is no `kind` to consult.
+    ///
+    /// **`401` and `403` are a wait, not a refusal, and that is not obvious.**
+    /// The credential a leg presents is the Endpoint Token, which something
+    /// else replaces on a timer -- `ListenerSession::bind` reads the current
+    /// one for exactly that reason. `Reading::token_self_replacing` is the
+    /// same judgement for the control plane, and its documentation says what
+    /// reading it as terminal costs: it "would tear down every live session
+    /// the day the proxy starts requiring a permission on this route".
+    /// `relay_lease::verdict` agrees -- `token-expired` and
+    /// `insufficient-permission` are `Verdict::Retry` on this very path. So
+    /// they are `Busy`, whose own documentation names this case: "a credential
+    /// about to be replaced. Come back."
+    ///
+    /// A `403 relay-ticket-required` lands here too, and the same reading is
+    /// right for it: the leg was opened ticketless because asking failed
+    /// *transiently*, so the next ticket is the fix rather than a reason to
+    /// give up on the connection.
+    ///
     /// `Busy::after` is `None` because this layer never sees the headers.
     pub fn outcome(&self) -> crate::outcome::Outcome {
         use crate::outcome::{Outcome, Unreachable};
@@ -197,13 +199,15 @@ impl RelayError {
                 })
             }
             RelayError::Refused { status, explain } => match status {
-                401 => Outcome::Reauthenticate {
-                    explain: explain.clone(),
-                },
-                429 | 503 => Outcome::Busy {
+                // The credential, and capacity. Both are somebody else's to
+                // fix, and both clear without this caller doing anything.
+                401 | 403 | 429 | 503 => Outcome::Busy {
                     after: None,
                     explain: explain.clone(),
                 },
+                // Everything else is a rule this layer cannot re-attempt from
+                // here: an old proxy with no such route, a request it will
+                // not take.
                 _ => Outcome::Refused {
                     explain: explain.clone(),
                 },
@@ -223,10 +227,30 @@ impl RelayError {
                 explain: format!("{attempt}: {refused}"),
             },
             None => RelayError::Unreachable {
-                explain: format!("{attempt}: {error}"),
+                explain: format!("{attempt}: {}", chain(error)),
             },
         }
     }
+}
+
+/// Every message in a chain, which is what `{:#}` would have printed.
+///
+/// **`Display` on one error is not the failure.** The QUIC layer under a relay
+/// leg has eight variants that hold their cause as a `#[source]` and say
+/// nothing about it -- `StartError::ConnectionLost` prints "connection lost"
+/// and keeps `ShutdownByTransport(Status(..))` out of sight -- so taking the
+/// outermost sentence alone is how "the leg did not come up" reaches a phone
+/// with the reason stripped off. The old code formatted `{e:?}` here, which
+/// was ugly and complete; this is the readable form of complete.
+fn chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut said = error.to_string();
+    let mut at = error.source();
+    while let Some(error) = at {
+        said.push_str(": ");
+        said.push_str(&error.to_string());
+        at = error.source();
+    }
+    said
 }
 
 /// The refusal in a chain, however deep the transport buried it.
@@ -243,6 +267,20 @@ fn find_refusal<'a>(
     None
 }
 
+/// Where a relay leg is actually dialled.
+///
+/// **Only when the control plane says it chose a relay**, which `dp_id` is.
+///
+/// Not "when the `masque_uri` has an authority" — it always does. With no
+/// registered relay the control plane builds it from `--p2p-relay-base-url`,
+/// whose default is a hardcoded production host, so a local development
+/// instance emits a URI pointing at that host. Reading the authority as an
+/// instruction would send a dev client's Endpoint Token and PoP there: an
+/// origin nobody configured, and a credential that never should have left the
+/// one that was.
+///
+/// So the signal is the explicit one. No relay chosen, dial what we are
+/// configured to trust.
 fn relay_target(masque: &Uri, proxy_url: &str, dp_id: Option<&str>) -> anyhow::Result<Uri> {
     let Some(_) = dp_id else {
         return proxy_url.parse().context("invalid proxy target URI");
@@ -1175,7 +1213,7 @@ mod tests {
 
         let refused = channel_masque::Refused {
             status: http::StatusCode::FORBIDDEN,
-            method: "CONNECT-UDP",
+            leg: "connect leg",
         };
         let read = RelayError::from_start("open the leg", &Wrapped(refused));
         match read {
@@ -1204,24 +1242,32 @@ mod tests {
         }
     }
 
-    /// **A status is read for what the caller should do**, and the three that
-    /// mean something different are worth pinning: a token to replace, a wait,
-    /// and a rule that will answer the same way.
+    /// **`401` and `403` are a wait here, and that is the whole subtlety.**
+    /// The credential a leg presents is replaced on a timer, so reading
+    /// either as terminal is what `Reading::token_self_replacing`'s own
+    /// documentation says would "tear down every live session the day the
+    /// proxy starts requiring a permission on this route" --
+    /// `relay_lease::verdict` reads the same two as `Retry` on the same path.
+    /// Anything else is a rule this layer cannot re-attempt from here.
     #[test]
-    fn the_statuses_that_mean_something_different_are_read_differently() {
+    fn a_credential_that_replaces_itself_makes_a_refusal_a_wait() {
         use crate::outcome::Outcome;
         let refused = |status| RelayError::Refused {
             status,
             explain: "the relay said so".to_owned(),
         };
-        assert!(matches!(
-            refused(401).outcome(),
-            Outcome::Reauthenticate { .. }
-        ));
-        assert!(matches!(refused(429).outcome(), Outcome::Busy { .. }));
-        assert!(matches!(refused(503).outcome(), Outcome::Busy { .. }));
-        assert!(matches!(refused(403).outcome(), Outcome::Refused { .. }));
-        assert!(matches!(refused(400).outcome(), Outcome::Refused { .. }));
+        for status in [401, 403, 429, 503] {
+            assert!(
+                matches!(refused(status).outcome(), Outcome::Busy { .. }),
+                "{status} should be a wait, not a verdict",
+            );
+        }
+        for status in [400, 404, 409, 501] {
+            assert!(
+                matches!(refused(status).outcome(), Outcome::Refused { .. }),
+                "{status} is not about a credential anything is replacing",
+            );
+        }
     }
 
     /// **The target and the local half are not the network.** Reading either
@@ -1409,10 +1455,10 @@ mod tests {
             "a relay leg must not be opened over plaintext",
         );
     }
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
-    use p256::ecdsa::signature::Verifier;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use p256::ecdsa::Signature;
+    use p256::ecdsa::signature::Verifier;
 
     /// What the proxy verifies: the signature covers `CONNECT`, the exact path
     /// on the wire, and an empty body — never the capsule stream.
@@ -1432,9 +1478,11 @@ mod tests {
         );
         let sig = Signature::from_der(&URL_SAFE_NO_PAD.decode(&pop.signature).unwrap()).unwrap();
         let public = p256::PublicKey::from_jwk_str(&key.public_jwk().to_string()).unwrap();
-        assert!(p256::ecdsa::VerifyingKey::from(public)
-            .verify(canonical.as_bytes(), &sig)
-            .is_ok());
+        assert!(
+            p256::ecdsa::VerifyingKey::from(public)
+                .verify(canonical.as_bytes(), &sig)
+                .is_ok()
+        );
         // A signature made for the bind path must not verify for a relay leg's
         // concrete target: the path is bound by the signature.
         let other = pop::canonical_pop_string(

@@ -183,7 +183,11 @@ impl SessionError {
                 explain: explain.clone(),
             },
             SessionError::Unauthorized { refusal, explain } => refusal.outcome(explain),
-            SessionError::Relay { answer, .. } => answer.outcome(),
+            // **`with_context`, so the reading still says which leg.**
+            // `RelayError` does not know whether it was a connect or a bind,
+            // and an `Outcome` reading `invalid masque_uri: ...` with no leg
+            // named is worse than the string this arm used to format.
+            SessionError::Relay { attempt, answer } => answer.outcome().with_context(attempt),
         }
     }
 
@@ -329,13 +333,13 @@ mod tests {
         );
         match error.outcome() {
             Outcome::Unreachable(isekai_p2p_core::outcome::Unreachable::Transport { explain }) => {
+                // Which leg, as well as what happened to it.
+                assert!(explain.contains("open the connect leg"), "{explain}");
                 assert!(explain.contains("dialling the relay"), "{explain}");
                 assert!(explain.contains("connection refused"), "{explain}");
             }
             other => panic!("{other:?}"),
         }
-        // The attempt is in the words either way, which is what the arm's own
-        // `Display` is for.
         assert!(
             error.to_string().contains("open the connect leg"),
             "{error}"
@@ -343,19 +347,30 @@ mod tests {
     }
 
     /// **A refused leg is not a network failure**, which is the whole reason
-    /// this arm carries a type. A caller that retried a `403` would spend
-    /// round trips being told the same thing.
+    /// this arm carries a type -- and a `403` is not a settled one either,
+    /// because the credential it is about is replaced on a timer. Both
+    /// readings live in `RelayError::outcome`; what this pins is that the arm
+    /// defers to them instead of calling everything unreachable.
     #[test]
-    fn a_refused_leg_is_settled_rather_than_unreachable() {
-        let error = SessionError::relay(
-            "open the connect leg",
-            RelayError::Refused {
-                status: 403,
-                explain: "the proxy refused the CONNECT-UDP with status 403 Forbidden".to_owned(),
-            },
-        );
-        match error.outcome() {
-            Outcome::Refused { explain } => assert!(explain.contains("403"), "{explain}"),
+    fn a_refused_leg_is_read_as_what_it_is() {
+        let error = |status| {
+            SessionError::relay(
+                "open the connect leg",
+                RelayError::Refused {
+                    status,
+                    explain: format!("the proxy refused the leg with status {status}"),
+                },
+            )
+        };
+        match error(403).outcome() {
+            Outcome::Busy { explain, .. } => {
+                assert!(explain.contains("open the connect leg"), "{explain}");
+                assert!(explain.contains("403"), "{explain}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match error(404).outcome() {
+            Outcome::Refused { explain } => assert!(explain.contains("404"), "{explain}"),
             other => panic!("{other:?}"),
         }
     }
