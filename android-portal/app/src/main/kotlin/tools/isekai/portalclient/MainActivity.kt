@@ -5,6 +5,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -23,6 +24,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -89,6 +91,25 @@ private enum class Backend(val label: String, val service: String, val model: St
  * the old one would clear the new one.
  */
 private data class SessionEvent(val attempt: Long, val state: SessionState, val detail: String)
+
+/**
+ * The least time to wait before redialing a session that barely lived.
+ *
+ * **The 4-second poll was doing this too.** A session that ends the moment it
+ * is adopted -- a Grant revoked just after the connect succeeded, a peer
+ * connection that fails validation immediately -- used to be noticed a poll
+ * interval later, which put a floor under the connect → end → redial cycle.
+ * A push notices it at once, and the redialer starts each relaunch at
+ * `attempt = 0`, so without this the cycle runs at connect latency against
+ * Identity and the proxy and never reaches `RECONNECT_BACKOFF_MS`, because
+ * every cycle counts as a success.
+ *
+ * It is the poll's own interval on purpose: this is the floor that was there
+ * before, not a new judgement about how fast is too fast. Only a session that
+ * ended *this* quickly waits -- a long one that ends is still redialed at
+ * once, which is the whole point of the callback.
+ */
+private const val REDIAL_FLOOR_MS = 4_000L
 
 /**
  * How long to wait before trying to reconnect again, by attempt.
@@ -284,6 +305,14 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     val attempts = remember { java.util.concurrent.atomic.AtomicLong(0) }
     /** The attempt whose session is the one on screen. */
     var liveAttempt by remember { mutableStateOf(0L) }
+    /** When that session was adopted, to tell a flap from an ordinary end. */
+    var adoptedAt by remember { mutableStateOf(0L) }
+    /**
+     * Whether the last session ended inside [REDIAL_FLOOR_MS] of being
+     * adopted. Read and cleared by the redialer, which waits out the floor
+     * before trying again.
+     */
+    var flapped by remember { mutableStateOf(false) }
     /**
      * The last attempt reported ended, whether or not its session was adopted
      * by then.
@@ -410,24 +439,29 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 withContext(NonCancellable + Dispatchers.IO) { s.disconnect() }
                 return Attempt.Failed
             }
-            session = s
-            liveAttempt = attempt
-            localPort = s.localPort().toInt()
-            statusIsError = false
-            status = "Connected -- forwarding to \"${backend.service}\" on 127.0.0.1:${localPort}"
-            // It may already have ended -- see `endedAttempt`. Both this and
-            // the collector run on the main dispatcher, so this reads a value
-            // the collector has finished writing, never a half-written one.
+            // **Asked before it is adopted** -- see `endedAttempt`. Both this
+            // and the collector run on the main dispatcher, so this reads a
+            // value the collector has finished writing, never a half-written
+            // one. Before the check sat below the adoption, which wrote
+            // "Connected -- forwarding to ..." over the collector's "Session
+            // ended (...)" and then returned without replacing it: the
+            // redialer's `val why = status` quoted "Connected" as the reason
+            // it was reconnecting.
             if (endedAttempt == attempt) {
-                session = null
-                localPort = null
+                flapped = true
                 // Off the main thread and uncancellable, the same as the
                 // "stopped while in flight" path above and for the same
                 // reason: `disconnect()` waits, and a handle dropped without
-                // it leaves the far side to time the tunnel out.
+                // it leaves `Drop` to do that wait on a thread nobody chose.
                 withContext(NonCancellable + Dispatchers.IO) { s.disconnect() }
                 return Attempt.Failed
             }
+            session = s
+            liveAttempt = attempt
+            adoptedAt = SystemClock.elapsedRealtime()
+            localPort = s.localPort().toInt()
+            statusIsError = false
+            status = "Connected -- forwarding to \"${backend.service}\" on 127.0.0.1:${localPort}"
             return Attempt.Connected
         } catch (e: CancellationException) {
             // Not a failure of the connect, and not the retry loop's business:
@@ -472,6 +506,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         if (!wanted || session != null) return@LaunchedEffect
         var attempt = 0
         while (isActive && wanted && session == null) {
+            // **The floor the poll used to supply** -- see `REDIAL_FLOOR_MS`.
+            // Read and cleared here rather than in the collector so that a
+            // session which flapped is waited out once, by whoever is about
+            // to try again.
+            if (flapped) {
+                flapped = false
+                delay(REDIAL_FLOOR_MS)
+                if (!wanted || session != null) break
+            }
             // **Read before the attempt, not after.** A wake that lands while
             // the attempt is in flight is the important one: the attempt was
             // begun with no network and is doomed, and the network arriving
@@ -619,11 +662,21 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             if (!wanted) continue
             statusIsError = false
             status = "Session ended (${event.detail}) -- reconnecting..."
-            // Clearing it is the whole job here -- the redialer above owns
-            // trying again.
             if (liveAttempt == event.attempt) {
+                val ending = session
                 session = null
                 localPort = null
+                flapped = SystemClock.elapsedRealtime() - adoptedAt < REDIAL_FLOOR_MS
+                // **Dropping it is not free any more.** `ENDED` is reported
+                // before the teardown, so this handle is still mid-close:
+                // releasing the last reference leaves `Drop` to run
+                // `close_and_wait`, whose wait is now a real one, on whichever
+                // thread the bindings free the object from. `launch` rather
+                // than awaited, because this loop has to stay on the channel
+                // and the main thread cannot hold still for it.
+                if (ending != null) {
+                    launch { withContext(NonCancellable + Dispatchers.IO) { ending.disconnect() } }
+                }
             }
         }
     }

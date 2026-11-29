@@ -252,6 +252,13 @@ pub enum SessionState {
 /// (`portal_core::path::keep_on_the_best_path`) reports to `tracing` and has
 /// nowhere to send them yet.
 ///
+/// **A terminal state follows `Forwarding`, not `Connecting`.** A [`connect`]
+/// that fails before the port is bound — the dial timing out, the proxy
+/// refusing, the forward not binding — answers the *caller* with `Err` and
+/// reports nothing further: the task that would report an end does not exist
+/// until there is something to end. So an observer left in `Connecting` means
+/// the call it belongs to returned an error, which its caller has in hand.
+///
 /// **Called from whichever thread the event happened on.** `Connecting` and
 /// `Forwarding` arrive on the thread that called [`connect`], before it
 /// returns; the terminal state arrives on one of the session's own. Do not
@@ -599,10 +606,11 @@ impl Drop for PortalSession {
 /// avoids by registering at most once.
 ///
 /// `observer`: told `Connecting` before this call blocks, `Forwarding` once
-/// the port is bound, and then exactly one terminal state — see
-/// [`SessionObserver`] for which thread each arrives on. `None` keeps the
-/// behaviour this function had, where [`PortalSession::is_closed`] is the
-/// only way to notice an end.
+/// the port is bound, and then exactly one terminal state — **but only if it
+/// got as far as `Forwarding`**, since a failure before that is this call's
+/// own `Err`. See [`SessionObserver`] for that and for which thread each
+/// arrives on. `None` keeps the behaviour this function had, where
+/// [`PortalSession::is_closed`] is the only way to notice an end.
 ///
 /// `refresh_token`/`access_token_expires_at_unix`: when present, wired into a
 /// `RefreshingAuth0Token` so the session's periodic Endpoint Token renewals
@@ -683,6 +691,12 @@ pub fn connect(
                 .await
                 .map_err(|e| PortalError::Connect(format!("{e:#}")))?;
 
+            tell(
+                &observer,
+                SessionState::Forwarding,
+                bound.port().to_string(),
+            );
+
             // Both ways this can end without us: the proxy withdrawing the
             // session (a revoked Grant), or the peer connection going away —
             // watching only one is the mistake `portal-client/src/main.rs`
@@ -690,12 +704,6 @@ pub fn connect(
             // `keep_on_the_best_path` is also what moves the forward onto a
             // direct path once one validates; it returns when the connection
             // is no longer usable, which doubles as the "peer gone" signal.
-            tell(
-                &observer,
-                SessionState::Forwarding,
-                bound.port().to_string(),
-            );
-
             let ended = connected.session.ended();
             // Where the relay leg is as it moves, so the path watcher neither
             // falls back to a relay that has gone nor misses its replacement.
@@ -709,6 +717,14 @@ pub fn connect(
                 // (the proxy report, msquic's drain). `closed` still flips
                 // after the real close, because `close_and_wait` is waiting
                 // for the teardown rather than for the news.
+                //
+                // **So the handle is still mid-teardown when the app hears
+                // this**, and a caller that drops it on the news leaves
+                // `Drop` to run `close_and_wait` -- a wait that is now real,
+                // on whichever thread the bindings free the object from.
+                // `disconnect()` on a thread of the caller's choosing is the
+                // answer, which is what `close_and_wait`'s own documentation
+                // says it is for.
                 let ending = tokio::select! {
                     _ = watch_shutdown.cancelled() => (SessionState::Closed, String::new()),
                     _ = ended.cancelled() => {
