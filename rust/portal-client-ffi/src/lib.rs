@@ -73,6 +73,14 @@ pub struct PortalConfig {
     /// app to say and not something a library should decide for every caller:
     /// a person with two phones cannot tell their registrations apart. Empty
     /// keeps the old string, so a caller that does not care need not choose.
+    ///
+    /// **Read when the Endpoint is created, and never again.** It reaches the
+    /// wire only through `register`/`enroll` (`isekai-p2p`'s `config.rs`), and
+    /// a second registration of the same keypair answers `409`, which that
+    /// module logs as "already registered; issuing instead" and carries on
+    /// from. So this names *new* Endpoints: an install that has already paired
+    /// keeps the name it registered under until its keypair is replaced.
+    /// Changing it is not a rename.
     pub device_name: String,
     /// The protocols to narrow the Endpoint Token to, if any.
     ///
@@ -172,10 +180,33 @@ fn build_p2p_config(
             // **Empty means the ceiling, not "no protocols".** `None` is what
             // asks for everything the user is entitled to, which is what this
             // app had before it could say otherwise.
-            protocols: (!config.protocols.is_empty()).then(|| config.protocols.clone()),
+            protocols: {
+                let protocols = protocols_of(config);
+                (!protocols.is_empty()).then_some(protocols)
+            },
             ..Default::default()
         },
     }
+}
+
+/// The protocols this config asks for, as the wire and the check should both
+/// read them.
+///
+/// **Trimmed, and blanks dropped**, the same as `device_name` beside it.
+/// Kotlin trims every string it puts in this record, so padding here is a
+/// paste rather than a request -- and an untrimmed entry makes
+/// [`check_narrowing`] refuse with a message whose two halves look identical
+/// on screen. A list of nothing but blanks asks for the ceiling: the other
+/// reading is a token carrying a protocol named `""`, which is the "issued
+/// `200` and can never connect" case `Narrowing` documents.
+fn protocols_of(config: &PortalConfig) -> Vec<String> {
+    config
+        .protocols
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Whether the narrowing this config asks for can include the protocol it
@@ -187,15 +218,16 @@ fn build_p2p_config(
 /// pairs happily and then fails to connect with nothing pointing back here.
 /// Empty is not that case: it asks for the ceiling, which is what this app had.
 fn check_narrowing(config: &PortalConfig) -> Result<(), String> {
-    if config.protocols.is_empty() || config.protocols.iter().any(|p| p == &config.protocol) {
+    let protocols = protocols_of(config);
+    let protocol = config.protocol.trim();
+    if protocols.is_empty() || protocols.iter().any(|p| p == protocol) {
         return Ok(());
     }
     Err(format!(
-        "this config narrows the token to {:?}, which does not include {} -- the protocol \
-         this app connects on. Nothing was sent: a narrowing that cannot include the \
-         session's own protocol is accepted by the server and then fails later with \
-         nothing pointing back at the narrowing.",
-        config.protocols, config.protocol,
+        "this config narrows the token to {protocols:?}, which does not include \
+         {protocol} -- the protocol this app connects on. Nothing was sent: a narrowing \
+         that cannot include the session's own protocol is accepted by the server and \
+         then fails later with nothing pointing back at the narrowing.",
     ))
 }
 
@@ -660,6 +692,27 @@ mod tests {
             ..a_config()
         };
         assert!(check_narrowing(&named).is_ok());
+    }
+
+    /// **Padding is a paste, not a request.** Kotlin trims every other string
+    /// in this record, and an untrimmed entry would make the refusal read
+    /// "`[\"portal \"]` does not include portal" -- two halves that look the
+    /// same. A list of nothing but blanks asks for the ceiling.
+    #[test]
+    fn padding_does_not_make_a_protocol_a_different_one() {
+        let padded = PortalConfig {
+            protocols: vec!["  portal  ".into(), "   ".into()],
+            protocol: " portal ".into(),
+            ..a_config()
+        };
+        assert_eq!(protocols_of(&padded), vec!["portal".to_owned()]);
+        assert!(check_narrowing(&padded).is_ok());
+
+        let blanks = PortalConfig {
+            protocols: vec![String::new(), "  ".into()],
+            ..a_config()
+        };
+        assert!(check_narrowing(&blanks).is_ok());
     }
 
     /// The server answers `200` to a narrowing that intersects to nothing, so

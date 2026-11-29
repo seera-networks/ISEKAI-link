@@ -47,6 +47,15 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var cameraStatus: String?
     @Published private(set) var isBusyWithCameras = false
 
+    /// What this device calls itself — to the camera's owner beside the grant,
+    /// and in its own Endpoint registration.
+    ///
+    /// **One string for both.** They answer different questions (one is the
+    /// grant's label, the other the Endpoint's name), but they are both "which
+    /// device is this", and two different answers on the same server is how a
+    /// person ends up unable to match them up.
+    private var thisDevice: String { UIDevice.current.name }
+
     private var session: ViewerSession?
     private var sink: ViewerSink?
     private var lastSeq: UInt64 = 0
@@ -115,7 +124,7 @@ final class ViewerModel: ObservableObject {
                 endpointKeyPem: pem,
                 auth0Token: token,
                 code: code,
-                label: UIDevice.current.name
+                label: thisDevice
             )
             return { model in
                 model.cameras = paired.cameras
@@ -319,14 +328,19 @@ final class ViewerModel: ObservableObject {
             listenerId: settings.listenerID.trimmed,
             expectedEndpoint: settings.expectedEndpoint.trimmed,
             register: settings.register,
-            // The values that keep today's behaviour. Both are worth changing
-            // on purpose: `UIDevice.current.model` so a person with two
-            // devices can tell their registrations apart (and so an Android
-            // viewer stops registering as `ios-camera-client`), and a protocol
-            // list so a stolen token reaches nothing else. Both change what
-            // people see, so they are a product decision rather than a
-            // refactor's.
-            deviceName: "",
+            // The name this app already tells the camera's owner, rather than
+            // the `ios-camera-client` the Rust side falls back to.
+            //
+            // **Only new Endpoints see it.** The name reaches the wire at
+            // registration, and a keypair that is already registered answers
+            // `409`, so an install that has paired before keeps the name it
+            // has. Nothing is renamed by this.
+            deviceName: thisDevice,
+            // Empty is the ceiling, which is what this app had. Naming the
+            // protocol it uses would stop a stolen token reaching anything
+            // else this user is entitled to — worth doing, and a product
+            // decision rather than a refactor's, because a narrowing that
+            // misses is a session that cannot connect.
             protocols: [],
             insecureSkipVerify: Self.allowsInsecureTLS && settings.insecureSkipVerify,
             enableMigration: settings.enableMigration,

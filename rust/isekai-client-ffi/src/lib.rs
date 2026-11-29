@@ -84,11 +84,19 @@ pub struct ClientConfig {
     /// What this device registers itself as, and what its owner's listing
     /// shows. Empty keeps the built-in default.
     ///
+    /// **Read when the Endpoint is created, and never again.** It reaches the
+    /// wire only through `register`/`enroll` (`isekai-p2p`'s `config.rs`), and
+    /// a second registration of the same keypair answers `409`, which that
+    /// module logs as "already registered; issuing instead" and carries on
+    /// from. So this names *new* Endpoints: an install that has already
+    /// registered keeps whatever it registered under until its keypair is
+    /// replaced. Changing it is not a rename.
+    ///
     /// **The default says `ios` on an Android phone**, because one string was
-    /// hardcoded for a crate both apps call. It is kept as the default so
-    /// nothing a person already paired is renamed by this change -- passing
-    /// the device's own model is the better value and is the app's call to
-    /// make, since it changes what people see.
+    /// hardcoded for a crate both apps call. Kept as the fallback because the
+    /// name a registration already carries is not this field's to revisit --
+    /// an app that wants its own name passes it, and gets it on the next
+    /// Endpoint it creates.
     pub device_name: String,
     /// The protocols to narrow the Endpoint Token to, if any.
     ///
@@ -600,9 +608,10 @@ fn apply_insecure_skip_verify(enabled: bool) {
 ///
 /// **It names the wrong platform on one of the two apps that send it.** This
 /// crate is called from iOS *and* Android, and the string was fixed inside it,
-/// so an Android camera client has been registering as `ios-camera-client`.
-/// Kept as the fallback because changing it renames the registrations people
-/// already have; the fix is for the app to pass its own name.
+/// so every Android camera client registered so far is called
+/// `ios-camera-client`. Those keep that name whatever this constant says --
+/// see [`ClientConfig::device_name`] for why -- so this is the fallback for a
+/// caller that names nothing, not a value that could put the record straight.
 const DEFAULT_DEVICE_NAME: &str = "ios-camera-client";
 
 /// What this device calls itself, for whichever of the two configs is being
@@ -614,14 +623,35 @@ fn device_name_of(config: &ClientConfig) -> Option<String> {
     })
 }
 
+/// The protocols this config asks for, as the wire and the check should both
+/// read them.
+///
+/// **Trimmed, and blanks dropped.** Every other string in this record arrives
+/// trimmed from both bindings, so padding here is a paste, not a request --
+/// and an untrimmed entry makes [`check_narrowing`] refuse with a message
+/// whose two halves look identical on screen. A list of nothing but blanks
+/// becomes empty, which asks for the ceiling: the alternative reading is a
+/// token carrying a protocol named `""`, which is the "can never connect"
+/// case `Narrowing`'s documentation warns about.
+fn protocols_of(config: &ClientConfig) -> Vec<String> {
+    config
+        .protocols
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 /// What the token is asked to carry.
 ///
 /// **Empty maps to `None`, not to an empty list.** `Narrowing`'s own
 /// documentation says the server takes `Some(vec![])` literally and issues a
 /// token that can never connect, so the two have to be told apart here.
 fn narrowing_of(config: &ClientConfig) -> Narrowing {
+    let protocols = protocols_of(config);
     Narrowing {
-        protocols: (!config.protocols.is_empty()).then(|| config.protocols.clone()),
+        protocols: (!protocols.is_empty()).then_some(protocols),
         ..Default::default()
     }
 }
@@ -635,15 +665,16 @@ fn narrowing_of(config: &ClientConfig) -> Narrowing {
 /// would pair and list happily and then fail to connect with nothing pointing
 /// back at the cause. Empty is not that case: it asks for the ceiling.
 fn check_narrowing(config: &ClientConfig) -> Result<(), ClientError> {
-    if config.protocols.is_empty() || config.protocols.iter().any(|p| p == &config.protocol) {
+    let protocols = protocols_of(config);
+    let protocol = config.protocol.trim();
+    if protocols.is_empty() || protocols.iter().any(|p| p == protocol) {
         return Ok(());
     }
     Err(ClientError::InvalidArgument(format!(
-        "this config narrows the token to {:?}, which does not include {} -- the protocol \
-         this app connects on. Nothing was sent: a narrowing that cannot include the \
-         session's own protocol is accepted by the server and then fails later with \
-         nothing pointing back at the narrowing.",
-        config.protocols, config.protocol,
+        "this config narrows the token to {protocols:?}, which does not include \
+         {protocol} -- the protocol this app connects on. Nothing was sent: a narrowing \
+         that cannot include the session's own protocol is accepted by the server and \
+         then fails later with nothing pointing back at the narrowing.",
     )))
 }
 
@@ -1162,6 +1193,33 @@ mod tests {
             ..a_config()
         };
         assert_eq!(narrowing_of(&named).protocols, Some(vec!["camera".into()]));
+    }
+
+    /// **Padding is a paste, not a request.** Both bindings trim every other
+    /// string in this record, and an untrimmed entry would make the refusal
+    /// below read "`[\"camera \"]` does not include camera" -- two halves that
+    /// look the same. A list of nothing but blanks asks for the ceiling, which
+    /// is the only reading that is not a token that can never connect.
+    #[test]
+    fn padding_does_not_make_a_protocol_a_different_one() {
+        let padded = ClientConfig {
+            protocols: vec!["  camera  ".into(), "   ".into()],
+            protocol: " camera ".into(),
+            ..a_config()
+        };
+        assert_eq!(protocols_of(&padded), vec!["camera".to_owned()]);
+        assert!(check_narrowing(&padded).is_ok());
+        assert_eq!(
+            narrowing_of(&padded).protocols,
+            Some(vec!["camera".to_owned()]),
+        );
+
+        let blanks = ClientConfig {
+            protocols: vec![String::new(), "  ".into()],
+            ..a_config()
+        };
+        assert_eq!(narrowing_of(&blanks).protocols, None);
+        assert!(check_narrowing(&blanks).is_ok());
     }
 
     /// A list that cannot include this session's protocol is answered `200`
