@@ -73,6 +73,19 @@ where
         .map_err(|_| Waited(within))
 }
 
+/// A transport failure whose words carry the whole chain.
+///
+/// **Here because the facade cannot name `anyhow`.** `isekai-sdk` keeps
+/// `anyhow` as a dev-dependency only, and `ProxyError::Transport` holds an
+/// `anyhow::Error` it does not mark as a source — so a caller that builds one
+/// from a chain and then prints it gets the outermost sentence alone. Flattened
+/// at construction, the way `Outcome::of_proxy` and `SessionError` both do it,
+/// the words survive wherever the error is shown. Lent for the same reason
+/// [`with_deadline`] is.
+pub fn transport_error(error: anyhow::Error) -> isekai_p2p_core::proxy::ProxyError {
+    isekai_p2p_core::proxy::ProxyError::Transport(anyhow::anyhow!("{error:#}"))
+}
+
 /// How long a call was given before it was given up on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Waited(pub std::time::Duration);

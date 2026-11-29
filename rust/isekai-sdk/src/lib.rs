@@ -111,6 +111,13 @@ pub use isekai_p2p::{SessionError, TokenError};
 // (`ended`, `connection`, `observed_address`, `local_addr`) are the ones a
 // caller wants.
 pub use isekai_p2p::agent::{Candidate, CandidateType, RelayOptions};
+// **What [`redeems_as`] answers with.** `secret_prefix` itself is deliberately
+// *not* re-exported: it reads a string as written, and the normalisation that
+// makes its answer right is this crate's -- so a caller handed it would get the
+// bug `redeeming` documents rather than the decision it wanted.
+pub use isekai_p2p::agent::{
+    ENROLLMENT_KEY_PREFIX, PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
+};
 pub use isekai_p2p::{InitiatorSession, ListenerSession};
 // **A session has to be drivable from here.** `poll_signaling` is how a
 // listener notices a waiting peer, and without these a caller depending on the
@@ -167,9 +174,10 @@ pub use isekai_p2p::agent::{
 /// **These two numbers are the only measured ones there are.** Nothing below
 /// this crate has a request timeout: `p2p_sdk_api_review.md` §5.3 found none,
 /// and the two FFIs each put their own on top — 30 seconds for a pairing
-/// redemption and 60 for a connect (`portal-client-ffi/src/lib.rs:165`,
-/// `:268`), chosen from how long a person will hold a phone and wait. They are
-/// carried here rather than re-derived (D7 = C).
+/// redemption and 60 for a connect (`portal-client-ffi`'s `APP_PAIR_DEADLINE`
+/// and `APP_CONNECT_DEADLINE` — named, not cited by line, because this crate's
+/// own changes move those lines), chosen from how long a person will hold a
+/// phone and wait. They are carried here rather than re-derived (D7 = C).
 ///
 /// **A deadline covers a request and its answer, not the life of a session.**
 /// A session ends through [`Sdk::close`] or cancellation; a deadline on one
@@ -500,8 +508,7 @@ impl Sdk {
         // wrong route has already travelled. Both normalisations are the ones
         // the helpers below apply to themselves; doing them *first* is what
         // makes the branch they pick correct.
-        let trimmed = input.trim();
-        let secret = trimmed.rsplit('#').next().unwrap_or(trimmed).trim();
+        let secret = secret_in(input);
         match p2p::secret_prefix(secret) {
             // **Both ticket forms go through the same door.** A bare `tkt1_`
             // comes back from `ticket_from_transfer` as a transfer naming no
@@ -721,7 +728,14 @@ impl Sdk {
             }
             None => {
                 let client = isekai_p2p::proxy_client(&self.config, &token.endpoint_token)
-                    .map_err(|e| SdkError::proxy(ProxyError::Transport(e), reading))?;
+                    // **Flattened, because a caller that shows this needs the
+                    // cause.** `ProxyError::Transport` does not mark its
+                    // `anyhow::Error` a source and prints one line of it, so a
+                    // phone would get `invalid proxy target URI` with the parse
+                    // detail gone. `isekai_p2p::transport_error` keeps the
+                    // chain in the words, which is what `of_proxy` and
+                    // `SessionError` both do.
+                    .map_err(|e| SdkError::proxy(isekai_p2p::transport_error(e), reading))?;
                 *held = Some(Control {
                     client: client.clone(),
                     stale_at,
@@ -822,6 +836,39 @@ impl Sdk {
 enum Minted {
     Yes,
     No,
+}
+
+/// The secret in whatever was scanned, pasted or typed.
+///
+/// Trimmed, and taken from after the `#` of a link, which is where a transfer
+/// carries it. `Sdk::redeeming` says why doing this *before* the dispatch is
+/// what makes the branch correct; this is that step, named so [`redeems_as`]
+/// cannot drift from it.
+fn secret_in(input: &str) -> &str {
+    let trimmed = input.trim();
+    trimmed.rsplit('#').next().unwrap_or(trimmed).trim()
+}
+
+/// Which kind of secret [`Sdk::redeem`] would take `input` for -- without
+/// redeeming it.
+///
+/// `None` means a pairing code: no prefix it knows, which is the branch
+/// `redeem` sends to the pairing route. Otherwise the answer is one of
+/// [`TICKET_PREFIX`], [`TICKET_TRANSFER_PREFIX`], [`PROVISIONING_KEY_PREFIX`]
+/// and [`ENROLLMENT_KEY_PREFIX`].
+///
+/// **For an app whose field means one kind.** `redeem` is one door for three
+/// (D11), and a caller whose text box is labelled "pairing code" has to be
+/// able to refuse a ticket *before* it is spent: redemption is what spends a
+/// single-use secret, so a wrong guess costs a Ticket and leaves a Grant
+/// nobody asked for. Asking first costs nothing and sends nothing.
+///
+/// It reads the string the way `redeem` does, including the `#` of a transfer
+/// link -- the two share [`secret_in`], so a bare `tkt1_` and a link carrying
+/// one both answer `TICKET_PREFIX`. What it cannot tell you is whether the
+/// secret is *valid*; only the proxy says that.
+pub fn redeems_as(input: &str) -> Option<&'static str> {
+    isekai_p2p::agent::secret_prefix(secret_in(input))
 }
 
 /// Which ticket a string asks to redeem, and whether this handle may.
@@ -2363,6 +2410,50 @@ mod tests {
             ticket_to_redeem(&other, "link.example:6443"),
             Err(SdkError::AnotherProxy { .. })
         ));
+    }
+
+    /// **The question an app with one labelled field asks.** It has to answer
+    /// for the shapes `redeem` itself accepts -- a link's secret sits after
+    /// the `#`, and padding is a paste -- because a caller that got `None` for
+    /// one of those would send a ticket to the pairing route and spend it.
+    #[test]
+    fn redeems_as_reads_a_secret_the_way_redeem_will() {
+        assert_eq!(redeems_as("tkt1_SECRET"), Some(TICKET_PREFIX));
+        assert_eq!(redeems_as("  tkt1_SECRET\n"), Some(TICKET_PREFIX));
+        assert_eq!(
+            redeems_as(&isekai_p2p::agent::ticket_transfer(
+                "link.example:6443",
+                "tkt1_SECRET"
+            )),
+            Some(TICKET_TRANSFER_PREFIX),
+        );
+        assert_eq!(redeems_as("pvk1_SECRET"), Some(PROVISIONING_KEY_PREFIX));
+        assert_eq!(redeems_as("enr1_SECRET"), Some(ENROLLMENT_KEY_PREFIX));
+
+        // A pairing code, in the three shapes the FFIs see it: typed, dashed,
+        // and scanned. `None` is the pairing branch.
+        assert_eq!(redeems_as("abcd1234"), None);
+        assert_eq!(redeems_as("abcd-1234"), None);
+        assert_eq!(redeems_as("https://link.example/pair#abcd-1234"), None);
+        assert_eq!(redeems_as(""), None);
+    }
+
+    /// A secret in a link's fragment is what a prefix check of its own gets
+    /// wrong: `secret_prefix` reads the string as written, answers `None` for
+    /// the whole URL, and the ticket goes to the pairing route and is spent.
+    /// Pinned separately from the table above because it is the reason
+    /// [`redeems_as`] exists rather than the prefix constants alone.
+    #[test]
+    fn a_link_carrying_a_ticket_is_not_read_as_a_pairing_code() {
+        let transfer = isekai_p2p::agent::ticket_transfer("link.example:6443", "tkt1_SECRET");
+        let link = format!("https://link.example/transfer#{transfer}");
+        assert_eq!(isekai_p2p::agent::secret_prefix(&link), None);
+        assert_eq!(redeems_as(&link), Some(TICKET_TRANSFER_PREFIX));
+
+        assert_eq!(
+            redeems_as("https://link.example/claim#pvk1_SECRET"),
+            Some(PROVISIONING_KEY_PREFIX),
+        );
     }
 
     /// **A credential that cannot speak for a person stops before the wire.**

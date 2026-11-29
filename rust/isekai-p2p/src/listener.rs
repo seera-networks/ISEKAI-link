@@ -26,7 +26,7 @@ use isekai_p2p_core::bind::{
     open_bind_session, BindSession, InboundActivity, MasqueClientEvent, RelayOptions,
 };
 use isekai_p2p_core::endpoint::EndpointKey;
-use isekai_p2p_core::observed::{ObservedAddress, ObservedAddressWatch, ObservedAddresses};
+use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
 use isekai_p2p_core::proxy::{
     Capability, ConnectionStateFilter, Grant, ListenerEvent, PairingCode, PeerConnection,
     ProxyClient,
@@ -1464,6 +1464,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isekai_p2p_core::observed::ObservedAddress;
     use isekai_p2p_core::transport::Binding;
 
     /// Built from the JSON the proxy actually sends, not from the struct.

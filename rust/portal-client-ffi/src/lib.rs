@@ -21,8 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use isekai_sdk::{
-    Auth0Config, Auth0TokenSource, Auth0Tokens, Credential, Deadlines, EndpointKey, Narrowing,
-    P2pConfig, Redeemed, RefreshingAuth0Token, Sdk,
+    redeems_as, Auth0Config, Auth0TokenSource, Auth0Tokens, Credential, Deadlines, EndpointKey,
+    Narrowing, P2pConfig, Redeemed, RefreshingAuth0Token, Sdk, ENROLLMENT_KEY_PREFIX,
+    PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
 };
 use portal_core::session::{connect as session_connect, Reach};
 use tokio::runtime::Runtime;
@@ -177,6 +178,27 @@ fn build_p2p_config(
     }
 }
 
+/// Whether the narrowing this config asks for can include the protocol it
+/// connects on.
+///
+/// **A list that intersects to nothing is answered `200`.** `Narrowing`'s own
+/// documentation says so, and that it "surfaces much later as 'the grant never
+/// arrived'" — so a config naming protocols without the one this session uses
+/// pairs happily and then fails to connect with nothing pointing back here.
+/// Empty is not that case: it asks for the ceiling, which is what this app had.
+fn check_narrowing(config: &PortalConfig) -> Result<(), String> {
+    if config.protocols.is_empty() || config.protocols.iter().any(|p| p == &config.protocol) {
+        return Ok(());
+    }
+    Err(format!(
+        "this config narrows the token to {:?}, which does not include {} -- the protocol \
+         this app connects on. Nothing was sent: a narrowing that cannot include the \
+         session's own protocol is accepted by the server and then fails later with \
+         nothing pointing back at the narrowing.",
+        config.protocols, config.protocol,
+    ))
+}
+
 /// What the owner's own listing calls the Grant this app redeems.
 ///
 /// **Not `device_name`, which names the *Endpoint*.** The two were the same
@@ -196,10 +218,12 @@ const DEFAULT_DEVICE_NAME: &str = "portal-client-android";
 /// Endpoint registration, opening the proxy connection, then the pairing
 /// call itself) before giving up.
 ///
-/// **No layer under this call has ever had a timeout** — confirmed by
-/// reading `issue_endpoint_token`, `PeerDirectory::open`/`pair`, and
-/// `isekai-p2p-core`'s `ProxyClient::request_json`/`send` all the way down;
-/// none of them race their network I/O against anything. A code that is
+/// **This is the only timeout on the path.** The facade's `Deadlines::redeem`
+/// is where it now lives — the number came from here (D7 = C) — and nothing
+/// below that races its network I/O against anything: confirmed by reading
+/// `issue_endpoint_token`, `PeerDirectory::open`/`pair`, and
+/// `isekai-p2p-core`'s `ProxyClient::request_json`/`send` all the way down.
+/// So removing it removes the bound, not a redundant one. A code that is
 /// merely expired fails fast with a clear rejection over a healthy proxy
 /// connection — the actual trigger is the *phone's* own connection to the
 /// proxy having gone stale (screen off, backgrounded, a network handoff)
@@ -212,12 +236,12 @@ const DEFAULT_DEVICE_NAME: &str = "portal-client-android";
 const APP_PAIR_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Redeem a pairing code and return `config` updated with the resulting
-/// `expected_endpoint` (the server's Endpoint ID). Registers the Endpoint
-/// first if `config.register` is set, same ordering as before: registration
-/// happens at most once per key, explicitly, before anything else touches
-/// this config, since a second attempt is a 409. The returned config always
-/// has `register: false`, since after this call the key is registered either
-/// way.
+/// `expected_endpoint` (the server's Endpoint ID). Registers the Endpoint if
+/// `config.register` is set — no longer as a step of its own: the credential
+/// carries `register`, and the token this redemption needs is issued once
+/// with it, so the facade's own cell is what keeps a second attempt (a 409)
+/// from happening. The returned config always has `register: false`, since
+/// after this call the key is registered either way.
 ///
 /// No `auth0` source here, unlike `connect()` — this is a single call, not a
 /// long-lived session with token renewals to keep current, so the fresh
@@ -232,6 +256,30 @@ pub fn pair_with_code(
         .map_err(|e| PortalError::InvalidKey(e.to_string()))?;
     let runtime = Runtime::new().map_err(|e| PortalError::Runtime(e.to_string()))?;
     let register = config.register;
+    check_narrowing(&config).map_err(PortalError::Pair)?;
+    // **Refused here, before anything is sent.** `Sdk::redeem` is one door for
+    // three kinds of secret, and this field is a pairing code: a `tkt1_` or
+    // `pvk1_` pasted into it would be *redeemed* — a single-use Ticket spent
+    // and a Grant created, which `Grant`'s own documentation calls out as the
+    // cost of getting this wrong — and then thrown away here, because this
+    // call can only answer with a pairing. Before the SDK took over the
+    // dispatch, such a string was sent as a code and refused with nothing
+    // spent; this keeps that.
+    //
+    // `redeems_as` and not a prefix check of its own: it reads the string the
+    // way `redeem` will, `#` and all, so a scanned link carrying a ticket is
+    // refused here too rather than slipping past a check that only trimmed.
+    if let Some(prefix) = redeems_as(&code) {
+        return Err(PortalError::Pair(format!(
+            "that is {}, not a pairing code. Nothing was sent.",
+            match prefix {
+                TICKET_PREFIX | TICKET_TRANSFER_PREFIX => "a ticket",
+                PROVISIONING_KEY_PREFIX => "a Provisioning Key",
+                ENROLLMENT_KEY_PREFIX => "an Enrollment Key",
+                _ => "a secret of another kind",
+            }
+        )));
+    }
 
     runtime.block_on(async {
         // **One call, and the deadline is the handle's.** `Deadlines::redeem`
@@ -247,9 +295,7 @@ pub fn pair_with_code(
         let sdk = Sdk::open(build_p2p_config(&config, key, register, None))
             .with_deadlines(Deadlines::default().with_redeem(APP_PAIR_DEADLINE));
         // Whatever the user scanned, pasted or typed: a pairing URI, or the
-        // eight characters with or without their dash. `redeem` normalises it
-        // and refuses the kinds of secret that are not pairing codes by name,
-        // which is a thing this app could not say before.
+        // eight characters with or without their dash. `redeem` normalises it.
         let grant = match sdk.redeem(&code, Some(PAIRING_LABEL)).await {
             Ok(Redeemed::Paired(grant)) => grant,
             // Nothing else can come back from a pairing code, and saying so
@@ -471,6 +517,7 @@ pub fn connect(
 ) -> Result<Arc<PortalSession>, PortalError> {
     let key = EndpointKey::from_pkcs8_pem(&endpoint_key_pem)
         .map_err(|e| PortalError::InvalidKey(e.to_string()))?;
+    check_narrowing(&config).map_err(PortalError::Connect)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -587,5 +634,67 @@ mod tests {
         assert!(policy.url_ja.ends_with("privacy-policy.ja.md"));
         assert!(policy.url_en.ends_with("privacy-policy.en.md"));
         assert!(!policy.text_en.is_empty() && !policy.text_ja.is_empty());
+    }
+
+    fn a_config() -> PortalConfig {
+        PortalConfig {
+            identity_url: "https://identity.invalid".into(),
+            proxy_url: "https://proxy.invalid".into(),
+            protocol: "portal".into(),
+            auth0_token: "not-a-token".into(),
+            service: "portal".into(),
+            expected_endpoint: String::new(),
+            register: false,
+            device_name: String::new(),
+            protocols: Vec::new(),
+        }
+    }
+
+    /// Empty asks for the ceiling, and the protocol this app uses is in a
+    /// list that names it -- the two shapes the app itself sends.
+    #[test]
+    fn a_narrowing_that_can_include_the_session_protocol_passes() {
+        assert!(check_narrowing(&a_config()).is_ok());
+        let named = PortalConfig {
+            protocols: vec!["ssh".into(), "portal".into()],
+            ..a_config()
+        };
+        assert!(check_narrowing(&named).is_ok());
+    }
+
+    /// The server answers `200` to a narrowing that intersects to nothing, so
+    /// nothing downstream can report this; refusing here is the only place it
+    /// is visible as itself.
+    #[test]
+    fn a_narrowing_that_excludes_the_session_protocol_is_refused() {
+        let config = PortalConfig {
+            protocols: vec!["ssh".into()],
+            ..a_config()
+        };
+        let said = check_narrowing(&config).expect_err("cannot include \"portal\"");
+        assert!(said.contains("ssh"), "{said}");
+        assert!(said.contains("portal"), "{said}");
+        assert!(said.contains("Nothing was sent"), "{said}");
+    }
+
+    /// A Ticket pasted into the code field used to be refused with nothing
+    /// spent; `Sdk::redeem` would *redeem* it. The urls here are unroutable,
+    /// so reaching the network at all would be a hang or a transport error
+    /// instead of this message -- which is the other half of what this pins.
+    #[test]
+    fn a_ticket_in_the_code_field_is_refused_before_anything_is_sent() {
+        for code in [
+            format!("  {TICKET_PREFIX}abcdefghijklmnop  "),
+            // The link form, which is what `redeems_as` is for: a check that
+            // only trimmed would read this as a pairing code.
+            format!("https://link.example/t#{TICKET_TRANSFER_PREFIX}abcdefghijklmnop"),
+        ] {
+            let pem = generate_endpoint_key_pem().expect("a key");
+            let said = pair_with_code(a_config(), pem, code.clone())
+                .expect_err("a ticket is not a pairing code")
+                .to_string();
+            assert!(said.contains("ticket"), "{code}: {said}");
+            assert!(said.contains("Nothing was sent"), "{code}: {said}");
+        }
     }
 }
