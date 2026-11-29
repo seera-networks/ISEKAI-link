@@ -1444,12 +1444,12 @@ fn check_ticket(args: &Args, ticket: &str) -> anyhow::Result<isekai_p2p::agent::
         );
     };
     let configured = isekai_p2p::agent::proxy_authority(&args.proxy_url);
-    // Case-insensitively, because host names are: a ticket issued against
-    // `Link.isekai.…` would otherwise be refused by a client on the default
-    // lowercase URL, with an error naming two addresses that read the same.
-    // The security property is unchanged -- this still has to be the host the
+    // **The rule is `ticket_is_for`'s**, beside the type it is about, because
+    // the SDK's `redeem` has to answer it the same way; what stays here is the
+    // sentence an operator gets. Case-insensitive because host names are, and
+    // the security property is unchanged -- it still has to be the host the
     // operator passed.
-    if !transfer.proxy.is_empty() && !transfer.proxy.eq_ignore_ascii_case(configured) {
+    if !isekai_p2p::agent::ticket_is_for(&transfer, configured) {
         anyhow::bail!(
             "this ticket is for {}, but --proxy-url is {configured}.\n\
              Redeeming sends this Endpoint's token to whichever proxy is used, so \

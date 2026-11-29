@@ -49,6 +49,30 @@ pub use config::{
 // **The failure of the first call every session makes**, so it is nameable
 // beside the call itself rather than two modules down.
 pub use token::TokenError;
+
+/// Give one call a deadline.
+///
+/// **Here rather than in the caller** when the caller is `isekai-sdk`: the
+/// facade declares no runtime of its own (`tokio` is one of its
+/// dev-dependencies and nothing more), and a deadline is the one thing it
+/// cannot express without one. This crate already depends on `tokio`, so
+/// lending the timeout costs nothing and keeps that property true.
+///
+/// The error carries how long was waited, which is what
+/// [`Unreachable::Deadline`](isekai_p2p_core::outcome::Unreachable::Deadline)
+/// is for — this is its first producer.
+pub async fn with_deadline<F>(within: std::time::Duration, call: F) -> Result<F::Output, Waited>
+where
+    F: std::future::Future,
+{
+    tokio::time::timeout(within, call)
+        .await
+        .map_err(|_| Waited(within))
+}
+
+/// How long a call was given before it was given up on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Waited(pub std::time::Duration);
 // **A field of `P2pConfig` has to be nameable.** `portal-client` depends on
 // this crate alone, so without the re-export agent mode could only ever write
 // `Default::default()` -- the ceiling, which is the thing it exists to avoid.
@@ -108,6 +132,7 @@ pub mod agent {
     pub use isekai_p2p_core::outcome::{Missing, Outcome, Reading, Unreachable};
     pub use isekai_p2p_core::proxy::{
         bound_to, pairing_code_from_input, pairing_code_in_uri, pairing_uri, proxy_authority,
+        ticket_is_for,
         redact_secrets, secret_prefix, ticket_from_transfer, ticket_transfer, BindingView, Bound,
         Candidate, CandidateType, Capability, CertBundle, ConnectionStateFilter, Grant,
         ListenerConnections, ListenerEvent, Made, PairingCode, PeerConnection, ProvisioningBinding,

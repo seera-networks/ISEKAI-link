@@ -98,14 +98,18 @@ pub enum Outcome {
 pub enum Unreachable {
     /// A deadline the caller imposed elapsed.
     ///
-    /// **Nothing produces this yet.** The control-plane transport has no
-    /// request timeout of its own, and the callers that put one on top of it
-    /// — `relay_rtt::measure_for_connect`, the FFI's `APP_PAIR_DEADLINE` and
-    /// `APP_CONNECT_DEADLINE` — do not build an error today: the first logs and
-    /// connects unmeasured, the others make their own type. The arm is here
-    /// because the failure demonstrably happens, and a type that cannot say so
-    /// forces the next caller to fold it into `Transport`, where it is
-    /// indistinguishable from a dead network.
+    /// **`isekai-sdk`'s `redeem` is the first thing to produce it** (D11, D7 =
+    /// C): the facade applies the one deadline it has a measured number for and
+    /// reports the elapse as this. The control-plane transport still has no
+    /// request timeout of its own, and the other callers that put one on top of
+    /// it — `relay_rtt::measure_for_connect`, the FFI's `APP_PAIR_DEADLINE` and
+    /// `APP_CONNECT_DEADLINE` — do not build an error: the first logs and
+    /// connects unmeasured, the others make their own type.
+    ///
+    /// The arm was written before anything made one, because the failure
+    /// demonstrably happens and a type that cannot say so forces the next
+    /// caller to fold it into `Transport`, where it is indistinguishable from a
+    /// dead network.
     #[error("no answer within {waited:?}")]
     Deadline { waited: Duration },
 

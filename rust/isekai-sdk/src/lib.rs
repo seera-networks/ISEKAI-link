@@ -184,6 +184,11 @@ impl Deadlines {
 pub struct Sdk {
     config: P2pConfig,
     deadlines: Deadlines,
+    /// What proves a workload, when a caller has one to prove.
+    ///
+    /// Separate from the credential because the two answer different questions
+    /// — see [`Sdk::workload_assertion`].
+    assertions: Option<Arc<dyn isekai_p2p::AssertionSource>>,
     /// The control-plane client, once something has needed one.
     ///
     /// **Shared between clones, deliberately.** [`Sdk::close`] already says
@@ -229,6 +234,15 @@ impl std::fmt::Debug for Sdk {
             .field("credential", &format_args!("<redacted>"))
             .field("key", &format_args!("<redacted>"))
             .field("deadlines", &self.deadlines)
+            // Whether there is one, not what it is: a source is a trait object
+            // and what it mints is a credential.
+            .field(
+                "assertions",
+                &match self.assertions {
+                    Some(_) => "<set>",
+                    None => "<none>",
+                },
+            )
             .finish()
     }
 }
@@ -246,6 +260,7 @@ impl Sdk {
         Self {
             config,
             deadlines: Deadlines::default(),
+            assertions: None,
             control: Arc::new(Mutex::new(None)),
         }
     }
@@ -253,6 +268,23 @@ impl Sdk {
     /// Replace the deadlines this handle applies when a call does not name one.
     pub fn with_deadlines(mut self, deadlines: Deadlines) -> Self {
         self.deadlines = deadlines;
+        self
+    }
+
+    /// Give this handle something to prove a workload with.
+    ///
+    /// **For a Provisioning Key bound to an identity** (§8.13.3's `oidc`
+    /// binding): the proxy checks the binding on every redemption, and what it
+    /// checks is the *job*, not the Endpoint — so this is a separate seam from
+    /// the credential, exactly as `portal-client` keeps `--oidc` separate from
+    /// how it signed in. A handle without one sends no assertion, and a bound
+    /// key is then refused with `provisioning-binding-invalid`.
+    ///
+    /// Minted per call, never captured: a token taken when the handle was
+    /// opened has expired by the time a long job redeems again to keep its
+    /// Grant.
+    pub fn with_assertions(mut self, source: Arc<dyn isekai_p2p::AssertionSource>) -> Self {
+        self.assertions = Some(source);
         self
     }
 
@@ -388,19 +420,53 @@ impl Sdk {
     /// `label` is what the record will be called in the owner's own listing.
     ///
     /// A Provisioning Key with an `oidc` binding needs a workload identity
-    /// token, minted here for this call from the
-    /// [`AssertionSource`] the configuration carries — the proxy checks the
-    /// binding on every redemption, which is what stops a leaked key working
-    /// once the job that owned the identity has ended.
+    /// token, minted here for this call — the proxy checks the binding on every
+    /// redemption, which is what stops a leaked key working once the job that
+    /// owned the identity has ended. It comes from
+    /// [`Sdk::with_assertions`] when that was given one, and from the
+    /// configuration's own credential otherwise; **a handle with neither sends
+    /// no assertion**, and a key bound to an identity then answers
+    /// `provisioning-binding-invalid`.
+    ///
+    /// **A Provisioning Key's Grant is capped at an hour, and redeeming again
+    /// is how a long job keeps it** — the answer moves `expires_at` to
+    /// `max(existing, now + grant_ttl)` and never backwards. A caller that
+    /// redeems once and settles down inherits the ceiling without the thing
+    /// that makes it workable (`portal_core::grant::keep_the_grant` exists for
+    /// exactly this).
+    ///
+    /// The whole call is bounded by [`Deadlines::redeem`], which is the one
+    /// deadline this crate has a measured number for.
     pub async fn redeem(&self, input: &str, label: Option<&str>) -> Result<Redeemed, SdkError> {
+        isekai_p2p::with_deadline(self.deadlines.redeem, self.redeeming(input, label))
+            .await
+            .unwrap_or_else(|isekai_p2p::Waited(waited)| Err(SdkError::Deadline { waited }))
+    }
+
+    /// [`Sdk::redeem`] without its deadline, so that the deadline is applied in
+    /// one place rather than in each of the four branches.
+    async fn redeeming(&self, input: &str, label: Option<&str>) -> Result<Redeemed, SdkError> {
         use isekai_p2p::agent as p2p;
-        match p2p::secret_prefix(input) {
+        // **Normalised before anything is decided.** `secret_prefix` asks
+        // whether the string *starts* with a prefix, and takes it as written:
+        // a pasted ` enr1_…` answers "no prefix", and so does the transfer link
+        // this method's own documentation advertises, because the secret in a
+        // link sits after the `#`. Either one would then fall through to the
+        // pairing branch and be POSTed in a `code` field — the leak
+        // `portal-client` refuses by name, since a secret that travels on the
+        // wrong route has already travelled. Both normalisations are the ones
+        // the helpers below apply to themselves; doing them *first* is what
+        // makes the branch they pick correct.
+        let trimmed = input.trim();
+        let secret = trimmed.rsplit('#').next().unwrap_or(trimmed).trim();
+        match p2p::secret_prefix(secret) {
             // **Both ticket forms go through the same door.** A bare `tkt1_`
             // comes back from `ticket_from_transfer` as a transfer naming no
             // proxy, which is how one helper covers the pasted secret and the
             // scanned link.
             Some(p2p::TICKET_PREFIX | p2p::TICKET_TRANSFER_PREFIX) => {
-                let ticket = ticket_to_redeem(input, p2p::proxy_authority(&self.config.proxy_url))?;
+                let ticket =
+                    ticket_to_redeem(secret, p2p::proxy_authority(&self.config.proxy_url))?;
                 self.call(&reading::TICKET_REDEEM, |proxy| {
                     let ticket = ticket.clone();
                     async move { proxy.redeem_ticket(&ticket, label).await }
@@ -414,7 +480,7 @@ impl Sdk {
                     let assertion = assertion.clone();
                     async move {
                         proxy
-                            .redeem_provisioning_key(input, assertion.as_deref(), label)
+                            .redeem_provisioning_key(secret, assertion.as_deref(), label)
                             .await
                     }
                 })
@@ -425,10 +491,12 @@ impl Sdk {
                 what: "an Enrollment Key, which enrols an Endpoint rather than being redeemed \
                        -- it belongs in the configuration an Endpoint starts with",
             }),
-            // `secret_prefix` answers from a fixed list, so this is unreachable
-            // today; it is written out rather than matched away so that adding
-            // a fifth prefix is a compile error here instead of a secret that
-            // quietly reaches `pair_with_code`.
+            // **Unreachable today, and deliberately not a `panic!`.**
+            // `secret_prefix` answers from a fixed list and all four are named
+            // above — but it is a list, not an enum, so a fifth prefix added to
+            // it would arrive here rather than failing to compile. Refusing is
+            // the safe end of that: a secret this version does not know goes
+            // nowhere, instead of falling through to `pair_with_code`.
             Some(_) => Err(SdkError::NotRedeemable {
                 what: "a secret of a kind this version does not redeem",
             }),
@@ -449,10 +517,22 @@ impl Sdk {
         }
     }
 
-    /// A workload identity token for the proxy, when the configuration carries
-    /// a source to mint one from.
+    /// A workload identity token for the proxy, when there is a source to mint
+    /// one from.
+    ///
+    /// **The handle's own source wins.** What proves a *workload* is
+    /// independent of how the Endpoint authenticates: a job redeeming a
+    /// Provisioning Key may well be signed in as a person, and
+    /// `portal-client` takes the identity from `--oidc` beside the credential
+    /// rather than out of it. So [`Sdk::with_assertions`] is the seam, and the
+    /// credential's own source is the fallback for an unattended handle that
+    /// already carries one.
     async fn workload_assertion(&self) -> Result<Option<String>, SdkError> {
-        let Some(source) = self.config.credential.assertion_source() else {
+        let source = self
+            .assertions
+            .as_ref()
+            .or_else(|| self.config.credential.assertion_source());
+        let Some(source) = source else {
             return Ok(None);
         };
         match source.assertion(isekai_p2p::agent::PROXY_AUDIENCE).await {
@@ -625,13 +705,10 @@ enum Minted {
 /// `ticket_from_transfer` as a transfer naming no proxy, which is how one
 /// helper covers the pasted secret and the scanned link.
 ///
-/// **The proxy is compared, not followed.** Redeeming sends this Endpoint's
-/// token to whichever proxy is used, so a link naming another deployment is
-/// refused; a caller that trusts it opens a handle on that proxy itself, which
-/// is also where the Grant it makes will live. The comparison is
-/// case-insensitive because host names are: a ticket issued against
-/// `Link.example…` must not be refused by a handle on the lowercase URL over
-/// two addresses that read the same.
+/// **The proxy is compared, not followed** — the rule itself is
+/// [`ticket_is_for`](isekai_p2p::agent::ticket_is_for), beside the type it is
+/// about, because `portal-client`'s `--redeem` has to answer it the same way.
+/// What this adds is the sentence a caller of *this* crate gets.
 fn ticket_to_redeem(input: &str, configured: &str) -> Result<String, SdkError> {
     let Some(transfer) = isekai_p2p::agent::ticket_from_transfer(input) else {
         return Err(SdkError::NotRedeemable {
@@ -639,7 +716,7 @@ fn ticket_to_redeem(input: &str, configured: &str) -> Result<String, SdkError> {
                    `tkt1_` secret",
         });
     };
-    if !transfer.proxy.is_empty() && !transfer.proxy.eq_ignore_ascii_case(configured) {
+    if !isekai_p2p::agent::ticket_is_for(&transfer, configured) {
         return Err(SdkError::AnotherProxy {
             named: transfer.proxy,
             configured: configured.to_owned(),
@@ -756,6 +833,17 @@ pub enum SdkError {
         /// The authority this handle is configured for.
         configured: String,
     },
+    /// The call did not answer inside the deadline this handle applies.
+    ///
+    /// **Only [`Sdk::redeem`] produces this today**, because its deadline is the
+    /// one [`Deadlines`] has a measured number for. Nothing below this crate has
+    /// a request timeout, so an issuer or inventory call that hangs hangs until
+    /// the caller's own `timeout` ends it (D16 = A).
+    #[non_exhaustive]
+    Deadline {
+        /// How long it was given.
+        waited: Duration,
+    },
     /// The configuration holds no credential this call could present.
     ///
     /// **Not every credential can speak for a person.** The inventory routes
@@ -797,23 +885,26 @@ impl SdkError {
                     None => outcome,
                 }
             }
-            // **A new credential is what this needs**, which is what the arm
-            // means whether the source refused, failed, or was never the kind
-            // that could answer: all three are answered by signing in, or by
-            // handing this handle a configuration that can.
-            // **`Rejected` and not `Refused`**: no rule was consulted and no
-            // state moved — the fix is a different string, or a handle on the
-            // proxy the ticket names. That is what `Reading`'s `fixable` side
-            // means, and D11 asked for these two to land on it.
+            // **`Rejected` and not `Refused`** for both of these: no rule was
+            // consulted and no state moved — the fix is a different string, or
+            // a handle on the proxy the ticket names. That is `Reading`'s
+            // `fixable` side, which is where D11 asked for them.
             SdkError::NotRedeemable { what } => Outcome::Rejected {
                 explain: format!("that is {what}, and nothing was sent"),
             },
+            SdkError::Deadline { waited } => {
+                Outcome::Unreachable(Unreachable::Deadline { waited: *waited })
+            }
             SdkError::AnotherProxy { named, configured } => Outcome::Rejected {
                 explain: format!(
                     "this ticket is for {named}, but this handle is configured for \
                      {configured}; nothing was sent"
                 ),
             },
+            // **A new credential is what this needs**, which is what the arm
+            // means whether the source refused, failed, or was never the kind
+            // that could answer: all three are answered by signing in, or by
+            // handing this handle a configuration that can.
             SdkError::Credential { explain, said } => Outcome::Reauthenticate {
                 explain: match said {
                     Some(said) => format!("{explain}: {said}"),
@@ -859,6 +950,7 @@ impl fmt::Display for SdkError {
             SdkError::NotRedeemable { what } => {
                 write!(f, "that is {what}, and nothing was sent")
             }
+            SdkError::Deadline { waited } => write!(f, "no answer within {waited:?}"),
             SdkError::AnotherProxy { named, configured } => write!(
                 f,
                 "this ticket is for {named}, but this handle is configured for {configured}; \
@@ -895,7 +987,8 @@ impl std::error::Error for SdkError {
             // refusals below never reached a server at all.
             SdkError::Credential { .. }
             | SdkError::NotRedeemable { .. }
-            | SdkError::AnotherProxy { .. } => None,
+            | SdkError::AnotherProxy { .. }
+            | SdkError::Deadline { .. } => None,
         }
     }
 }
@@ -1388,6 +1481,78 @@ mod tests {
         // line gets copied into a bug report, and the thing that failed may
         // still be live.
         assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+
+    /// **The redeem deadline is applied, which is the one measured number this
+    /// crate has.** `Deadlines::redeem` documents itself as covering exactly
+    /// this call, so a `with_redeem` that changed nothing would have made both
+    /// that doc and D7 = C wrong. Zero is the deterministic version of the
+    /// test: the first poll cannot have an answer yet.
+    #[tokio::test]
+    async fn redeem_is_bounded_by_the_deadline_the_handle_carries() {
+        let sdk =
+            Sdk::open(config()).with_deadlines(Deadlines::default().with_redeem(Duration::ZERO));
+        let error = sdk
+            .redeem("abcd-efgh", None)
+            .await
+            .expect_err("no answer in no time");
+        let SdkError::Deadline { waited } = &error else {
+            panic!("the deadline arm, not {error:?}");
+        };
+        assert_eq!(*waited, Duration::ZERO);
+        // **The first producer of this arm.** `Unreachable::Deadline`'s own
+        // doc said nothing made one yet.
+        assert!(matches!(
+            error.outcome(),
+            Outcome::Unreachable(Unreachable::Deadline { .. })
+        ));
+    }
+
+    /// **A secret that does not start at byte 0 is still a secret.**
+    /// `secret_prefix` asks whether the string *starts* with a prefix and takes
+    /// it as written, so a pasted leading space, a trailing newline, and the
+    /// transfer link this method advertises all answered "no prefix" — and the
+    /// pairing branch would then have POSTed the secret in a `code` field. A
+    /// secret that travels on the wrong route has already travelled, which is
+    /// why `portal-client` refuses the same shapes by name.
+    #[tokio::test]
+    async fn a_secret_is_recognised_however_it_was_pasted() {
+        let sdk = Sdk::open(config());
+        for pasted in [
+            " enr1_SECRET",
+            "enr1_SECRET\n",
+            "\thttps://link.example/x#enr1_SECRET",
+        ] {
+            let error = sdk
+                .redeem(pasted, None)
+                .await
+                .expect_err("an Enrollment Key, however it arrived");
+            let SdkError::NotRedeemable { what } = &error else {
+                panic!("{pasted:?} reached {error:?}");
+            };
+            assert!(what.contains("Enrollment Key"), "{pasted:?}: {what}");
+        }
+    }
+
+    /// **And the link form reaches the ticket route**, which is what the
+    /// advertised QR shape is: the secret sits after the `#`, where
+    /// `ticket_from_transfer` knows to look and `secret_prefix` does not. The
+    /// proof is that the other-proxy check — the one that only the ticket
+    /// branch makes — is what answers.
+    #[tokio::test]
+    async fn a_transfer_link_reaches_the_ticket_route() {
+        let link = format!(
+            "https://link.example/t#{}",
+            isekai_p2p::agent::ticket_transfer("other.example:6443", "tkt1_SECRET")
+        );
+        let error = Sdk::open(config())
+            .redeem(&link, None)
+            .await
+            .expect_err("that ticket is for another proxy");
+        assert!(
+            matches!(error, SdkError::AnotherProxy { .. }),
+            "a link has to reach the ticket branch, not {error:?}"
+        );
     }
 
     /// **A ticket for another proxy is refused, naming both.** Redeeming sends

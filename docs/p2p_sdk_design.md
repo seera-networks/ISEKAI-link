@@ -3,7 +3,7 @@
 - status: 設計（§9 Q1 の答え）。**判断は 16 すべて決定済み**。
   §7 段 1 / 2a / 2b / 2b′ / 2c / **3a（`redeem`）** 実装済み。
   残りは 3b（点検の要約）とポート面・FFI・通知
-- version: 0.15
+- version: 0.16
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -831,6 +831,59 @@ facade も要るので 3 つ目を作るのではなく、ルートの隣
 `provisioning-key-not-found` は repo のどこにも無い」と書いたが、**2b′ のテストが
 否定例としてその文字列を使っている**。正しくは「**それを返すルートの記録が無い**
 —— 出現するのは読まないことを固定するテストの中だけ」である。
+
+### 3.14 段 3a のレビューが正したもの
+
+**10 件、うち 2 件は読みが逆だった。**
+
+**`TICKET_REDEEM` に `fixable_kinds` が必要だった。** 0.15 は「status が既に
+言っているから `PLAIN`」と書いたが、**このルートこそ `fixable_kinds` が存在する
+理由**だった —— `Reading::fixable_kinds` の doc と `outcome.rs` の
+`a_fixable_kind_is_rejected_not_refused` が、まさにこのルートとこの kind を例に
+使っている: `protocol-not-allowed` と `grant-quota-exceeded` は
+**チケットを使わずに残す**ので、`Refused` と読めば呼び出し側は使えるチケットを
+捨て、待ちと読めば同じ要求を永久に送り続ける。`Rejected`（直して出し直す）に
+した。
+
+**`KEY_REDEEM` も同じ型の誤り。** `403 provisioning-binding-invalid` は
+ルート自身の doc が「**意図的に他と別**。256 bit の秘密を提示するのは当て推量
+ではないので、この答えは**鍵は本物で CI が誤設定**（ブランチ違い、リポジトリ
+違い、audience 欠け）を意味する」と書いている。`Refused` に畳むと運用者は
+**漏洩と打ち間違いを区別できない** —— プロキシが別の slug を割いた理由そのもの。
+
+**dispatch が正規化前の文字列を見ていた（実測で確認）。** `secret_prefix` は
+`starts_with` をそのまま見るので、`" enr1_…"`（先頭空白）も、**この面の doc が
+謳う QR の転送リンク**（秘密が `#` の後に来る）も「接頭辞なし」と答え、
+ペアリング分岐に落ちて `code` フィールドで POST されていた ——
+`portal-client` が名指しで拒んでいる漏れである（秘密は誤ったルートを
+通った時点で既に通っている）。`pvk1_…\n` も生のまま送っていた。
+**判断の前に正規化する**（trim ＋ `#` の後ろを取る）ようにした。
+
+**締め切りが適用されていなかった。** `Deadlines::redeem` は「ペアリングコード /
+チケット / Provisioning Key の引き換え」と自分で書いていて、**計測された
+30 秒**を持つ唯一の数である。`with_redeem` が何も変えないなら、その doc と
+D7 = C が嘘になる。適用した —— そして `Unreachable::Deadline` の
+**最初の生産者**になった（その腕の doc は「まだ何も作らない」と書いていた）。
+`tokio` を facade の本依存にしないため、タイムアウトは
+`isekai_p2p::with_deadline` が貸す（tokio が既にある側に置く）。
+
+**workload identity の seam が無かった。** `oidc` 束縛の Provisioning Key は
+**ジョブ**を証明するもので、Endpoint がどう認証するかとは独立である
+（`portal-client` は `--oidc` を資格情報と別に持つ）。facade には口が無く、
+Auth0 のハンドルでは `assertion: null` を送って断られるだけだった。
+`Sdk::with_assertions` を足した（`redeem` の署名は後から変えられないので、
+ハンドル側の seam にした）。
+
+**チケットの宛先規則を 1 箇所にした。** `isekai_p2p_core::proxy::ticket_is_for`
+—— `portal-client` の `check_ticket` と facade が同じ答えを出す必要があり、
+PROXY_AUDIENCE と同じ理屈である。文（運用者に見せる言葉）は各呼び出し側に残す。
+
+残り 4 件は doc とコメントの誤り: `PAIRING_REDEEM` が存在しないパスを名乗って
+いた（実際は `/v1/peer/pair`）、`Some(_)` のコメントが「5 つ目の接頭辞は
+コンパイルエラーになる」と書いていた（ワイルドカードなのでならない）、挿入した
+腕が**前のコメントを奪っていた**（`SdkError::Credential` のための文が
+`NotRedeemable` の上に乗っていた）、`redeem` の doc が Provisioning Key の
+Grant が 1 時間上限で**再引き換えが維持手段**であることに触れていなかった。
 
 ## 4. 横断的な事項
 

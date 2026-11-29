@@ -758,8 +758,7 @@ pub mod reading {
     /// otherwise.
     pub const KEY_REVOKE: Reading = PLAIN;
 
-    /// [`super::ProxyClient::pair_with_code`] —
-    /// `POST /v1/peer/pairing-codes/redeem`.
+    /// [`super::ProxyClient::pair_with_code`] — `POST /v1/peer/pair`.
     ///
     /// Nothing to add to the statuses: a code that is wrong, spent or expired
     /// is a refusal, and asking again with the same string asks the same rule.
@@ -770,22 +769,46 @@ pub mod reading {
     ///
     /// **Its refusals are uniform on purpose** (§8.12.4): unknown, expired,
     /// revoked and already-spent arrive as one `403 ticket-invalid`, so that
-    /// holding a ticket tells an attacker nothing about which. Read by status,
-    /// that is `Refused` — which is the honest answer, because none of the four
-    /// becomes true by asking again.
-    pub const TICKET_REDEEM: Reading = PLAIN;
+    /// holding a ticket tells an attacker nothing about which. By status that
+    /// is `Refused`, which is right — none of the four becomes true by asking
+    /// again.
+    ///
+    /// **But two answers on this route leave the Ticket unspent**, and they are
+    /// the reason [`Reading::fixable_kinds`] exists at all — its documentation
+    /// and `outcome.rs`'s `a_fixable_kind_is_rejected_not_refused` both use this
+    /// route as the example. `protocol-not-allowed` means the protocol asked
+    /// for is outside the Ticket's ceiling, and `grant-quota-exceeded` means
+    /// the owner is at their limit: read as refusals a caller throws a
+    /// spendable Ticket away, and read as waits it resends the same doomed
+    /// request on a timer. Named here, they are `Rejected` — fix it and send it
+    /// again. (`400` is the third such answer and already `Rejected` by
+    /// status.)
+    pub const TICKET_REDEEM: Reading = Reading {
+        fixable_kinds: &["protocol-not-allowed", "grant-quota-exceeded"],
+        ..PLAIN
+    };
 
     /// [`super::ProxyClient::redeem_provisioning_key`] —
     /// `POST /v1/peer/provisioning-keys/redeem`.
     ///
-    /// **Everything this route says is already said by its status.**
     /// `403 provisioning-key-invalid` folds unknown, expired, revoked and
-    /// malformed into one answer (§8.13.6) and `provisioning-binding-invalid`
-    /// is beside it — both settled, both `Refused`. The two that are waits say
-    /// so by status as well: `429 provisioning-slots-exhausted` carries its
-    /// `Retry-After`, and `503 provisioning-unavailable` is the issuer's JWKS
-    /// coming back. So no kind needs naming here.
-    pub const KEY_REDEEM: Reading = PLAIN;
+    /// malformed into one answer (§8.13.6), which by status is `Refused` — and
+    /// that is right, because none of the four changes by asking again. The two
+    /// waits say so by status too: `429 provisioning-slots-exhausted` carries
+    /// its `Retry-After`, and `503 provisioning-unavailable` is the issuer's
+    /// JWKS coming back.
+    ///
+    /// **`provisioning-binding-invalid` is the one that must not be folded in**,
+    /// and the route says so itself: presenting a 256-bit secret is not
+    /// guesswork, so that answer means the key is real and the CI is
+    /// misconfigured — wrong branch, wrong repository, missing audience.
+    /// Read as `Refused` an operator cannot tell a leak from a typo, which is
+    /// the distinction the proxy spent a separate slug on. Named here, it is
+    /// `Rejected`: fix the job's identity and redeem again.
+    pub const KEY_REDEEM: Reading = Reading {
+        fixable_kinds: &["provisioning-binding-invalid"],
+        ..PLAIN
+    };
 
     /// [`super::ProxyClient::provisioning_redemptions`] —
     /// `GET /v1/peer/provisioning-keys/{key_id}/redemptions`.
@@ -1407,6 +1430,31 @@ pub fn proxy_authority(proxy_url: &str) -> &str {
         .map(|(_, rest)| rest)
         .unwrap_or(proxy_url);
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+/// Whether a transfer may be redeemed at the proxy a caller is configured for.
+///
+/// **The address is compared, never followed.** Redeeming sends the caller's
+/// Endpoint Token to whichever proxy is used, so a link naming another
+/// deployment has to be refused rather than obeyed — whoever trusts it points
+/// their own configuration there, which is also where the Grant it makes will
+/// live.
+///
+/// **Case-insensitively, because host names are.** A Ticket issued against
+/// `Link.example…` must not be refused by a caller on the lowercase URL over
+/// two addresses that read the same; what it still has to be is the host the
+/// operator passed. A transfer naming no proxy — which is what a bare `tkt1_`
+/// becomes — is for whichever proxy the caller is already using.
+///
+/// `configured` is an authority, as [`proxy_authority`] returns: comparing a
+/// URL against it would never match.
+///
+/// Stated here because two callers need the same answer and each writes its own
+/// sentence about it (`portal-client`'s `--redeem` and `isekai-sdk`'s
+/// `redeem`); a rule that must agree across callers is the kind this module
+/// keeps (`p2p_sdk_design.md` D15).
+pub fn ticket_is_for(transfer: &TicketTransfer, configured: &str) -> bool {
+    transfer.proxy.is_empty() || transfer.proxy.eq_ignore_ascii_case(configured)
 }
 
 /// A Ticket together with where to redeem it (spec §8.12.8).
