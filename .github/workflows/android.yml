@@ -31,6 +31,7 @@ on:
       # `camera-core` would leave a broken cross-compile green until someone
       # happened to touch it. Same hole #144 is about, with the code moved.
       - 'rust/isekai-p2p/**'
+      - 'rust/isekai-sdk/**'
       - 'rust/isekai-p2p-core/**'
       - 'rust/utils/**'
       # And the rest of the FFI's graph, which stops one edge short otherwise:
@@ -79,6 +80,7 @@ on:
       # `camera-core` would leave a broken cross-compile green until someone
       # happened to touch it. Same hole #144 is about, with the code moved.
       - 'rust/isekai-p2p/**'
+      - 'rust/isekai-sdk/**'
       - 'rust/isekai-p2p-core/**'
       - 'rust/utils/**'
       # And the rest of the FFI's graph, which stops one edge short otherwise:
