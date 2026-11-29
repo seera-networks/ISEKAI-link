@@ -52,6 +52,10 @@
 //! taken from the credential for each call. That is why a handle configured
 //! with an Enrollment Key can do the first and not the second, and why
 //! [`SdkError`] has an arm for each side's error.
+//!
+//! [`Sdk::inspect`] and [`Sdk::redeem`] are of the first kind — they go through
+//! the same Endpoint Token — so a handle holding an Enrollment Key can use
+//! them.
 
 use std::fmt;
 use std::future::Future;
@@ -92,15 +96,15 @@ pub use isekai_p2p::TokenError;
 // it just made, or to match on `Made`. `reading` goes out for the same reason
 // one layer along: a caller holding a [`SdkError`] can ask how the route it
 // came from reads its answers, and compare it with its own.
-// **The probe's own numbers stay adjustable** (§3.6): three probes, three
-// seconds a relay, ten for the lot. A caller measuring from a phone on a train
-// has a different idea of "too long" than one on a server, and the defaults are
-// the listener's.
 pub use isekai_p2p::agent::{
     Grant, Made, ProvisioningBinding, ProvisioningBounds, ProvisioningKey, ProvisioningKeyRecord,
     ProvisioningRedemption, RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds,
     TicketRecord,
 };
+// **The probe's own numbers stay adjustable** (§3.6): three probes, three
+// seconds a relay, ten for the lot. A caller measuring from a phone on a train
+// has a different idea of "too long" than one on a server, and the defaults are
+// the listener's.
 pub use isekai_p2p::relay_rtt::ProbeOptions;
 
 /// How each route's answers are read.
@@ -143,7 +147,10 @@ pub use isekai_p2p::agent::{
 /// A session ends through [`Sdk::close`] or cancellation; a deadline on one
 /// would read as "this SDK drops a connection after sixty seconds".
 /// **Not exhaustively constructible, deliberately.** §7's later stages add
-/// surface — listening, inspection — and a third deadline with it. With a
+/// surface — listening — and may add a third deadline with it. (Inspection
+/// arrived without one: `inspect().relays()` is bounded by the probe's own
+/// budget, a number that was already measured, so there was nothing to invent
+/// here.) With a
 /// struct literal reachable from outside, that addition would break every
 /// caller that wrote `Deadlines { redeem, connect }` and force a major bump on
 /// the crate that exists to avoid exactly that. Build from
@@ -1361,6 +1368,42 @@ impl EnrollmentKeys<'_> {
     }
 }
 
+/// What a relay's round trip came to.
+///
+/// **Three outcomes, because the layer below treats them differently.**
+/// `RelayRttSample`'s own documentation is explicit: `rtt_ms: None` means
+/// measured and unreachable, leaving the entry out means not measured, and
+/// "getting this wrong is how a relay that has gone dark keeps being chosen" —
+/// an unreachable relay is dropped from a session's candidates, an unmeasured
+/// one simply does not rank. `portal-client` prints the same three verdicts for
+/// the same reason. Folding them into one `Option` would have handed a caller
+/// trying to explain a slow connection a dead relay and a far one that looked
+/// alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RelayRtt {
+    /// It answered, in this many milliseconds.
+    Measured(u32),
+    /// It was measured and did not answer.
+    Unreachable,
+    /// It was not measured: the collection's budget ran out before its turn,
+    /// which says nothing about the relay.
+    NotMeasured,
+}
+
+impl RelayRtt {
+    /// The round trip, for a caller that only ranks by it.
+    ///
+    /// `None` for both of the other two — which is the flattening this type
+    /// exists to make deliberate rather than accidental.
+    pub fn millis(self) -> Option<u32> {
+        match self {
+            RelayRtt::Measured(ms) => Some(ms),
+            RelayRtt::Unreachable | RelayRtt::NotMeasured => None,
+        }
+    }
+}
+
 /// One relay, and what it cost to reach.
 ///
 /// **A summary, not the measuring vocabulary.** `RelayCandidate` and
@@ -1375,10 +1418,8 @@ pub struct RelayView {
     pub dp_id: String,
     /// Where it is, as the proxy gave it.
     pub base_url: String,
-    /// The round trip in milliseconds, or `None` when it did not answer inside
-    /// the probe's own budget — which is an answer about the relay, not a
-    /// failure of the call.
-    pub rtt_ms: Option<u32>,
+    /// What reaching it came to.
+    pub rtt: RelayRtt,
 }
 
 /// Questions about the network, asked before trusting it with a session.
@@ -1398,39 +1439,77 @@ impl Inspect<'_> {
     /// - `Some([])` — no registered relays. Not a failure: the control plane's
     ///   own data path is the only one there is, and nothing is being chosen
     ///   between.
-    /// - `Some(views)` — measured, one entry per relay the proxy named.
+    /// - `Some(views)` — one entry per relay the proxy named, each saying what
+    ///   reaching it came to. An entry whose [`RelayRtt`] is `NotMeasured` is
+    ///   one the collection's budget did not reach, which is not the same as a
+    ///   relay that did not answer.
     ///
     /// **It reports nothing back.** A diagnostic that quietly replaced the
     /// stored measurements would make looking at the system change it.
     ///
-    /// The probe's budget bounds the measuring, so this call does not need a
-    /// deadline of its own; [`Inspect::relays_with`] is where that budget is
-    /// adjustable.
+    /// Bounded by the probe's budget — both halves of the call, see
+    /// [`Inspect::relays_with`], which is also where that budget is chosen.
     pub async fn relays(self) -> Result<Option<Vec<RelayView>>, SdkError> {
         self.relays_with(ProbeOptions::default()).await
     }
 
     /// [`Inspect::relays`] with the probe's own numbers chosen.
+    ///
+    /// **`budget` bounds the whole call, not just the measuring.** The read
+    /// that asks which relays there are has no timeout of its own — the
+    /// control-plane transport has none, so an unanswered read is bounded only
+    /// by QUIC's 30-second idle timeout — and a budget that did not cover it
+    /// would not be the promise it looks like. Half of it goes to the read and
+    /// half to the probes, which is what `relay_rtt::measure_for_connect` does
+    /// with the same pair of calls; an elapse on the read is
+    /// [`SdkError::Deadline`].
+    ///
+    /// **`probes` is raised to at least one.** With zero, the measuring times
+    /// nothing and reports every relay as unreachable — a verdict about the
+    /// relays that came from the options rather than from the network, which is
+    /// the one answer this call must not invent. The other two numbers are
+    /// taken as given: a `per_relay` too short to finish a handshake is a
+    /// *measurement* that found nothing, which is what `Unreachable` means.
     pub async fn relays_with(
         self,
         options: ProbeOptions,
     ) -> Result<Option<Vec<RelayView>>, SdkError> {
-        let Some(candidates) = self
-            .0
-            .call(&reading::RELAY_LIST, |proxy| async move {
+        let options = at_least_one_probe(options);
+        let listing = isekai_p2p::with_deadline(
+            options.budget / 2,
+            self.0.call(&reading::RELAY_LIST, |proxy| async move {
                 proxy.list_relays().await
-            })
-            .await?
+            }),
+        )
+        .await;
+        let Some(candidates) = listing
+            .unwrap_or_else(|isekai_p2p::Waited(waited)| Err(SdkError::Deadline { waited }))?
         else {
             return Ok(None);
         };
-        // **Not measured when there is nothing to choose between**, which also
-        // keeps the empty case from spending the probe budget on no relays.
+        // Nothing to choose between, and nothing to say about it. `measure`
+        // would answer the same way — it returns early on an empty list — so
+        // this is for the reader, not for the clock.
         if candidates.is_empty() {
             return Ok(Some(Vec::new()));
         }
         let samples = isekai_p2p::relay_rtt::measure(&candidates, &options).await;
         Ok(Some(joined(&candidates, &samples)))
+    }
+}
+
+/// The same options, with `probes` raised to at least one.
+///
+/// **Zero probes does not mean "do not measure", it means "invent".**
+/// `relay_rtt` runs its warm-up, times nothing, finds no best, and reports the
+/// relay as unreachable — a verdict about the network that came out of the
+/// options. The other two numbers are left as given: a `per_relay` too short
+/// to finish a handshake produces a measurement that found nothing, which is
+/// what `Unreachable` says.
+fn at_least_one_probe(options: ProbeOptions) -> ProbeOptions {
+    ProbeOptions {
+        probes: options.probes.max(1),
+        ..options
     }
 }
 
@@ -1454,7 +1533,14 @@ fn joined(
         .map(|candidate| RelayView {
             dp_id: candidate.dp_id.clone(),
             base_url: candidate.base_url.clone(),
-            rtt_ms: measured.get(candidate.dp_id.as_str()).copied().flatten(),
+            // **The sample's two states and its absence are three answers**,
+            // not two: a relay with no sample was never measured, which says
+            // nothing about it, while one measured and silent is unreachable.
+            rtt: match measured.get(candidate.dp_id.as_str()) {
+                Some(Some(ms)) => RelayRtt::Measured(*ms),
+                Some(None) => RelayRtt::Unreachable,
+                None => RelayRtt::NotMeasured,
+            },
         })
         .collect()
 }
@@ -1620,19 +1706,25 @@ mod tests {
             ["near", "silent", "far"],
             "the proxy's order"
         );
-        assert_eq!(views[0].rtt_ms, Some(4));
-        assert_eq!(views[1].rtt_ms, None, "it did not answer");
-        assert_eq!(views[2].rtt_ms, Some(90));
+        assert_eq!(views[0].rtt, RelayRtt::Measured(4));
+        // **Not measured, which is not "did not answer".** No sample at all
+        // means the collection's budget never reached it.
+        assert_eq!(views[1].rtt, RelayRtt::NotMeasured);
+        assert_eq!(views[2].rtt, RelayRtt::Measured(90));
         assert_eq!(views[0].base_url, "https://near.example:6443");
+        // And the flattening a caller that only ranks by latency wants is one
+        // call away, deliberately rather than by accident.
+        assert_eq!(views[0].rtt.millis(), Some(4));
+        assert_eq!(views[1].rtt.millis(), None);
     }
 
-    /// **A relay that answered with no round trip is still `None`.**
-    /// `RelayRttSample::rtt_ms` is itself an `Option`, so the two ways of not
-    /// knowing — no sample, or a sample with no number — have to arrive as the
-    /// same answer; a caller sorting by latency would otherwise have to handle
-    /// two shapes of "unknown".
+    /// **Measured-and-silent is not the same answer as never-measured**, and
+    /// the layer below says why: an unreachable relay is dropped from a
+    /// session's candidates while an unmeasured one simply does not rank, and
+    /// "getting this wrong is how a relay that has gone dark keeps being
+    /// chosen". A sample carrying no number is the first of those.
     #[test]
-    fn a_sample_without_a_round_trip_reads_as_unknown() {
+    fn a_sample_without_a_round_trip_is_unreachable_not_unmeasured() {
         let candidates = [isekai_p2p::agent::RelayCandidate {
             dp_id: "one".to_owned(),
             base_url: "https://one.example:6443".to_owned(),
@@ -1642,7 +1734,50 @@ mod tests {
             dp_id: "one".to_owned(),
             rtt_ms: None,
         }];
-        assert_eq!(joined(&candidates, &samples)[0].rtt_ms, None);
+        assert_eq!(joined(&candidates, &samples)[0].rtt, RelayRtt::Unreachable);
+        // Both still flatten to "no number" for a caller that ranks.
+        assert_eq!(joined(&candidates, &samples)[0].rtt.millis(), None);
+        assert_eq!(joined(&candidates, &[])[0].rtt, RelayRtt::NotMeasured);
+    }
+
+    /// **The budget covers the read, not only the measuring.** The call that
+    /// asks which relays there are has no timeout of its own — the
+    /// control-plane transport has none — so a budget that did not cover it
+    /// would not be the promise it looks like. Zero is the deterministic
+    /// version: the read cannot have answered yet.
+    #[tokio::test]
+    async fn the_probe_budget_bounds_the_listing_too() {
+        let sdk = Sdk::open(config());
+        let error = sdk
+            .inspect()
+            .relays_with(ProbeOptions {
+                budget: Duration::ZERO,
+                ..ProbeOptions::default()
+            })
+            .await
+            .expect_err("no answer in no time");
+        assert!(
+            matches!(error, SdkError::Deadline { .. }),
+            "the deadline arm, not {error:?}"
+        );
+    }
+
+    /// **Zero probes would have invented a verdict.** The measuring times
+    /// nothing, finds no best, and calls every relay unreachable — an answer
+    /// about the network that came from the options. Raised to one.
+    #[test]
+    fn a_zero_probe_count_is_raised_rather_than_obeyed() {
+        let asked = ProbeOptions {
+            probes: 0,
+            ..ProbeOptions::default()
+        };
+        let (per_relay, budget) = (asked.per_relay, asked.budget);
+        let used = at_least_one_probe(asked);
+        assert_eq!(used.probes, 1);
+        // The other two are the caller's to choose, including badly.
+        assert_eq!(used.per_relay, per_relay);
+        assert_eq!(used.budget, budget);
+        assert_eq!(at_least_one_probe(ProbeOptions::default()).probes, 3);
     }
 
     /// The group is reachable from a cold handle, like the others.
