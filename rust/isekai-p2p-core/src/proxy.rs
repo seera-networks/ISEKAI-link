@@ -758,6 +758,14 @@ pub mod reading {
     /// otherwise.
     pub const KEY_REVOKE: Reading = PLAIN;
 
+    /// [`super::ProxyClient::list_relays`] — `GET /v1/peer/relays`.
+    ///
+    /// **Its `None` is a success, not an absence.** A proxy that does not
+    /// choose relays by proximity answers so on this route, and
+    /// `list_relays` reports that as `Ok(None)` rather than as an error — so
+    /// there is nothing here for a `404` or a `409` to mean.
+    pub const RELAY_LIST: Reading = PLAIN;
+
     /// [`super::ProxyClient::pair_with_code`] — `POST /v1/peer/pair`.
     ///
     /// Nothing to add to the statuses: a code that is wrong, spent or expired

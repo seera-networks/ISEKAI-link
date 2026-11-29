@@ -37,7 +37,10 @@
 //!
 //! # What is not here yet
 //!
-//! §7's later stages: `inspect()`, `connect()`, `listen()`.
+//! `inspect().paths()` and `inspect().observed()` — both read **per-connection**
+//! state (the `path_preference` machine and `ObservedAddresses` belong to a
+//! session), so they arrive with `connect()` and `listen()`. Those are §7's
+//! remaining stages, along with the port surface and the notifications.
 //!
 //! # Two kinds of call, and they authenticate differently
 //!
@@ -89,11 +92,16 @@ pub use isekai_p2p::TokenError;
 // it just made, or to match on `Made`. `reading` goes out for the same reason
 // one layer along: a caller holding a [`SdkError`] can ask how the route it
 // came from reads its answers, and compare it with its own.
+// **The probe's own numbers stay adjustable** (§3.6): three probes, three
+// seconds a relay, ten for the lot. A caller measuring from a phone on a train
+// has a different idea of "too long" than one on a server, and the defaults are
+// the listener's.
 pub use isekai_p2p::agent::{
     Grant, Made, ProvisioningBinding, ProvisioningBounds, ProvisioningKey, ProvisioningKeyRecord,
     ProvisioningRedemption, RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds,
     TicketRecord,
 };
+pub use isekai_p2p::relay_rtt::ProbeOptions;
 
 /// How each route's answers are read.
 ///
@@ -542,6 +550,11 @@ impl Sdk {
                 said: Some(format!("{error:#}")),
             }),
         }
+    }
+
+    /// Look at the network this handle would use (§3.6).
+    pub fn inspect(&self) -> Inspect<'_> {
+        Inspect(self)
     }
 
     /// Everyone this Endpoint has let in (§3.3).
@@ -1348,6 +1361,104 @@ impl EnrollmentKeys<'_> {
     }
 }
 
+/// One relay, and what it cost to reach.
+///
+/// **A summary, not the measuring vocabulary.** `RelayCandidate` and
+/// `RelayRttSample` arrive separately and are joined by `dp_id`, which is the
+/// join every caller was writing; a caller that wants the parts — or the
+/// families each relay answers on, which costs two more dials per relay — goes
+/// to `isekai_p2p::relay_rtt` for them (§3.6 leaves those below).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RelayView {
+    /// The data-plane id the proxy names it by.
+    pub dp_id: String,
+    /// Where it is, as the proxy gave it.
+    pub base_url: String,
+    /// The round trip in milliseconds, or `None` when it did not answer inside
+    /// the probe's own budget — which is an answer about the relay, not a
+    /// failure of the call.
+    pub rtt_ms: Option<u32>,
+}
+
+/// Questions about the network, asked before trusting it with a session.
+///
+/// `Copy` and taken by value, for the reason [`Grants`] gives.
+#[derive(Debug, Clone, Copy)]
+pub struct Inspect<'a>(&'a Sdk);
+
+impl Inspect<'_> {
+    /// Which relays this proxy would choose between, and what each costs.
+    ///
+    /// **Three answers, not two** — the distinction `portal-client` prints two
+    /// different sentences for, and a `Vec` alone would lose:
+    ///
+    /// - `None` — this proxy does not choose relays by proximity. An operator
+    ///   explaining a slow connection needs to know this cannot be the cause.
+    /// - `Some([])` — no registered relays. Not a failure: the control plane's
+    ///   own data path is the only one there is, and nothing is being chosen
+    ///   between.
+    /// - `Some(views)` — measured, one entry per relay the proxy named.
+    ///
+    /// **It reports nothing back.** A diagnostic that quietly replaced the
+    /// stored measurements would make looking at the system change it.
+    ///
+    /// The probe's budget bounds the measuring, so this call does not need a
+    /// deadline of its own; [`Inspect::relays_with`] is where that budget is
+    /// adjustable.
+    pub async fn relays(self) -> Result<Option<Vec<RelayView>>, SdkError> {
+        self.relays_with(ProbeOptions::default()).await
+    }
+
+    /// [`Inspect::relays`] with the probe's own numbers chosen.
+    pub async fn relays_with(
+        self,
+        options: ProbeOptions,
+    ) -> Result<Option<Vec<RelayView>>, SdkError> {
+        let Some(candidates) = self
+            .0
+            .call(&reading::RELAY_LIST, |proxy| async move {
+                proxy.list_relays().await
+            })
+            .await?
+        else {
+            return Ok(None);
+        };
+        // **Not measured when there is nothing to choose between**, which also
+        // keeps the empty case from spending the probe budget on no relays.
+        if candidates.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let samples = isekai_p2p::relay_rtt::measure(&candidates, &options).await;
+        Ok(Some(joined(&candidates, &samples)))
+    }
+}
+
+/// The proxy's relays, each with the round trip that was measured for it.
+///
+/// **Joined by `dp_id`, not by position.** `measure` answers about the relays
+/// it reached: one that did not answer has no sample at all, which is a `None`
+/// against that relay rather than a gap in the list — and a sample for an id
+/// the proxy did not name belongs to nothing this call is reporting on. The
+/// order is the proxy's, because that is the order an operator reads.
+fn joined(
+    candidates: &[isekai_p2p::agent::RelayCandidate],
+    samples: &[isekai_p2p::agent::RelayRttSample],
+) -> Vec<RelayView> {
+    let measured: std::collections::HashMap<&str, Option<u32>> = samples
+        .iter()
+        .map(|sample| (sample.dp_id.as_str(), sample.rtt_ms))
+        .collect();
+    candidates
+        .iter()
+        .map(|candidate| RelayView {
+            dp_id: candidate.dp_id.clone(),
+            base_url: candidate.base_url.clone(),
+            rtt_ms: measured.get(candidate.dp_id.as_str()).copied().flatten(),
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1481,6 +1592,65 @@ mod tests {
         // line gets copied into a bug report, and the thing that failed may
         // still be live.
         assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+
+    /// **A relay that did not answer is a `None` against that relay**, not a
+    /// gap in the list and not a failure of the call — which is the whole
+    /// reason the summary joins by id instead of by position. A sample for an
+    /// id the proxy did not name belongs to nothing being reported on, and the
+    /// order stays the proxy's, because that is the order an operator reads.
+    #[test]
+    fn the_summary_joins_relays_to_their_round_trips_by_id() {
+        let candidates = ["near", "silent", "far"].map(|dp_id| isekai_p2p::agent::RelayCandidate {
+            dp_id: dp_id.to_owned(),
+            base_url: format!("https://{dp_id}.example:6443"),
+            spki_sha256: Vec::new(),
+        });
+        let samples =
+            [("far", Some(90)), ("near", Some(4)), ("gone", Some(1))].map(|(dp_id, rtt_ms)| {
+                isekai_p2p::agent::RelayRttSample {
+                    dp_id: dp_id.to_owned(),
+                    rtt_ms,
+                }
+            });
+
+        let views = joined(&candidates, &samples);
+        assert_eq!(
+            views.iter().map(|v| v.dp_id.as_str()).collect::<Vec<_>>(),
+            ["near", "silent", "far"],
+            "the proxy's order"
+        );
+        assert_eq!(views[0].rtt_ms, Some(4));
+        assert_eq!(views[1].rtt_ms, None, "it did not answer");
+        assert_eq!(views[2].rtt_ms, Some(90));
+        assert_eq!(views[0].base_url, "https://near.example:6443");
+    }
+
+    /// **A relay that answered with no round trip is still `None`.**
+    /// `RelayRttSample::rtt_ms` is itself an `Option`, so the two ways of not
+    /// knowing — no sample, or a sample with no number — have to arrive as the
+    /// same answer; a caller sorting by latency would otherwise have to handle
+    /// two shapes of "unknown".
+    #[test]
+    fn a_sample_without_a_round_trip_reads_as_unknown() {
+        let candidates = [isekai_p2p::agent::RelayCandidate {
+            dp_id: "one".to_owned(),
+            base_url: "https://one.example:6443".to_owned(),
+            spki_sha256: Vec::new(),
+        }];
+        let samples = [isekai_p2p::agent::RelayRttSample {
+            dp_id: "one".to_owned(),
+            rtt_ms: None,
+        }];
+        assert_eq!(joined(&candidates, &samples)[0].rtt_ms, None);
+    }
+
+    /// The group is reachable from a cold handle, like the others.
+    #[test]
+    fn a_cold_handle_hands_out_the_inspection_group() {
+        let sdk = Sdk::open(config());
+        let pending = sdk.inspect().relays();
+        drop(pending);
     }
 
     /// **The redeem deadline is applied, which is the one measured number this
