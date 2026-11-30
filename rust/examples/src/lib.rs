@@ -71,7 +71,15 @@ pub fn say_why() {
         .with_env_filter(
             tracing_subscriber::EnvFilter::builder()
                 .with_default_directive(tracing_subscriber::filter::LevelFilter::INFO.into())
-                .parse_lossy(std::env::var("RUST_LOG").unwrap_or_else(|_| WHAT_TO_SAY.to_owned())),
+                .parse_lossy(
+                    // `RUST_LOG=`, set and empty, is not a filter: it parses
+                    // as nothing and leaves only the `info` default, quietly
+                    // dropping the two directives that matter here.
+                    std::env::var("RUST_LOG")
+                        .ok()
+                        .filter(|set| !set.trim().is_empty())
+                        .unwrap_or_else(|| WHAT_TO_SAY.to_owned()),
+                ),
         )
         .init();
 }
@@ -85,7 +93,7 @@ pub fn say_why() {
 /// the mover says about which path it is judging. At plain `info` a run can
 /// still stay on the relay and not say why, which is the one outcome these
 /// examples exist to explain.
-const WHAT_TO_SAY: &str = "info,isekai_p2p::direct_path=debug,portal_core::path=debug";
+pub const WHAT_TO_SAY: &str = "info,isekai_p2p::direct_path=debug,portal_core::path=debug";
 
 /// The listener to reach, out of everything this Endpoint may connect to.
 ///

@@ -204,7 +204,13 @@ async fn run() -> Result<(), Failed> {
         if seen.is_empty() {
             println!("no candidate to offer; this end cannot be punched to");
         } else {
-            println!("offering {} as the way back to this end", describe(&seen));
+            // **What the leg reports, which is not always what is offered.**
+            // `direct_path::prepare` takes `one_per_ip` and then drops every
+            // report not on an unconnected binding, so on a CLAT host this
+            // prints an address nothing was offered for -- which is why the
+            // mode is printed beside it rather than the word "offering" in
+            // front of it.
+            println!("the leg reports {}", describe(&seen));
         }
         seen
     };
@@ -269,7 +275,7 @@ async fn run() -> Result<(), Failed> {
             rtt: Some(rtt),
         },
     ));
-    tokio::spawn(say_the_route(routes_rx, rtt_rx));
+    tokio::spawn(say_the_route(routes_rx, rtt_rx, args.relay_only));
 
     println!("type a line; blank input ends it");
     let outcome = echo_lines(&conn).await;
@@ -369,12 +375,27 @@ async fn observed(session: &InitiatorSession, shutdown: &CancellationToken) -> O
 /// **And it says so when nothing changes.** A session that stays on the relay
 /// is the interesting failure of this example, and the first version printed
 /// `route: relay` once and then nothing at all -- which reads the same as a
-/// program that has stopped. The reasons are in the log; this points at it.
+/// program that has stopped. The reasons are in the log; this points at it,
+/// once, after [`PATIENCE`] -- and not at all when `--relay-only` asked for
+/// this outcome.
 async fn say_the_route(
     mut routes: tokio::sync::watch::Receiver<PathSnapshot>,
     rtt: tokio::sync::watch::Receiver<Option<Duration>>,
+    relay_only: bool,
 ) {
-    let mut moved = false;
+    // **One deadline, armed before the loop.** A `sleep` written in the
+    // `select!` arm is a fresh timer on every iteration, so it measured the
+    // time since the last route *change* rather than since the session began:
+    // a path that validated at 18s and was not moved onto -- the exact state
+    // this says something about -- rearmed it and pushed the line to 38s, where
+    // it would still have claimed 20s. A connection whose paths churn faster
+    // than that never reached it at all.
+    let patience = tokio::time::sleep(PATIENCE);
+    tokio::pin!(patience);
+    // **Already said, under `--relay-only`.** That run offered no candidate on
+    // purpose and printed so; telling it 20s later to suspect its NAT and move
+    // the server to another host would be advice about a choice it made.
+    let mut said = relay_only;
     loop {
         tokio::select! {
             changed = routes.changed() => {
@@ -389,7 +410,7 @@ async fn say_the_route(
                     None if snapshot.relay.is_none() => "no route".to_owned(),
                     None => "relay".to_owned(),
                     Some((_, remote)) => {
-                        moved = true;
+                        said = true;
                         format!("direct ({remote})")
                     }
                 };
@@ -413,12 +434,12 @@ async fn say_the_route(
                     None => println!("route: {where_to}{waiting}"),
                 }
             }
-            _ = tokio::time::sleep(PATIENCE), if !moved => {
+            _ = &mut patience, if !said => {
                 println!(
                     "still on the relay after {PATIENCE:?}. If both ends are behind one NAT -- the same machine above all -- that is the reason, and it cannot be fixed from here; run the server on another host. Otherwise both halves have to take part, and the log says which one is missing: on this end above, on the server in its own output.",
                 );
                 // Said once: a line a second would be the noise this is for.
-                moved = true;
+                said = true;
             }
         }
     }
