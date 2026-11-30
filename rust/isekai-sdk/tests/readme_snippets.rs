@@ -257,36 +257,45 @@ async fn beyond_the_relay(
 
 /// **The blocks above are the page's, character for character.**
 ///
-/// Compared with each line's leading whitespace removed, because the page puts
-/// them at the left margin and a function body indents them. Everything else --
-/// a renamed variable, a dropped `?`, a comment edited in one place -- fails
-/// here, which is what lets the page say its code is under test.
+/// Compared line by line with each line trimmed, because the page puts them at
+/// the left margin and a function body indents them -- and because a Windows
+/// checkout has CRLF, which is how the first version of this test failed: it
+/// looked for the literal `` ```rust\n ``, found no fences at all, and counted
+/// zero blocks. The count below is what turned that into a failure instead of a
+/// test that passes by checking nothing.
+///
+/// Everything else -- a renamed variable, a dropped `?`, a comment edited in
+/// one place -- fails here, which is what lets the page say its code is under
+/// test.
 #[test]
 fn every_block_on_the_page_is_compiled_here() {
-    let page = include_str!("../README.md");
     let here = flatten(include_str!("readme_snippets.rs"));
 
     let mut blocks = 0;
-    let mut rest = page;
-    while let Some(start) = rest.find("```rust\n") {
-        let after = &rest[start + "```rust\n".len()..];
-        let end = after.find("```").expect("an unterminated rust block");
-        let block = flatten(&after[..end]);
-        assert!(
-            here.contains(&block),
-            "this block is on the page and not in this file:\n{block}",
-        );
-        blocks += 1;
-        rest = &after[end..];
+    let mut collecting: Option<Vec<&str>> = None;
+    for line in include_str!("../README.md").lines() {
+        let fence = line.trim();
+        match (&mut collecting, fence) {
+            (None, "```rust") => collecting = Some(Vec::new()),
+            (Some(block), "```") => {
+                let block = flatten(&block.join("\n"));
+                assert!(
+                    here.contains(&block),
+                    "this block is on the page and not in this file:\n{block}",
+                );
+                blocks += 1;
+                collecting = None;
+            }
+            (Some(block), _) => block.push(line),
+            (None, _) => {}
+        }
     }
+    assert!(collecting.is_none(), "an unterminated rust block");
     assert_eq!(blocks, 7, "a block was added or removed on the page");
 }
 
-/// Every line trimmed of its indentation, so a block reads the same at the left
-/// margin as it does inside a function.
+/// Every line trimmed, so a block reads the same at the left margin as it does
+/// inside a function, on a checkout with either line ending.
 fn flatten(text: &str) -> String {
-    text.lines()
-        .map(str::trim_start)
-        .collect::<Vec<_>>()
-        .join("\n")
+    text.lines().map(str::trim).collect::<Vec<_>>().join("\n")
 }
