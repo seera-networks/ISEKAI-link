@@ -3,7 +3,7 @@
 - status: 設計（§9 Q1 の答え）。**判断は 19 すべて決定済み**。
   **§7 の段は 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / 5b / 6a / 6b
   —— すべて実装済み**
-- version: 0.31
+- version: 0.32
 - 対象: `1d63993`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1409,6 +1409,42 @@ registration が drop され、`RegistrationClose` が未解放ハンドルを
 `isekai-p2p` の `public-udp-service` 例が**同じ罠を 2 度**踏んで（core dump →
 ハング）同じ答えを書き残していた。**隣の例が持っている知識は、facade の面の
 穴とは別の問題として数えるべきだ**という教訓である。
+
+### 3.25 QUIC ＋ direct path のサンプル —— facade の射程が切れる場所
+
+`rust/examples` に `echo-quic-server` / `echo-quic-client` を足した。UDP 版と
+違い、**facade だけでは書けない**。これは D17 = A（facade はセッションで止まり、
+framing はアプリのもの）の帰結であると同時に、**その先に必要なものが誰にも
+出されていない**という発見である。
+
+**direct path が立つには 4 つ必要で、facade が出しているのは 1.5 個だった。**
+
+| 要るもの | 在処 | facade |
+| --- | --- | --- |
+| 脚とアプリ QUIC が**同じ registration** | `Registration::new`（`camera_core::new_registration` が包む） | 型も constructor も**無い**（`registration()` setter は型を要求する） |
+| 候補（脚の observed address）を **dial 前に**設定 | `portal_core::session::wait_for_observed`（private） | `observed_address()` は出ている（0.5 個） |
+| アプリの QUIC | `portal_core::transport::{bind, connect}` | 無い（QUIC 自体はアプリの領分だが、**候補を start 前に入れる**のは転送層の仕事） |
+| アドレス変更時の再提示／脚の広告 | `isekai_p2p::direct_path::{reoffer, advertise}` | 無い |
+| **経路を direct に移すループ** | `portal_core::path::keep_on_the_best_path` | 無い |
+
+だからサンプルの依存は `isekai-sdk` ＋ `isekai-p2p` ＋ `portal-core` ＋
+`msquic-async` になった。**UDP 版が依存 1 本である**ことと並べると、どこで射程が
+切れるかがそのまま読める —— これが 2 組に分けた理由である。
+
+**両端が揃わないと direct path は立たない。** クライアントが候補を出し、
+サーバが**自分の脚の bind 先を広告する**。片方だけだと「relay のまま・どちらの
+ログにも理由が無い」になる（`direct_path` の doc）。サンプルではサーバ側の
+`advertise` にその旨を書いた —— 忘れるのはこちら側である。
+
+**移行が見えるようにした。** #402 で `keep_on_the_best_path` に付けた
+`PathReports` をクライアントが購読し、`route: relay` → `route: direct (…) --
+11 ms` と印字する。`--relay-only` で「候補を出さない」側も見られる。
+
+**facade だけで書けるようにするなら**、`portal-core` の汎用部分
+（`transport::{bind,connect}` と `path`）を `isekai-p2p` へ持ち上げ、
+`new_registration` / `ObservedAddresses` / `direct_path` と一緒に出すことに
+なる。portal の本番経路（`portal-client` / `portal-server` / FFI）に触る
+変更なので、**別件**として残す。
 
 ## 4. 横断的な事項
 

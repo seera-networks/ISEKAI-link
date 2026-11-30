@@ -3023,7 +3023,10 @@ name = "isekai-examples"
 version = "0.10.2"
 dependencies = [
  "argh",
+ "isekai-p2p",
  "isekai-sdk",
+ "msquic-async",
+ "portal-core",
  "tokio",
 ]
 

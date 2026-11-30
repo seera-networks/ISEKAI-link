@@ -35,9 +35,14 @@ on:
       # `isekai-p2p-core` is here by name because that is where the digest and
       # the hostname check live -- the parts a certificate is asked about.
       - 'rust/isekai-p2p/**'
-      # The two binaries written against the facade alone, built by the step
-      # below. Without this, a change to them runs nothing.
+      # The binaries written against the facade, built by the step below.
+      # Without this, a change to them runs nothing.
       - 'rust/examples/**'
+      # **And what the QUIC pair reaches below the facade for** (§3.25): the
+      # transport and the path loop. The guard asked for this by name the
+      # moment that dependency existed -- the same edge `android.yml` was
+      # missing in #398.
+      - 'rust/portal-core/**'
       - 'rust/isekai-p2p-core/**'
       # The facade is tested by the step below, and its closure is a subset of
       # `isekai-p2p`'s, which is already watched above.
@@ -86,9 +91,14 @@ on:
       # `isekai-p2p-core` is here by name because that is where the digest and
       # the hostname check live -- the parts a certificate is asked about.
       - 'rust/isekai-p2p/**'
-      # The two binaries written against the facade alone, built by the step
-      # below. Without this, a change to them runs nothing.
+      # The binaries written against the facade, built by the step below.
+      # Without this, a change to them runs nothing.
       - 'rust/examples/**'
+      # **And what the QUIC pair reaches below the facade for** (§3.25): the
+      # transport and the path loop. The guard asked for this by name the
+      # moment that dependency existed -- the same edge `android.yml` was
+      # missing in #398.
+      - 'rust/portal-core/**'
       - 'rust/isekai-p2p-core/**'
       # The facade is tested by the step below, and its closure is a subset of
       # `isekai-p2p`'s, which is already watched above.

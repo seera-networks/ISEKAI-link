@@ -7,7 +7,9 @@
 
 use std::path::PathBuf;
 
-use isekai_sdk::{Auth0Config, Auth0TokenSource, Credential, P2pConfig, RefreshingAuth0Token};
+use isekai_sdk::{
+    Auth0Config, Auth0TokenSource, Credential, P2pConfig, ReachableListener, RefreshingAuth0Token,
+};
 
 /// What an app reports when it cannot even be built.
 pub type Failed = Box<dyn std::error::Error + Send + Sync>;
@@ -38,6 +40,65 @@ pub struct Common {
     pub key: PathBuf,
     /// Register the Endpoint before issuing a token.
     pub register: bool,
+}
+
+/// The listener to reach, out of everything this Endpoint may connect to.
+///
+/// **The rule is `portal_core::session::choose_listener`'s**, which is the one
+/// place in this workspace that had already thought it through, and its
+/// reasoning is worth having here rather than paraphrased:
+///
+/// > **An Endpoint can be listed more than once, and it is not an ambiguity.**
+/// > A server killed without withdrawing -- `kill -9`, a panic, an error on the
+/// > way up -- leaves its listener listed until the lease expires, so a restart
+/// > puts two rows there under one Endpoint ID.
+///
+/// So: keep what this token can actually reach (a token narrowed to one
+/// protocol reaches no listener on another), take the newest row per Endpoint,
+/// and only then call more than one an ambiguity -- which it is, because then
+/// they are different *devices* and only a person knows which was meant.
+pub fn newest_per_endpoint(
+    reachable: &[ReachableListener],
+    protocol: &str,
+) -> Result<ReachableListener, Failed> {
+    let mut matching: Vec<&ReachableListener> = reachable
+        .iter()
+        .filter(|l| l.protocol == protocol)
+        .collect();
+    // Latest deadline first, so the first row for an owner is the live one.
+    // `listener_id` breaks a tie, so two registrations of the same second
+    // answer the same way twice rather than at random.
+    matching.sort_by(|a, b| {
+        b.expires_at
+            .cmp(&a.expires_at)
+            .then_with(|| a.listener_id.cmp(&b.listener_id))
+    });
+    let mut seen = std::collections::HashSet::new();
+    matching.retain(|l| seen.insert(l.owner_endpoint.clone()));
+
+    match matching.as_slice() {
+        [only] => Ok((*only).clone()),
+        // **The likely cause first.** A grant outlives the listener it was made
+        // against, so "nothing reachable" almost always means the far side is
+        // not running -- and telling somebody to pair again sends them to an
+        // operator for something they already have.
+        [] => Err(format!(
+            "nothing reachable on {protocol}. Is the server running?              (A grant outlives the listener it was made against, so having              paired is not the same as having something to connect to.)"
+        )
+        .into()),
+        several => {
+            let mut said = format!("{} Endpoints are reachable; name one with --listener:
+", several.len());
+            for listener in several {
+                said.push_str(&format!(
+                    "  {}  on {}  (until {})
+",
+                    listener.listener_id, listener.owner_endpoint, listener.expires_at,
+                ));
+            }
+            Err(said.into())
+        }
+    }
 }
 
 /// How long to wait for msquic to go idle before leaving anyway.
