@@ -4432,7 +4432,6 @@ version = "0.10.2"
 dependencies = [
  "anyhow",
  "bytes",
- "isekai-link-utils",
  "isekai-p2p",
  "isekai-privacy",
  "msquic-async",

@@ -759,11 +759,18 @@ impl Sdk {
     /// is a separate key because it is a separate lifetime: the certificate is
     /// reissued without the Endpoint's identity changing.
     ///
-    /// **This spends no token of its own.** The sequence it replaces -- mint a
-    /// token, build a proxy client, issue -- is what the QUIC example had to
-    /// write, and the token was a second one beside the listener's. This uses
-    /// the handle's cached client, so standing a listener up and getting its
-    /// certificate is one credential between them.
+    /// **This spends no token of its own**, which is not the same as the
+    /// Endpoint spending fewer. The sequence it replaces -- mint a token, build
+    /// a proxy client, issue -- is what the QUIC example had to write, and that
+    /// token was used once and dropped. This uses the handle's, which every
+    /// other call on the handle reuses.
+    ///
+    /// A listener still mints one of its own, on purpose:
+    /// `ListenerSession::create_with_options` does, because a listener's
+    /// renewal starts by sleeping and a cached token with a minute left would
+    /// have it answering `401` for minutes. So a server that does exactly these
+    /// two things still makes two; what went away is a third credential and a
+    /// second client beside this handle's.
     ///
     /// **The one method here whose failures are not an [`SdkError`]**, and the
     /// error type says so rather than pretending otherwise.
@@ -782,8 +789,41 @@ impl Sdk {
         key_path: &std::path::Path,
     ) -> Result<Option<quic::EndpointCert>, Box<dyn std::error::Error + Send + Sync>> {
         let key = isekai_p2p::endpoint_cert::load_or_generate_cert_key(key_path)?;
+        let (client, minted) = self.control(&reading::CERTIFICATE).await?;
+        let failed = match isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key).await {
+            Ok(got) => return Ok(got),
+            Err(failed) => failed,
+        };
+        // **[`Sdk::call`]'s two guards, applied by hand.** `call` takes a
+        // closure answering with a [`ProxyError`] and this one answers with
+        // `anyhow`, so the wrapper cannot be reused -- but what it guards
+        // against does not care: without `forget_if_spent` a handle whose
+        // *first* call was this one, made while the proxy was away, would keep
+        // a client tower's `Buffer` has already closed the queue on, and every
+        // clone with it, answering `Unreachable` for the life of the process.
+        // And without the retry a `401` on a cached token would fail a
+        // certificate renewal outright, on a credential the caller cannot
+        // re-mint.
+        //
+        // The answer is in the chain rather than at the top: `issue` adds
+        // context, and `anyhow`'s own `downcast_ref` walks it.
+        let answered = failed.downcast_ref::<ProxyError>();
+        if let Some(answer) = answered {
+            self.forget_if_spent(answer);
+        }
+        if !(minted == Minted::No && answered.is_some_and(token_refused)) {
+            return Err(failed.into());
+        }
         let (client, _) = self.control(&reading::CERTIFICATE).await?;
-        Ok(isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key).await?)
+        match isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key).await {
+            Ok(got) => Ok(got),
+            Err(again) => {
+                if let Some(answer) = again.downcast_ref::<ProxyError>() {
+                    self.forget_if_spent(answer);
+                }
+                Err(again.into())
+            }
+        }
     }
 
     /// Stand a listener up, so peers can reach this Endpoint (§3.5).

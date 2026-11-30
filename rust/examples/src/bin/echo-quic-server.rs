@@ -120,9 +120,12 @@ async fn run() -> Result<(), Failed> {
     //
     // **One call, and no token of its own.** This used to be four lines below
     // the facade -- mint a token, build a proxy client, load the key, issue --
-    // and the token was a *second* one beside the listener's, because
-    // `Listening::session` mints its own on purpose. `Sdk::certificate` uses
-    // the handle's cached client, so the two share one credential.
+    // and that token was used once and dropped. `Sdk::certificate` uses the
+    // handle's, which the calls below reuse.
+    //
+    // Two Identity round trips either way, though: `Listening::session` mints
+    // its own on purpose, because a listener's renewal starts by sleeping. What
+    // went away is the third credential, not the second.
     let sdk = Sdk::open(cfg);
     let cert = sdk.certificate(&args.cert_key).await?;
     if cert.is_none() {

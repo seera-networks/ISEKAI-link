@@ -114,7 +114,7 @@ pub fn bind(
     )?;
     let local = listener
         .local_addr()
-        .context("read the portal listener's local address")?;
+        .context("read the listener's local address")?;
     Ok((reg, listener, local))
 }
 

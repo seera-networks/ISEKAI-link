@@ -5,7 +5,7 @@
 //! that used to sit on `bind` said it would stay here "until something above
 //! them wants it too". The facade wanted it, and cannot reach into this crate.
 //!
-//! What is left is [`PORTAL_ALPN`](crate::PORTAL_ALPN), so every call site in
+//! What is left is [`crate::PORTAL_ALPN`], so every call site in
 //! portal is unchanged.
 
 pub use isekai_p2p::transport::ConnectOptions;
