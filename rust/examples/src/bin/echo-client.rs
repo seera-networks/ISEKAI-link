@@ -23,7 +23,7 @@
 //!
 //! cargo run -p isekai-examples --bin echo-client -- \
 //!     --auth0-tokens portal-client-auth0.json --key echo-client.pem --register \
-//!     --listener lsn_… --pair ABCD-1234
+//!     --pair ABCD-1234
 //! ```
 //!
 //! `--pair` is needed once: it redeems the code the server printed and leaves a
@@ -40,7 +40,7 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use isekai_examples::{sign_in, Common, Failed, MAX_LINE};
+use isekai_examples::{leave, sign_in, Common, Failed, MAX_LINE};
 use isekai_sdk::{InitiatorSession, Redeemed, Sdk};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::net::UdpSocket;
@@ -75,7 +75,7 @@ struct Args {
     /// register the Endpoint before issuing a token (first run with a new key)
     #[argh(switch)]
     register: bool,
-    /// the listener to reach. Omitted, the only reachable one is used
+    /// the listener to reach (`pl_…`). Omitted, the only reachable one is used
     #[argh(option)]
     listener: Option<String>,
     /// a pairing code from the server, to be let in (needed once)
@@ -83,8 +83,26 @@ struct Args {
     pair: Option<String>,
 }
 
+/// **Leaves through `leave`, and never returns normally.** Returning from
+/// `main` drops the runtime and with it msquic's registration, whose close
+/// blocks on any outstanding handle and aborts the process -- which is what
+/// Ctrl-C on this program did until it was given this shape. `isekai_examples::leave`
+/// has the whole of it.
 #[tokio::main]
-async fn main() -> Result<(), Failed> {
+async fn main() -> ! {
+    let code = match run().await {
+        Ok(()) => 0,
+        Err(e) => {
+            // Printed here, because `_exit` skips the report `main` would have
+            // made by returning the error.
+            eprintln!("Error: {e}");
+            1
+        }
+    };
+    leave(code).await
+}
+
+async fn run() -> Result<(), Failed> {
     let args: Args = argh::from_env();
     let common = Common {
         proxy_url: args.proxy_url,

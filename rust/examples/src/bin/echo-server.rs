@@ -35,7 +35,7 @@
 //! the parts and not the assembly, so the assembly got written wrong; it
 //! offers `run` now, and this is what using it looks like.
 
-use isekai_examples::{sign_in, Common, Failed, MAX_LINE};
+use isekai_examples::{leave, sign_in, Common, Failed, MAX_LINE};
 use isekai_sdk::{AcceptPolicy, CancellationToken, Sdk, SignalingEvent};
 
 /// How many events to hold while this program is printing the last one.
@@ -73,8 +73,26 @@ struct Args {
     code_ttl: Option<u64>,
 }
 
+/// **Leaves through `leave`, and never returns normally.** Returning from
+/// `main` drops the runtime and with it msquic's registration, whose close
+/// blocks on any outstanding handle and aborts the process -- which is what
+/// Ctrl-C on this program did until it was given this shape. `isekai_examples::leave`
+/// has the whole of it.
 #[tokio::main]
-async fn main() -> Result<(), Failed> {
+async fn main() -> ! {
+    let code = match run().await {
+        Ok(()) => 0,
+        Err(e) => {
+            // Printed here, because `_exit` skips the report `main` would have
+            // made by returning the error.
+            eprintln!("Error: {e}");
+            1
+        }
+    };
+    leave(code).await
+}
+
+async fn run() -> Result<(), Failed> {
     let args: Args = argh::from_env();
     let common = Common {
         proxy_url: args.proxy_url,

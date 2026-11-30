@@ -40,6 +40,49 @@ pub struct Common {
     pub register: bool,
 }
 
+/// How long to wait for msquic to go idle before leaving anyway.
+///
+/// The same five seconds `portal-core` and `camera-core` wait: generous next to
+/// cancelled tasks dropping a connection, and short enough that Ctrl-C does not
+/// look ignored. Exceeding it costs a peer a timeout instead of a close.
+const DRAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wind msquic down and leave with `code`. **Never returns.**
+///
+/// **Call this instead of returning from `main`.** Returning drops the tokio
+/// runtime and with it the msquic registration, which runs
+/// `RegistrationClose` -- a blocking call that waits uninterruptibly on any
+/// outstanding handle, and the process aborts. Measured, twice: `echo-server`
+/// ended in `SIGABRT` on Ctrl-C a line after printing "withdrawing the
+/// listener", and `isekai-p2p`'s own `public-udp-service` example "ended in a
+/// core dump" and then hung before it was given this shape.
+///
+/// [`isekai_sdk::drain`] is the facade's half: it drains the registration and
+/// then **leaks** it, deliberately, so nothing below can block an exit. What
+/// is left is not to run any destructor afterwards, which is what `_exit` is
+/// for -- `std::process::exit` still runs what C has registered.
+///
+/// There is nothing to gain from closing a registration in a process that is
+/// about to stop existing.
+pub async fn leave(code: i32) -> ! {
+    if !isekai_sdk::drain(DRAIN_WITHIN).await {
+        eprintln!("msquic still had live handles; leaving anyway");
+    }
+    // Before `_exit`, which runs nothing -- and the ids and echoes a person is
+    // reading are the whole output of these two programs.
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    // SAFETY: `_exit` ends the process. Nothing after it runs, which is the
+    // point: every destructor left is one that can block.
+    unsafe { libc_exit(code) }
+}
+
+unsafe extern "C" {
+    #[link_name = "_exit"]
+    fn libc_exit(code: i32) -> !;
+}
+
 /// The largest line either binary carries, and the buffer both use.
 ///
 /// **A datagram is all-or-nothing and `recv` discards the rest.** A longer

@@ -1398,6 +1398,18 @@ sender を移す先のフィールドから推論され、返ってきたエラ�
 正しくなった**。`CancellationToken` は `shutdown` を 2 つのタスクで持つのに
 必要だった。
 
+**穴ではなかったものが 1 つあった**（実機で判明）。`echo-server` は Ctrl-C の
+あと `SIGABRT` で落ちた —— `main` から return すると runtime と一緒に msquic の
+registration が drop され、`RegistrationClose` が未解放ハンドルを
+**割り込み不能に**待つからである。facade には**既に** `isekai_sdk::drain` が
+あり、その doc が「destructor を走らせずにプロセスを出る経路のため」と書いて
+いた: registration を drain して**意図的に leak** する。足りなかったのは例の側
+で、`drain` → flush → `_exit` を通していなかっただけである。
+
+`isekai-p2p` の `public-udp-service` 例が**同じ罠を 2 度**踏んで（core dump →
+ハング）同じ答えを書き残していた。**隣の例が持っている知識は、facade の面の
+穴とは別の問題として数えるべきだ**という教訓である。
+
 ## 4. 横断的な事項
 
 ### 4.1 エラー — 既決（Q2）
