@@ -39,7 +39,7 @@
 
 use std::net::SocketAddr;
 
-use isekai_examples::{leave, sign_in, Common, Failed, DRAIN_WITHIN, MAX_LINE};
+use isekai_examples::{leave, say_why, sign_in, Common, Failed, DRAIN_WITHIN, MAX_LINE};
 use isekai_p2p::direct_path::{self, RelayLegs};
 use isekai_sdk::{AcceptPolicy, CancellationToken, Sdk, SignalingEvent};
 use msquic_async::Connection;
@@ -98,6 +98,8 @@ async fn main() -> ! {
 }
 
 async fn run() -> Result<(), Failed> {
+    // **First, so everything below can be asked why.** See `say_why`.
+    say_why();
     let args: Args = argh::from_env();
     let common = Common {
         proxy_url: args.proxy_url,

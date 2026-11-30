@@ -41,7 +41,9 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use isekai_examples::{leave, newest_per_endpoint, sign_in, Common, Failed, MAX_LINE, PROTOCOL};
+use isekai_examples::{
+    leave, newest_per_endpoint, say_why, sign_in, Common, Failed, MAX_LINE, PROTOCOL,
+};
 use isekai_sdk::{InitiatorSession, Redeemed, Sdk};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::net::UdpSocket;
@@ -104,6 +106,8 @@ async fn main() -> ! {
 }
 
 async fn run() -> Result<(), Failed> {
+    // **First, so everything below can be asked why.** See `say_why`.
+    say_why();
     let args: Args = argh::from_env();
     let common = Common {
         proxy_url: args.proxy_url,

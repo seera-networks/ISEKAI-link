@@ -35,7 +35,7 @@
 //! the parts and not the assembly, so the assembly got written wrong; it
 //! offers `run` now, and this is what using it looks like.
 
-use isekai_examples::{leave, sign_in, Common, Failed, MAX_LINE};
+use isekai_examples::{leave, say_why, sign_in, Common, Failed, MAX_LINE};
 use isekai_sdk::{AcceptPolicy, CancellationToken, Sdk, SignalingEvent};
 
 /// How many events to hold while this program is printing the last one.
@@ -93,6 +93,8 @@ async fn main() -> ! {
 }
 
 async fn run() -> Result<(), Failed> {
+    // **First, so everything below can be asked why.** See `say_why`.
+    say_why();
     let args: Args = argh::from_env();
     let common = Common {
         proxy_url: args.proxy_url,

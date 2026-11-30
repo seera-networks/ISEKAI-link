@@ -74,18 +74,6 @@ pub enum RelayLegs {
     PerConnection(LegDirectory),
 }
 
-/// Put `conn` on a shared, unconnected socket and offer the relay leg's address
-/// as a direct-path candidate. **Must run before `start`** — this is the
-/// initiator's half.
-///
-/// The order is fixed: `set_unconnected_socket` requires a shared binding, and
-/// an unconnected socket requires a specific — non-wildcard — local address.
-/// That address is deliberately **loopback**: this connection's own traffic
-/// goes to the relay bridge on `127.0.0.1`, and pinning it to a real interface
-/// address instead cannot work on Windows at all. The direct path does not need
-/// it, because `add_candidate_addr` accepts an address that is not bound here
-/// yet — msquic opens the path from the relay leg's binding once the peer's
-/// ADD_ADDRESS arrives (`docs/p2p_mode_migration_plan.md` §2.2.3).
 /// A leg's report that really is on an unconnected binding, so a direct path
 /// can be built from it.
 ///
@@ -128,11 +116,23 @@ impl UnconnectedLeg {
     }
 }
 
-/// Offer a candidate for **every** address the leg has a path in.
+/// Put `conn` on a shared, unconnected socket and offer the relay leg's address
+/// as a direct-path candidate. **Must run before `start`** — this is the
+/// initiator's half.
 ///
-/// **Not the newest one, as of #371.** A leg whose relay advertises
-/// alternative addresses gains a path per family, each with an observed-address
-/// report of its own, and they arrive milliseconds apart and before this runs.
+/// The order is fixed: `set_unconnected_socket` requires a shared binding, and
+/// an unconnected socket requires a specific — non-wildcard — local address.
+/// That address is deliberately **loopback**: this connection's own traffic
+/// goes to the relay bridge on `127.0.0.1`, and pinning it to a real interface
+/// address instead cannot work on Windows at all. The direct path does not need
+/// it, because `add_candidate_addr` accepts an address that is not bound here
+/// yet — msquic opens the path from the relay leg's binding once the peer's
+/// ADD_ADDRESS arrives (`docs/p2p_mode_migration_plan.md` §2.2.3).
+///
+/// **A candidate for every address the leg has a path in, not the newest one,
+/// as of #371.** A leg whose relay advertises alternative addresses gains a
+/// path per family, each with an observed-address report of its own, and they
+/// arrive milliseconds apart and before this runs.
 /// Offering one of them offered an IPv4-only peer an IPv6 address about half the
 /// time, and the half that failed looked exactly like the half that worked: the
 /// candidate was offered, the log said so, and no direct path ever formed.

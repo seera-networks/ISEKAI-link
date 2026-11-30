@@ -19,6 +19,16 @@ publish = false
 isekai-sdk = { path = "../isekai-sdk" }
 argh = { workspace = true }
 tokio = { workspace = true }
+# **Because the stack explains itself through `tracing`.** Without a subscriber
+# every reason it gives is thrown away: `direct_path::leg_of` says "no relay leg
+# claims this connection", `keep_on_the_best_path` says which path it moved
+# to and why, and a run with neither looks like "it just stays on the relay".
+# Measured the hard way -- the first version of these four had no subscriber,
+# and a report of "it does not migrate" could not be answered from its output.
+#
+# Not part of this stack, like `tokio` and `argh`: an application's choice of
+# where its logs go.
+tracing-subscriber = { workspace = true }
 
 # **The QUIC pair needs four more, and that is the finding** (§3.25). A direct
 # path cannot be driven from the facade today: the registration both ends share,

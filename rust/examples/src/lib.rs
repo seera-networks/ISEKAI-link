@@ -42,6 +42,51 @@ pub struct Common {
     pub register: bool,
 }
 
+/// Send the stack's own reasons to stderr, filtered by `RUST_LOG`.
+///
+/// **Without this the programs cannot be debugged, and that was measured.**
+/// Everything below here explains itself through `tracing`:
+/// `direct_path::leg_of` warns "no relay leg claims this connection, though
+/// others are claimed" when the way a leg is identified has stopped working,
+/// `keep_on_the_best_path` says at `info` which path it moved onto and why,
+/// and `isekai-p2p` says what the control plane answered. The first version of
+/// these examples installed no subscriber, and a report of "it stays on the
+/// relay" arrived with nothing in it that could say why.
+///
+/// **To stderr, so a pipe still works.** `echo hello | echo-client` reads the
+/// echo off stdout; logs there would mix into it.
+///
+/// Useful settings:
+///
+/// ```sh
+/// RUST_LOG=warn     # quieter: only what is going wrong
+/// RUST_LOG=debug     # everything, msquic's own bookkeeping included
+/// ```
+///
+/// With `RUST_LOG` unset it uses [`WHAT_TO_SAY`], which is `info` plus the two
+/// modules that decide whether there is a direct path.
+pub fn say_why() {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::builder()
+                .with_default_directive(tracing_subscriber::filter::LevelFilter::INFO.into())
+                .parse_lossy(std::env::var("RUST_LOG").unwrap_or_else(|_| WHAT_TO_SAY.to_owned())),
+        )
+        .init();
+}
+
+/// What the examples log when `RUST_LOG` says nothing: `info`, plus the two
+/// modules that decide whether there is a direct path.
+///
+/// **Because the reasons are split across both levels.** The leg not being on
+/// an unconnected binding is `info`, "no relay leg claims this connection" is
+/// `warn` -- but "no relay leg has reported" is `debug`, and so is most of what
+/// the mover says about which path it is judging. At plain `info` a run can
+/// still stay on the relay and not say why, which is the one outcome these
+/// examples exist to explain.
+const WHAT_TO_SAY: &str = "info,isekai_p2p::direct_path=debug,portal_core::path=debug";
+
 /// The listener to reach, out of everything this Endpoint may connect to.
 ///
 /// **The rule is `portal_core::session::choose_listener`'s**, which is the one
