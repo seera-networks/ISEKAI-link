@@ -786,6 +786,20 @@ pub mod reading {
     /// nothing that could already be gone.
     pub const LISTENER_CREATE: Reading = PLAIN;
 
+    /// [`super::ProxyClient::list_reachable_listeners`] and
+    /// [`super::ProxyClient::list_enrollable_listeners`] —
+    /// `GET /v1/peer/listeners` (spec §8.10).
+    ///
+    /// **One reading for the two**, because they are one route and a query
+    /// parameter: the statuses are the same, and the answers differ in what
+    /// they list rather than in how a failure reads.
+    ///
+    /// Nothing here can be *already gone*. A listing of what this Endpoint may
+    /// reach answers an empty list when the answer is "nothing", so a `404`
+    /// would be the route missing rather than a listener — which is why
+    /// `not_found` stays a failure.
+    pub const LISTENER_LIST: Reading = PLAIN;
+
     /// [`super::ProxyClient::list_relays`] — `GET /v1/peer/relays`.
     ///
     /// **Its `None` is a success, not an absence.** A proxy that does not

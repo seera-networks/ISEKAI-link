@@ -138,11 +138,51 @@ pub use isekai_p2p::agent::{
     ProvisioningRedemption, RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds,
     TicketRecord,
 };
+// **What a listing of listeners answers with, and what a redemption carries.**
+// `RedeemedTicket::listeners` is a `Vec<TicketListener>`, so a caller could
+// already hold these and not name them -- the same hole as the three §3.23
+// found, one layer in. The rule §3.2 states is that a type appearing in an
+// answer has to be nameable.
+pub use isekai_p2p::agent::{ReachableListener, TicketListener};
+// **The token `ended()` answers with** (§3.23). Awaiting it never needed an
+// import; holding it did, and a reconnect loop that watches a session holds it.
+pub use isekai_p2p::CancellationToken;
 // **The probe's own numbers stay adjustable** (§3.6): three probes, three
 // seconds a relay, ten for the lot. A caller measuring from a phone on a train
 // has a different idea of "too long" than one on a server, and the defaults are
 // the listener's.
 pub use isekai_p2p::relay_rtt::ProbeOptions;
+
+/// Driving a listener, for an application that serves peers.
+///
+/// **The loop, not just its parts** (§3.23). `ListenerSession` has
+/// `poll_signaling`, `bind` and `renew_connections` on it, and for one
+/// revision that was all the facade offered -- so an application had to
+/// assemble them, and the first thing written against it assembled them
+/// *wrong*: it polled and never renewed, which `run`'s own documentation calls
+/// "the only thing keeping a served peer's lease from lapsing". The pieces
+/// being public is not the same as the way to use them being public.
+///
+/// [`run`](listener::run) is the assembly `camera-core` has run in production:
+/// two poll rates, the reconcile that closes the gap a fresh event stream
+/// leaves, the backoff, and the renewal. It takes the session by value,
+/// because `bind` needs it mutably and nothing else may hold it —
+/// [`ListenerCommand`](listener::ListenerCommand) is how anything else acts on
+/// it afterwards.
+///
+/// **A module rather than two flat names**, because `run` says nothing on its
+/// own: `isekai_sdk::listener::run` reads the way
+/// `isekai_p2p::listener::run` does, and renaming it would hide which function
+/// a reader is looking at.
+pub mod listener {
+    /// **One `anyhow::Result` is in reach of a caller here**, in
+    /// [`ListenerCommand`]'s reply channels — the single place this crate's
+    /// one-dependency promise does not hold, since constructing one takes
+    /// `anyhow`. Driving a listener does not: `run` needs a receiver, and
+    /// `tokio::sync::mpsc::channel(1)` infers its type from the call. Typing
+    /// those replies is a change for the layer below.
+    pub use isekai_p2p::listener::{run, ListenerCommand};
+}
 
 /// How each route's answers are read.
 ///
@@ -666,6 +706,17 @@ impl Sdk {
         Inspect(self)
     }
 
+    /// What this Endpoint may reach, and what it may enrol on (§8.10).
+    ///
+    /// **The question a paired client has to ask**, and for one revision the
+    /// facade could not (§3.23). [`Sdk::connect`] wants a listener id; a
+    /// [`Grant`] names an *Endpoint*. Nothing in between answered "so which
+    /// listener", because the surface was derived from `portal-client`, which
+    /// takes one on its command line.
+    pub fn listeners(&self) -> Listeners<'_> {
+        Listeners(self)
+    }
+
     /// Everyone this Endpoint has let in (§3.3).
     pub fn grants(&self) -> Grants<'_> {
         Grants(self)
@@ -866,7 +917,7 @@ fn secret_in(input: &str) -> &str {
 /// nobody asked for. Asking first costs nothing and sends nothing.
 ///
 /// It reads the string the way `redeem` does, including the `#` of a transfer
-/// link -- the two share [`secret_in`], so a bare `tkt1_` and a link carrying
+/// link -- the two share `secret_in`, so a bare `tkt1_` and a link carrying
 /// one both answer `TICKET_PREFIX`. What it cannot tell you is whether the
 /// secret is *valid*; only the proxy says that.
 pub fn redeems_as(input: &str) -> Option<&'static str> {
@@ -1797,6 +1848,53 @@ pub struct RelayView {
     pub rtt: RelayRtt,
 }
 
+/// Which listeners this Endpoint can do something with.
+///
+/// **Two listings, one route.** `GET /v1/peer/listeners` answers what may be
+/// connected to; the same route with `scope=owned` answers what may be
+/// enrolled on. They are apart here because being in the second is **not**
+/// permission to connect — pairing or enrolling is what produces the grant
+/// that is (spec §8.10) — and a caller that read one for the other would offer
+/// a connection that cannot be made.
+///
+/// `Copy` and taken by value, for the reason [`Grants`] gives.
+#[derive(Debug, Clone, Copy)]
+pub struct Listeners<'a>(&'a Sdk);
+
+impl Listeners<'_> {
+    /// The listeners this Endpoint may connect to now.
+    ///
+    /// **Empty is an answer, not a failure**: the authorizations this Endpoint
+    /// holds point at Endpoints that have nothing listening at the moment. A
+    /// paired client that finds nothing here waits and asks again rather than
+    /// re-pairing.
+    ///
+    /// The `listener_id` of an entry is what [`Sdk::connect`] takes;
+    /// `owner_endpoint` is the device it belongs to, which survives a restart
+    /// where the listener id does not.
+    pub async fn reachable(self) -> Result<Vec<ReachableListener>, SdkError> {
+        self.0
+            .call(&reading::LISTENER_LIST, |proxy| async move {
+                proxy.list_reachable_listeners().await
+            })
+            .await
+    }
+
+    /// The listeners of this account's **own** Endpoints that accept
+    /// self-enrolment.
+    ///
+    /// **Not permission to connect.** Appearing here says an Endpoint of this
+    /// account is listening and will take an enrolment; the grant that lets
+    /// traffic through is what enrolling produces (spec §8.10).
+    pub async fn enrollable(self) -> Result<Vec<ReachableListener>, SdkError> {
+        self.0
+            .call(&reading::LISTENER_LIST, |proxy| async move {
+                proxy.list_enrollable_listeners().await
+            })
+            .await
+    }
+}
+
 /// Questions about the network, asked before trusting it with a session.
 ///
 /// `Copy` and taken by value, for the reason [`Grants`] gives.
@@ -1998,6 +2096,51 @@ mod tests {
         // static, so a pointer tells a caller nothing about which route an
         // answer came from — what the carried reading is for is reading the
         // answer, which is what the assertions above check.
+    }
+
+    /// **A listing's `404` is the route missing, not the listener.**
+    /// `listeners()` answers "what may this Endpoint reach", and the answer to
+    /// "nothing" is an empty list — so there is no absence for a `404` to
+    /// stand for, and reading one as `AlreadyGone`/`Vanished` would tell a
+    /// caller a device had gone away when the truth is that the proxy could
+    /// not answer at all.
+    #[test]
+    fn a_listing_of_listeners_reads_a_404_as_a_failure() {
+        let refused = SdkError::proxy(problem(404), &reading::LISTENER_LIST);
+        let outcome = refused.outcome();
+        assert!(
+            !matches!(
+                outcome,
+                Outcome::AlreadyGone { .. } | Outcome::Vanished { .. }
+            ),
+            "{outcome:?}",
+        );
+    }
+
+    /// **The types an answer carries have to be nameable** (§3.2's rule, and
+    /// the hole §3.23 found in four places). This compiles only while they
+    /// are: `ReachableListener` is what the listings answer with,
+    /// `TicketListener` is what a redemption carries, and `CancellationToken`
+    /// is what a session's `ended()` hands over.
+    #[test]
+    fn what_the_answers_carry_can_be_named_from_here() {
+        let reachable = ReachableListener {
+            listener_id: "lsn_1".to_owned(),
+            owner_endpoint: "ep:1".to_owned(),
+            protocol: "isekai-portal-v1".to_owned(),
+            metadata: None,
+            expires_at: "2026-01-01T00:00:00Z".to_owned(),
+        };
+        assert_eq!(reachable.listener_id, "lsn_1");
+
+        let carried: Vec<TicketListener> = Vec::new();
+        assert!(carried.is_empty());
+
+        // Held, not just awaited -- which is the thing that needed the name.
+        let ended: CancellationToken = CancellationToken::new();
+        assert!(!ended.is_cancelled());
+        ended.cancel();
+        assert!(ended.is_cancelled());
     }
 
     /// **Two answers end the cached client's usefulness, and only two.** A
@@ -2603,7 +2746,14 @@ mod tests {
     #[test]
     fn a_cold_handle_hands_out_groups_and_holds_no_client() {
         let sdk = Sdk::open(config());
-        let _ = (sdk.grants(), sdk.tickets(), sdk.provisioning_keys());
+        let _ = (
+            sdk.grants(),
+            sdk.tickets(),
+            sdk.provisioning_keys(),
+            // Added with the group, so "handing one out opens nothing" keeps
+            // covering every group rather than the three it started with.
+            sdk.listeners(),
+        );
         assert!(sdk.unexpired().is_none());
     }
 

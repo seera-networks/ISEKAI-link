@@ -25,39 +25,24 @@
 //!     --auth0-tokens portal-client-auth0.json --key echo-server.pem --register --pair
 //! ```
 //!
-//! It prints its listener id and a pairing code. Give both to `echo-client`.
+//! It prints its listener id and a pairing code. The client needs the code
+//! once; it finds the listener for itself with `sdk.listeners().reachable()`.
 //!
-//! **Why the client needs the id by hand.** A paired client knows the
-//! *Endpoint* it was let in to -- that is what a `Grant` names -- but
-//! `Sdk::connect` wants a *listener*, and the facade has no route that lists
-//! the listeners an Endpoint may reach (`GET /v1/peer/listeners` exists on
-//! `ProxyClient` and is not re-exported). So the id travels the way a camera
-//! app's list travels: out of band, in front of a person.
-
-use std::time::Duration;
+//! **The loop is `isekai_sdk::listener::run`, not one written here.** The
+//! first version of this example polled for waiting peers and bound them, and
+//! never renewed their leases -- which `run`'s own documentation calls "the
+//! only thing keeping a served peer's lease from lapsing". The facade offered
+//! the parts and not the assembly, so the assembly got written wrong; it
+//! offers `run` now, and this is what using it looks like.
 
 use isekai_examples::{sign_in, Common, Failed, MAX_LINE};
-use isekai_sdk::{AcceptPolicy, Sdk, SignalingEvent, SignalingState};
+use isekai_sdk::{AcceptPolicy, CancellationToken, Sdk, SignalingEvent};
 
-/// How often to ask the control plane whether anybody is waiting.
+/// How many events to hold while this program is printing the last one.
 ///
-/// **A poll, because that is what the surface is.**
-/// `ListenerSession::poll_signaling` is one pass by design -- binding needs
-/// `&mut self`, and a loop inside it would take the session away from a caller
-/// that has other things to do with it. Two seconds is a person's patience
-/// when they have just run the client, not a tuned number.
-const POLL_EVERY: Duration = Duration::from_secs(2);
-
-/// How often to renew the leases of the peers this listener is serving.
-///
-/// **Not optional, and not something the facade does.** A served peer's leg is
-/// leased, and `isekai_p2p::listener::run` -- the driver `camera-core` uses --
-/// calls `renew_connections` on this interval because it is "the only thing
-/// keeping a served peer's lease from lapsing". That driver is *not*
-/// re-exported by `isekai-sdk`, so an application on the facade has to run
-/// this itself; the first draft of this example did not, which is exactly the
-/// mistake the missing driver invites (§3.23).
-const RENEW_EVERY: Duration = Duration::from_secs(60);
+/// The driver broadcasts; a receiver that falls behind is told how many it
+/// missed rather than silently losing them, which is the `Lagged` arm below.
+const EVENT_BACKLOG: usize = 64;
 
 /// Serve an echo over Isekai Link.
 #[derive(argh::FromArgs)]
@@ -108,7 +93,7 @@ async fn main() -> Result<(), Failed> {
     tokio::spawn(echo_forever(echo));
 
     let sdk = Sdk::open(sign_in(&common, "echo-server").await?);
-    let mut session = sdk.listen(forward_to).session().await?;
+    let session = sdk.listen(forward_to).session().await?;
     println!("endpoint:  {}", session.endpoint_id);
     println!("listener:  {}", session.listener_id);
     println!("echoing on {forward_to} (local, behind the relay)");
@@ -135,43 +120,51 @@ async fn main() -> Result<(), Failed> {
         },
     );
 
-    // **The state is the caller's**, because the control plane cannot answer
-    // "did I already bind this one": binding is a data-plane act and leaves
-    // the connection in `relay` either way. Without it every pass would
-    // rebind the same peer and tear down the leg it had just built.
-    let mut state = SignalingState::default();
-    let mut polling = tokio::time::interval(POLL_EVERY);
-    let mut renewing = tokio::time::interval(RENEW_EVERY);
+    // **The driver, taking the session by value.** `bind` needs it mutably and
+    // nothing else may hold it, which is why everything that would act on a
+    // running listener goes through a command instead -- nothing here does, so
+    // the sender is dropped and the channel's type is inferred from this call.
+    let (_commands, cmd_rx) = tokio::sync::mpsc::channel(1);
+    let (events, mut reports) = tokio::sync::broadcast::channel(EVENT_BACKLOG);
+    // Nameable because the facade re-exports it (§3.23): a token that only
+    // `await`s needs no import, but one that is *held* -- as this is, by two
+    // tasks -- has to have a name.
+    let shutdown = CancellationToken::new();
+    let driving = tokio::spawn(isekai_sdk::listener::run(
+        session,
+        cmd_rx,
+        AcceptPolicy::AutoNotify,
+        events,
+        shutdown.clone(),
+    ));
+
     loop {
         tokio::select! {
-            _ = polling.tick() => match session
-                .poll_signaling(&mut state, AcceptPolicy::AutoNotify)
-                .await
-            {
-                Ok(events) => events.iter().for_each(report),
-                // `{e:#}` because this one *is* an `anyhow::Error`, whose
-                // alternate form is the cause chain. (On the facade's own typed
-                // errors it would be a no-op.)
-                Err(e) => eprintln!("could not ask who is waiting: {e:#}"),
+            report_in = reports.recv() => match report_in {
+                Ok(event) => report(&event),
+                // Said rather than dropped: a gap in the log is worse than a
+                // line saying how big it was.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
+                    println!("({missed} events went by while this was printing)")
+                }
+                // The driver has stopped, so there is nothing left to print.
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             },
-            _ = renewing.tick() => session
-                .renew_connections(&state)
-                .await
-                .iter()
-                .for_each(report),
-            // **Withdrawn rather than left to lapse.** A listener nobody
-            // closed "keeps appearing in every paired peer's list of what it
-            // can reach -- as something that looks connectable and is not",
-            // for as long as its TTL. Two or three Ctrl-C runs of this
-            // example would otherwise leave that many dead ids behind.
+            // **Withdrawn rather than left to lapse.** `run` closes the
+            // session on its way out, and a listener nobody closed "keeps
+            // appearing in every paired peer's list of what it can reach -- as
+            // something that looks connectable and is not" until its TTL.
             _ = tokio::signal::ctrl_c() => {
                 println!();
-                println!("withdrawing {}", session.listener_id);
-                session.close().await;
-                return Ok(());
+                println!("withdrawing the listener");
+                shutdown.cancel();
+                break;
             }
         }
     }
+    // Awaited, because the withdrawal happens in there.
+    let _ = driving.await;
+    Ok(())
 }
 
 /// Answer every datagram with itself.
