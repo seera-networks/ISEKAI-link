@@ -51,7 +51,7 @@ let tokens = RefreshingAuth0Token::load(Path::new("auth0-tokens.json"))?;
 let source = RefreshingAuth0Token::new(
     Auth0Config::default(),
     tokens,
-    Some("auth0-tokens.json".into()),  // write refreshes back
+    Some("auth0-tokens.json".into()), // write refreshes back
 );
 
 let sdk = Sdk::open(P2pConfig {
@@ -61,7 +61,7 @@ let sdk = Sdk::open(P2pConfig {
     credential: Credential::auth0(
         Auth0TokenSource::auth0_token(source.as_ref()).await?,
         Some(source.clone()),
-        true,  // register this Endpoint if it is new
+        true, // register this Endpoint if it is new
     ),
     protocol: "isekai-portal-v1".to_owned(),
     device_name: Some("my-app".to_owned()),
@@ -82,18 +82,23 @@ no listener on another, so it has to be one the deployment is configured for.
 ## Serving: stand a listener up and drive it
 
 ```rust
+use tokio::sync::broadcast;
+
 use isekai_sdk::{listener, AcceptPolicy, CancellationToken, SignalingEvent};
 
 // Whatever serves your traffic, bound locally. The relay delivers here.
 let serving = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
 let session = sdk.listen(serving.local_addr()?).session().await?;
-println!("endpoint {} listener {}", session.endpoint_id, session.listener_id);
+println!(
+    "endpoint {} listener {}",
+    session.endpoint_id, session.listener_id
+);
 
 // `run` is the driver: it polls for waiting peers, binds their relay legs,
 // backs off, and renews the leases. Do not assemble those by hand -- the
 // renewal is the only thing keeping a served peer's lease from lapsing.
-let (commands, command_rx) = tokio::sync::mpsc::channel(1);
-let (events, mut watching) = tokio::sync::broadcast::channel(64);
+let (_commands, command_rx) = tokio::sync::mpsc::channel(1);
+let (events, mut watching) = broadcast::channel(64);
 let shutdown = CancellationToken::new();
 let driving = tokio::spawn(listener::run(
     session,
@@ -103,12 +108,30 @@ let driving = tokio::spawn(listener::run(
     shutdown.clone(),
 ));
 
-while let Ok(event) = watching.recv().await {
-    if let SignalingEvent::Bound { connection_id, .. } = event {
-        println!("a peer is through: {connection_id}");
+loop {
+    match watching.recv().await {
+        Ok(SignalingEvent::Bound { connection_id, .. }) => {
+            println!("a peer is through: {connection_id}")
+        }
+        Ok(_) => {}
+        // The receiver stays usable after this: say how big the gap was and
+        // carry on. `while let Ok(..)` would leave the loop here and stop
+        // noticing peers while `run` kept serving them.
+        Err(broadcast::error::RecvError::Lagged(missed)) => {
+            println!("({missed} events went by)")
+        }
+        // `run` stopped without being asked -- an unreachable control plane
+        // outliving its own limit, say. It has already said why through an
+        // event; what is left is not to exit as though this were clean.
+        Err(broadcast::error::RecvError::Closed) => break,
     }
 }
 ```
+
+**`commands` is held, not dropped.** It is unused above and rustc says so; the
+tempting `let (_, command_rx)` drops the sender, `run`'s command arm is
+`None => break`, and the listener withdraws itself seconds later. Bind it to
+`_commands` if you have nothing to send yet.
 
 `AcceptPolicy` is `Auto`, `AutoNotify` or `Manual` — whether a waiting peer is
 bound for you, bound and announced, or left for you to decide about.
@@ -125,12 +148,25 @@ Two ways to find the other end. If the two Endpoints are already paired, list
 what this one may reach:
 
 ```rust
+// One row per listener *registration*, across every protocol -- and a server
+// killed without withdrawing leaves its old row listed until the lease
+// expires. So filter by protocol and take the newest row per Endpoint.
 let reachable = sdk.listeners().reachable().await?;
-let listener = reachable.first().expect("something to connect to");
-let session = sdk.connect(&listener.listener_id).session().await?;
+let mut candidates: Vec<_> = reachable
+    .iter()
+    .filter(|l| l.protocol == "isekai-portal-v1")
+    .collect();
+candidates.sort_by(|a, b| b.expires_at.cmp(&a.expires_at));
+let listener = candidates.first().expect("something to connect to");
 
-println!("local address {}", session.local_addr());  // send your traffic here
+let session = sdk.connect(&listener.listener_id).session().await?;
+println!("local address {}", session.local_addr()); // send your traffic here
 ```
+
+More than one *Endpoint* left after that is a real ambiguity rather than a
+detail to resolve: they are different devices, and only a person knows which
+was meant. `newest_per_endpoint` in `rust/examples/src/lib.rs` has the whole
+rule, including that message.
 
 If they are not paired yet, the serving end shows a code and this end redeems
 it:
@@ -147,7 +183,7 @@ match sdk.redeem(&pasted, Some("my-app")).await? {
     }
     isekai_sdk::Redeemed::Ticket(ticket) => { /* listeners are named in it */ }
     isekai_sdk::Redeemed::ProvisioningKey(_) => { /* this one enrols a device */ }
-    _ => {}  // the enum is `#[non_exhaustive]`
+    _ => {} // the enum is `#[non_exhaustive]`
 }
 ```
 
@@ -186,29 +222,100 @@ the msquic registration calls `RegistrationClose`, which blocks
 uninterruptibly. Drain first.
 
 ```rust
-session.close().await;                   // or cancel the listener's shutdown token
-isekai_sdk::drain(std::time::Duration::from_secs(2)).await;
+let patience = Duration::from_secs(2);
+
+// 1. the session -- or cancel the listener's token and await its driver.
+session.close().await;
+// 2. the handle's control-plane tunnel. It is a MASQUE connection on the same
+//    registration, so nothing below can close while it is alive.
+sdk.close(patience).await;
+// 3. the registration. `false` means handles are still live, it did *not*
+//    close, and the process must not then return from `main` normally.
+if !isekai_sdk::shutdown(patience).await {
+    std::process::exit(0);
+}
 ```
+
+`shutdown` drains and closes; `isekai_sdk::drain` drains and leaves the
+registration open, which is what a process that carries on wants. `exit` is safe
+here where returning is not: it runs no destructors, so nothing reaches
+`RegistrationClose`. The examples use `_exit` to skip the `atexit` handlers as
+well.
 
 ## Beyond the relay
 
 A session is relayed. To let the traffic leave the relay for a direct path
 between the two devices, the `quic` module holds the five pieces that takes —
 one shared registration, the leg's observed addresses offered as candidates
-*before* the dial, your QUIC, the listener's advertisement, and the loop that
+*before* the dial, your QUIC, the offer kept current at both ends
+(`quic::reoffer` here, `quic::advertise` on the listener), and the loop that
 moves the traffic once a path validates.
 
 ```rust
-use isekai_sdk::quic;
+use isekai_sdk::quic::{self, require_something_to_check, AttestedPeer};
+
+const MY_ALPN: &str = "my-app-v1";
 
 let reg = quic::registration()?;
-let session = sdk.connect(&listener_id).registration(reg.clone()).session().await?;
-let candidates = session.wait_for_observed(Duration::from_secs(3), &shutdown).await;
-let peer = quic::connect(MY_ALPN, Some(reg), &host, port,
-    quic::ConnectOptions { verify, pin, candidates }, &shutdown).await?;
+let session = sdk
+    .connect(listener_id)
+    .registration(reg.clone())
+    .session()
+    .await?;
+
+// **Resolved before the dial.** A connection has to be configured for a direct
+// path before it starts, so the candidate cannot wait until after the
+// handshake.
+let candidates = session
+    .wait_for_observed(Duration::from_secs(3), &shutdown)
+    .await;
+
+// `host` is a **name**, used only to validate the certificate; the port is the
+// **local** relay bridge's, not the peer's. Over a proxy this dials loopback.
+let (host, verify) = match session.video_host() {
+    Some(host) => (host, true),
+    None => ("127.0.0.1".to_owned(), false),
+};
+let pin = AttestedPeer::from_connection(&session.connection()).ok();
+// **Refuse to dial with nothing to check.** `quic::connect` installs a
+// certificate check only when there is a name to validate or a key to pin --
+// with neither it dials happily, and any listener that reaches the relay bridge
+// is taken for the peer. This is the guard that says no.
+require_something_to_check(verify, pin.is_some())?;
+
+let peer = quic::connect(
+    MY_ALPN,
+    Some(reg),
+    &host,
+    session.local_addr().port(),
+    quic::ConnectOptions {
+        verify,
+        pin,
+        candidates: candidates.clone(),
+    },
+    &shutdown,
+)
+.await?;
+let conn = peer.connection().clone();
+
+// **This end's address moves** -- a renewed lease, a different network. Without
+// re-offering, the session drops to the relay at the first such change and
+// stays there.
+if !candidates.is_empty() {
+    quic::reoffer(
+        conn.clone(),
+        session.observed_address(),
+        &candidates,
+        shutdown.clone(),
+    );
+}
+
 tokio::spawn(quic::keep_on_the_best_path(
-    peer.connection().clone(), shutdown.clone(), session.relay_leg(),
-    quic::PathReports::default(), None,
+    conn,
+    shutdown.clone(),
+    session.relay_leg(),
+    quic::PathReports::default(),
+    None, // no datagrams of our own to size against
 ));
 ```
 
@@ -223,12 +330,22 @@ relay observes, and most NATs do not hairpin. See
 
 ## The snippets on this page compile
 
-`tests/readme_snippets.rs` holds every block above, so a signature that changes
-breaks the test rather than the page. Worth saying because the first draft of
-this file had five errors in its code -- a `&str` where a `&Path` was wanted,
-twice; a `..Default::default()` on a struct with no `Default`; an
+`tests/readme_snippets.rs` pastes every block above into a function that
+compiles it, and **checks that what it compiled is this page's text** -- block
+by block, character for character, indentation aside. So a signature that
+changes breaks the test, and so does editing a block in only one of the two
+places.
+
+The code is `rustfmt`-clean, too, which falls out of the same arrangement: the
+blocks are formatted as part of that file, and the page takes them back.
+
+Both halves were learned the hard way. The first draft of this page had five
+errors in its code that reading had not found: a `&str` where a `&Path` was
+wanted, twice; a `..Default::default()` on a struct with no `Default`; an
 `AcceptPolicy` variant that does not exist; and a `match` missing the arm a
-`#[non_exhaustive]` enum requires -- and compiling them is what found all five.
+`#[non_exhaustive]` enum requires. The first version of the test then held code
+*like* the page's rather than the page's own, and had already drifted in two
+places -- which is worse than no test, because the page claims otherwise.
 
 ## Working examples
 
@@ -241,8 +358,12 @@ this page:
 | `echo-quic-server` / `echo-quic-client` | the same over QUIC, moving onto a direct path and printing which route it is on |
 
 ```sh
-cargo run -p isekai-examples --bin echo-server -- --auth0-tokens auth0-tokens.json --pair
+cargo run -p isekai-examples --bin echo-server -- \
+    --auth0-tokens auth0-tokens.json --key server.pem --register --pair
 ```
+
+`--register` is needed the first time: `--key` generates an Endpoint key on the
+spot, and without registering it the token issue fails.
 
 Both pairs install a `tracing` subscriber, and that matters: this stack explains
 itself through the log. A session that stays on the relay says why there.
