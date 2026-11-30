@@ -29,8 +29,8 @@
 //! `--pair` is needed once: it redeems the code the server printed and leaves a
 //! standing Grant. After that nothing else is needed -- **not even
 //! `--listener`**: `sdk.listeners().reachable()` answers what this Endpoint may
-//! connect to, and a single answer is taken as the one meant. Pass `--listener`
-//! when several are reachable, or to insist on one.
+//! connect to, and the newest answer is taken, which is the one the last run of
+//! the server registered. Pass `--listener` to insist on another.
 //!
 //! ```sh
 //! $ echo hello | cargo run -p isekai-examples --bin echo-client -- …
@@ -75,7 +75,7 @@ struct Args {
     /// register the Endpoint before issuing a token (first run with a new key)
     #[argh(switch)]
     register: bool,
-    /// the listener to reach (`pl_…`). Omitted, the only reachable one is used
+    /// the listener to reach (`pl_…`). Omitted, the newest reachable one
     #[argh(option)]
     listener: Option<String>,
     /// a pairing code from the server, to be let in (needed once)
@@ -132,7 +132,7 @@ async fn run() -> Result<(), Failed> {
 
     let listener = match args.listener {
         Some(id) => id,
-        None => the_only_reachable(&sdk).await?,
+        None => the_newest_reachable(&sdk).await?,
     };
     let session = sdk.connect(&listener).session().await?;
     println!(
@@ -155,7 +155,7 @@ async fn run() -> Result<(), Failed> {
     outcome
 }
 
-/// Ask what this Endpoint may reach, and insist on there being one answer.
+/// Ask what this Endpoint may reach, and take the newest of the answers.
 ///
 /// **A `Grant` does not name a listener.** It names the *Endpoint* it lets
 /// this one reach (`owner_endpoint`), and `connect` wants a listener id -- so
@@ -163,32 +163,59 @@ async fn run() -> Result<(), Failed> {
 /// (spec §8.10), and for one revision the facade did not offer it: the
 /// surface was derived from `portal-client`, which takes `--listener` on its
 /// command line, so the question never came up.
-async fn the_only_reachable(sdk: &Sdk) -> Result<String, Failed> {
+///
+/// **Several on one Endpoint is the ordinary case, not an error.** A listener
+/// is registered once and never refreshed (`create_peer_listener` is called
+/// at `ListenerSession::create` and nowhere else), and a session that goes
+/// away without closing leaves its registration behind until it expires -- so
+/// every server that was killed, crashed or slept leaves one, and they are
+/// indistinguishable by name. This refused to choose for one revision, which
+/// meant a person who had ever interrupted the server could not run the client
+/// at all.
+///
+/// So the newest is taken: with no `--ttl` anywhere in these examples every
+/// registration gets the proxy's default, which makes the **latest
+/// `expires_at` the most recently created** -- the one the last run of the
+/// server made. `--listener` is how to say otherwise, and the list is printed
+/// either way so that a wrong guess is visible rather than mysterious.
+async fn the_newest_reachable(sdk: &Sdk) -> Result<String, Failed> {
     let reachable = sdk.listeners().reachable().await?;
-    match reachable.len() {
-        // **Not a failure of authorization.** The grants this Endpoint holds
-        // point at Endpoints that have nothing listening at the moment --
-        // start the server and ask again, rather than pairing again.
-        0 => Err("nothing is reachable yet. Is echo-server running?".into()),
-        1 => {
-            let only = &reachable[0];
-            println!(
-                "reaching {} on {} (the only one reachable)",
-                only.listener_id, only.owner_endpoint,
-            );
-            Ok(only.listener_id.clone())
-        }
-        _ => {
-            eprintln!("several listeners are reachable; name one with --listener:");
-            for listener in &reachable {
-                eprintln!(
-                    "  {}  on {}  ({})",
-                    listener.listener_id, listener.owner_endpoint, listener.protocol,
-                );
-            }
-            Err("more than one listener is reachable".into())
-        }
+    // **Not a failure of authorization.** The grants this Endpoint holds point
+    // at Endpoints that have nothing listening at the moment -- start the
+    // server and ask again, rather than pairing again.
+    if reachable.is_empty() {
+        return Err("nothing is reachable yet. Is echo-server running?".into());
     }
+    // Lexicographic, which is ordering by time for this field: one source,
+    // one format, RFC 3339 in UTC. A tie is two registrations of the same
+    // second, where either answer is as good as the other.
+    let newest = reachable
+        .iter()
+        .max_by_key(|listener| listener.expires_at.as_str())
+        .expect("not empty");
+    if reachable.len() > 1 {
+        println!("{} listeners are reachable:", reachable.len());
+        for listener in &reachable {
+            println!(
+                "  {} {}  on {}  (until {})",
+                if listener.listener_id == newest.listener_id {
+                    "→"
+                } else {
+                    " "
+                },
+                listener.listener_id,
+                listener.owner_endpoint,
+                listener.expires_at,
+            );
+        }
+        println!("taking the newest; --listener overrides, and the rest lapse on their own");
+    } else {
+        println!(
+            "reaching {} on {} (the only one reachable)",
+            newest.listener_id, newest.owner_endpoint,
+        );
+    }
+    Ok(newest.listener_id.clone())
 }
 
 /// Send each line and print the answer, until stdin ends.

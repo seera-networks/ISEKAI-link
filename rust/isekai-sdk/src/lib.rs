@@ -1614,8 +1614,21 @@ pub struct Listening<'a> {
 impl Listening<'_> {
     /// How long the listener's registration lasts, in seconds.
     ///
-    /// Omitted takes the proxy's default. The session renews it while it runs;
-    /// this is what a listener that goes away without closing leaves behind.
+    /// Omitted takes the proxy's default.
+    ///
+    /// **Registered once and never refreshed.** This said the session renews
+    /// it while it runs, which is not so: `create_peer_listener` is called at
+    /// [`Listening::session`] and nowhere else, and the proxy offers no
+    /// renewal route for a peer listener (`POST`, `GET`, `DELETE`, §8.3). So
+    /// this is a deadline, not an interval -- a session that outlives it has a
+    /// registration that has lapsed, and one that *ends* without
+    /// [`ListenerSession::close`] leaves a live-looking registration behind
+    /// until it does.
+    ///
+    /// Which is why a paired peer can find several listeners on one Endpoint:
+    /// one per run that did not close. They are told apart by `expires_at` and
+    /// nothing else, since with one `ttl` for all of them the latest is the
+    /// most recently registered.
     pub fn ttl(mut self, seconds: u64) -> Self {
         self.ttl = Some(seconds);
         self
