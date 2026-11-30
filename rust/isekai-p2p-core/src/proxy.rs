@@ -778,7 +778,7 @@ pub mod reading {
     pub const PEER_CONNECT: Reading = PLAIN;
 
     /// [`super::ProxyClient::certificate_parameters`] —
-    /// `GET /v1/peer/certificate-parameters`.
+    /// `GET /v1/peer/certificate/parameters`.
     ///
     /// `PLAIN`, and the `404` is not even reached: the method answers `Ok(None)`
     /// for `404` and `405` alike, because a proxy that does not know the route
@@ -787,7 +787,7 @@ pub mod reading {
     /// deployment is configured for.
     pub const CERTIFICATE_PARAMETERS: Reading = PLAIN;
 
-    /// [`super::ProxyClient::issue_certificate`] — `POST /v1/peer/certificates`.
+    /// [`super::ProxyClient::issue_certificate`] — `POST /v1/peer/certificate`.
     ///
     /// **`certificate-unavailable` is a wait, and it is the only one.** The ACME
     /// order behind it may still be running, so the same CSR asked again is the
