@@ -33,6 +33,22 @@
 //! The server has a fourth: it advertises where *its* leg is bound. One half
 //! alone leaves the session relayed with nothing in either log to say why.
 //!
+//! ## Run the two ends on different hosts
+//!
+//! **Two ends behind one NAT stay on the relay, and the same machine is the
+//! worst case of it.** Confirmed on hardware: one host, relay only; a separate
+//! server, `route: direct` on the first try. The candidate each end offers is
+//! the address the *relay* observes it at, which is only reachable from
+//! outside the NAT -- and a NAT that does not hairpin, which is most of them,
+//! drops a packet sent from inside to its own public address.
+//!
+//! Nothing here can fix that. `direct_path::add_candidates` already offers the
+//! host address as a second candidate for exactly this case, and msquic does
+//! not use it yet: both entries carry the same local address, and
+//! `QuicConnProcessAddAddress` reads only the first under a `TODO` of its own.
+//! The note there says the LAN case is not covered from this side today, which
+//! is what a same-host run of this example demonstrates.
+//!
 //! ## What this needed from below the facade
 //!
 //! Of those four, the facade offers one and a half: `Connecting::registration`
@@ -399,7 +415,7 @@ async fn say_the_route(
             }
             _ = tokio::time::sleep(PATIENCE), if !moved => {
                 println!(
-                    "still on the relay after {PATIENCE:?}. Both ends have to take part: this one offers a candidate, the server advertises where its leg is bound. The log says which half is missing -- on this end above, on the server in its own output.",
+                    "still on the relay after {PATIENCE:?}. If both ends are behind one NAT -- the same machine above all -- that is the reason, and it cannot be fixed from here; run the server on another host. Otherwise both halves have to take part, and the log says which one is missing: on this end above, on the server in its own output.",
                 );
                 // Said once: a line a second would be the noise this is for.
                 moved = true;
