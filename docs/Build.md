@@ -33,7 +33,7 @@ ISEKAI Link is a Rust workspace. The sources live under the `rust/` directory an
 | `utils` | library | — |
 | `webrtc-app` | binary | — |
 
-The QUIC transport uses [`msquic-async-rs`](https://github.com/masa-koz/msquic-async-rs) (which builds MsQuic natively) and [`tonic-h3`](https://github.com/masa-koz/tonic-h3) under `submodules/`. These are pulled in as submodules, so you must initialize and prepare them using the steps below.
+The QUIC transport uses [`msquic-async-rs`](https://github.com/masa-koz/msquic-async-rs) (which builds MsQuic natively) and [`tonic-h3`](https://github.com/seera-networks/tonic-h3) under `submodules/`. These are pulled in as submodules, so you must initialize and prepare them using the steps below.
 
 ---
 
