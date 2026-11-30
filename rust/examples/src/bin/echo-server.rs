@@ -36,7 +36,7 @@
 
 use std::time::Duration;
 
-use isekai_examples::{sign_in, Common, Failed};
+use isekai_examples::{sign_in, Common, Failed, MAX_LINE};
 use isekai_sdk::{AcceptPolicy, Sdk, SignalingEvent, SignalingState};
 
 /// How often to ask the control plane whether anybody is waiting.
@@ -47,6 +47,17 @@ use isekai_sdk::{AcceptPolicy, Sdk, SignalingEvent, SignalingState};
 /// that has other things to do with it. Two seconds is a person's patience
 /// when they have just run the client, not a tuned number.
 const POLL_EVERY: Duration = Duration::from_secs(2);
+
+/// How often to renew the leases of the peers this listener is serving.
+///
+/// **Not optional, and not something the facade does.** A served peer's leg is
+/// leased, and `isekai_p2p::listener::run` -- the driver `camera-core` uses --
+/// calls `renew_connections` on this interval because it is "the only thing
+/// keeping a served peer's lease from lapsing". That driver is *not*
+/// re-exported by `isekai-sdk`, so an application on the facade has to run
+/// this itself; the first draft of this example did not, which is exactly the
+/// mistake the missing driver invites (§3.23).
+const RENEW_EVERY: Duration = Duration::from_secs(60);
 
 /// Serve an echo over Isekai Link.
 #[derive(argh::FromArgs)]
@@ -129,27 +140,60 @@ async fn main() -> Result<(), Failed> {
     // the connection in `relay` either way. Without it every pass would
     // rebind the same peer and tear down the leg it had just built.
     let mut state = SignalingState::default();
+    let mut polling = tokio::time::interval(POLL_EVERY);
+    let mut renewing = tokio::time::interval(RENEW_EVERY);
     loop {
-        match session
-            .poll_signaling(&mut state, AcceptPolicy::AutoNotify)
-            .await
-        {
-            Ok(events) => events.iter().for_each(report),
-            // `{e:#}` because this one *is* an `anyhow::Error`, whose
-            // alternate form is the cause chain. (On the facade's own typed
-            // errors it would be a no-op.)
-            Err(e) => eprintln!("could not ask who is waiting: {e:#}"),
+        tokio::select! {
+            _ = polling.tick() => match session
+                .poll_signaling(&mut state, AcceptPolicy::AutoNotify)
+                .await
+            {
+                Ok(events) => events.iter().for_each(report),
+                // `{e:#}` because this one *is* an `anyhow::Error`, whose
+                // alternate form is the cause chain. (On the facade's own typed
+                // errors it would be a no-op.)
+                Err(e) => eprintln!("could not ask who is waiting: {e:#}"),
+            },
+            _ = renewing.tick() => session
+                .renew_connections(&state)
+                .await
+                .iter()
+                .for_each(report),
+            // **Withdrawn rather than left to lapse.** A listener nobody
+            // closed "keeps appearing in every paired peer's list of what it
+            // can reach -- as something that looks connectable and is not",
+            // for as long as its TTL. Two or three Ctrl-C runs of this
+            // example would otherwise leave that many dead ids behind.
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                println!("withdrawing {}", session.listener_id);
+                session.close().await;
+                return Ok(());
+            }
         }
-        tokio::time::sleep(POLL_EVERY).await;
     }
 }
 
 /// Answer every datagram with itself.
+///
+/// **One peer going away must not end this.** Linux delivers asynchronous
+/// ICMP errors on unconnected UDP sockets too (`udp(7)`): when a peer's leg
+/// closes, the answer to its last datagram draws a port-unreachable, and the
+/// *next* `recv_from` returns `ECONNREFUSED` for it. Returning on that -- as
+/// the first draft did -- stopped the echo for every peer, permanently, while
+/// the loop above went on reporting new ones as connected.
 async fn echo_forever(socket: tokio::net::UdpSocket) {
-    let mut buf = vec![0u8; 2048];
+    let mut buf = vec![0u8; MAX_LINE];
+    // A bound, because "ignore every error" is how a broken socket becomes a
+    // hot loop. Reset by anything that works.
+    let mut failures = 0u32;
     loop {
         match socket.recv_from(&mut buf).await {
             Ok((len, via)) => {
+                failures = 0;
+                if len == buf.len() {
+                    eprintln!("a datagram filled the buffer; it may have been truncated");
+                }
                 let said = String::from_utf8_lossy(&buf[..len]);
                 println!("echo ← {said}");
                 // **`via`, not the client's address.** What arrives here comes
@@ -158,16 +202,22 @@ async fn echo_forever(socket: tokio::net::UdpSocket) {
                 // `via` is what sends it back through the same leg.
                 if let Err(e) = socket.send_to(&buf[..len], via).await {
                     eprintln!("could not answer {via}: {e}");
-                    return;
                 }
             }
             Err(e) => {
-                eprintln!("the echo socket failed: {e}");
-                return;
+                failures += 1;
+                eprintln!("the echo socket reported {e} ({failures} in a row)");
+                if failures >= GIVE_UP_AFTER {
+                    eprintln!("the echo socket is not recovering; stopping");
+                    return;
+                }
             }
         }
     }
 }
+
+/// How many consecutive socket failures mean the socket itself is gone.
+const GIVE_UP_AFTER: u32 = 16;
 
 fn report(event: &SignalingEvent) {
     match event {

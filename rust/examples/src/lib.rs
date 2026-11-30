@@ -20,28 +20,34 @@ pub type Failed = Box<dyn std::error::Error + Send + Sync>;
 /// echo has anything to do with portals.
 pub const PROTOCOL: &str = "isekai-portal-v1";
 
-/// The arguments both binaries take, so the two read the same way.
-#[derive(argh::FromArgs)]
+/// What [`sign_in`] needs, gathered from whichever binary is asking.
+///
+/// **Not an `argh::FromArgs`, and it was one for a revision.** `argh` has no
+/// flatten, so each binary declares its own options anyway -- which left this
+/// derive parsed by nobody and already drifted from both CLIs (it carried no
+/// default for `key` while both of them had one). A struct that only looks
+/// like it defines the arguments is worse than a plain one.
 pub struct Common {
-    /// the control plane
-    #[argh(option, default = "String::from(\"https://link.isekai.tools:6443\")")]
+    /// The control plane.
     pub proxy_url: String,
-    /// where Endpoint Tokens come from
-    #[argh(
-        option,
-        default = "String::from(\"https://identity.isekai.tools:9443\")"
-    )]
+    /// Where Endpoint Tokens come from.
     pub identity_url: String,
-    /// the Auth0 token store written by `portal-client --login`
-    #[argh(option)]
+    /// The Auth0 token store written by `portal-client --login`.
     pub auth0_tokens: PathBuf,
-    /// this Endpoint's signing key, generated on first use
-    #[argh(option)]
+    /// This Endpoint's signing key, generated on first use.
     pub key: PathBuf,
-    /// register the Endpoint before issuing a token (first run with a new key)
-    #[argh(switch)]
+    /// Register the Endpoint before issuing a token.
     pub register: bool,
 }
+
+/// The largest line either binary carries, and the buffer both use.
+///
+/// **A datagram is all-or-nothing and `recv` discards the rest.** A longer
+/// line would be echoed truncated and printed as though it were the answer, so
+/// the client refuses one and both sides say so if a read fills the buffer --
+/// in programs whose whole contract is "what went in comes back", a silently
+/// shortened answer is the worst outcome.
+pub const MAX_LINE: usize = 2048;
 
 /// Sign in and describe this Endpoint.
 ///
