@@ -203,12 +203,16 @@ jobs:
         # `isekai-sdk`'s surface from outside, which is worth nothing if a
         # change to that surface can break them with every job still green.
         #
-        # **A step of its own, not another `-p` above.** `isekai-examples`
-        # depends on `isekai-sdk` alone -- that is the property it
-        # demonstrates -- so it cannot address `isekai-p2p-core/msquic`, and
-        # adding it to that command fails outright. It needs no feature: the
-        # msquic transport arrives through `isekai-p2p`, which has no
-        # msquic-free build.
+        # **A step of its own, not another `-p` above.** Adding
+        # `-p isekai-examples` to that command fails outright: the datagram
+        # pair in this crate depends on `isekai-sdk` alone -- the property it
+        # demonstrates -- so `isekai-p2p-core/msquic` is not a feature it can
+        # address, and `--features` has to name a package the selection can
+        # reach. (The QUIC pair beside it does reach lower, §3.25, which is why
+        # `rust/portal-core/**` is watched above; it still does not make that
+        # feature spelling work.) No feature is needed either way: the msquic
+        # transport arrives through `isekai-p2p`, which has no msquic-free
+        # build.
         run: cargo build -p isekai-examples
 
       - name: Run the spike

@@ -39,7 +39,7 @@
 
 use std::net::SocketAddr;
 
-use isekai_examples::{leave, sign_in, Common, Failed, MAX_LINE};
+use isekai_examples::{leave, sign_in, Common, Failed, DRAIN_WITHIN, MAX_LINE};
 use isekai_p2p::direct_path::{self, RelayLegs};
 use isekai_sdk::{AcceptPolicy, CancellationToken, Sdk, SignalingEvent};
 use msquic_async::Connection;
@@ -168,7 +168,7 @@ async fn run() -> Result<(), Failed> {
     let legs = RelayLegs::PerConnection(session.legs());
 
     let shutdown = CancellationToken::new();
-    tokio::spawn(accept_echoes(listener, legs, shutdown.clone()));
+    let accepting = tokio::spawn(accept_echoes(listener, legs, shutdown.clone()));
 
     let (_commands, cmd_rx) = tokio::sync::mpsc::channel(1);
     let (events, mut reports) = tokio::sync::broadcast::channel(EVENT_BACKLOG);
@@ -190,7 +190,14 @@ async fn run() -> Result<(), Failed> {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     println!("({missed} events went by while this was printing)")
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                // **Cancelled on the way out, not just broken out of.** The
+                // accept loop holds the `Listener`, and a registration drained
+                // with that still open does not go idle -- which is the hang
+                // the drain below exists to avoid.
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    shutdown.cancel();
+                    break;
+                }
             },
             _ = &mut interrupted => {
                 println!();
@@ -204,6 +211,28 @@ async fn run() -> Result<(), Failed> {
     driving
         .await
         .map_err(|e| format!("the listener's driver did not finish: {e}"))?;
+
+    // **Drained and then forgotten, which is the documented answer and not a
+    // leak by accident.** `portal_core::transport::bind` made a registration of
+    // its own -- not the process-wide one `isekai_sdk::drain` handles -- and the
+    // accept loop's `Listener` and every accepted connection are tracked
+    // handles on it. Dropping the last `Arc` while one is live runs
+    // `RegistrationClose`, which blocks uninterruptibly with no message, so
+    // `leave` below would never be reached. `ServerHandle::close` is where this
+    // is written up: "this is where Ctrl+C hung, and the fix is not to close
+    // it".
+    //
+    // Cancelled first, then the accept task awaited so the `Listener` is really
+    // gone, then the drain, then `forget` -- one leaked registration in a
+    // process that is about to stop existing, rather than a process that stops
+    // here and says nothing.
+    shutdown.cancel();
+    let _ = tokio::time::timeout(DRAIN_WITHIN, accepting).await;
+    if !isekai_p2p::peer::drain_registration(&reg, DRAIN_WITHIN).await {
+        eprintln!("msquic still had live handles after {DRAIN_WITHIN:?}");
+    }
+    std::mem::forget(reg);
+
     if asked {
         Ok(())
     } else {

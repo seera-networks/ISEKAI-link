@@ -44,7 +44,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use isekai_examples::{leave, newest_per_endpoint, sign_in, Common, Failed, MAX_LINE, PROTOCOL};
+use isekai_examples::{
+    leave, newest_per_endpoint, sign_in, Common, Failed, DRAIN_WITHIN, MAX_LINE, PROTOCOL,
+};
 use isekai_p2p::agent::ObservedAddresses;
 use isekai_p2p::direct_path;
 use isekai_p2p::peer::{require_something_to_check, AttestedPeer};
@@ -237,9 +239,32 @@ async fn run() -> Result<(), Failed> {
     println!("type a line; blank input ends it");
     let outcome = echo_lines(&conn).await;
 
-    // Said before the session goes, because closing is what stops the relay
-    // edge being held -- see the UDP client.
+    // **The order is `portal_core::session::Connected::close`'s, and every step
+    // of it is load-bearing** -- this is the one place an example should copy
+    // rather than reason out:
+    //
+    // 1. cancel, so the path loop and the route printer let their `Connection`
+    //    clones go;
+    // 2. `stop_replacing_the_leg` and *not* `close`, because closing retires
+    //    the attachment at once and the drain below needs the leg where it is;
+    // 3. drop this scope's own clone -- a handle held by a value still in scope
+    //    is one the drain will wait for and never get;
+    // 4. drain, which leaks the registration rather than blocking if a handle
+    //    is still live;
+    // 5. close the session **last**, which reports the connection closed and
+    //    takes the leg down.
+    //
+    // `Connected::close` also records that step 4 cannot fully succeed today --
+    // the leg's own QUIC is on this registration and does not release until
+    // `retire`, which step 5 only reaches afterwards -- so a `false` here is
+    // expected rather than alarming. That is portal's note to fix, not this
+    // example's to work around.
     shutdown.cancel();
+    session.stop_replacing_the_leg();
+    drop(conn);
+    if !peer.drain(DRAIN_WITHIN).await {
+        eprintln!("msquic still had live handles after {DRAIN_WITHIN:?}");
+    }
     session.close().await;
     outcome
 }
@@ -305,45 +330,72 @@ async fn say_the_route(
 /// Send each line on one bidirectional stream and print what comes back.
 async fn echo_lines(conn: &msquic_async::Connection) -> Result<(), Failed> {
     // **One stream for the session, not one per line.** A stream is ordered and
-    // retransmitted, so the answers come back in the order the lines went --
-    // which is what makes this version simpler than the datagram one, where a
-    // late reply had to be drained lest it answer the next line.
+    // retransmitted, so the answers come back in the order the lines went.
     let mut stream = conn
         .open_outbound_stream(msquic_async::StreamType::Bidirectional, false)
         .await?;
 
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
     let mut buf = vec![0u8; MAX_LINE];
+    // **What a stream does not have is frames.** Ordering means the bytes
+    // arrive in order, not that one `read` is one line: a line longer than the
+    // peer's MTU comes back in pieces, and taking the first piece as the answer
+    // would print part of this line and hand the rest to the next one --
+    // shifting every answer after it. So the bytes are held until a newline
+    // turns up, which is the framing a line protocol has to bring itself.
+    let mut pending: Vec<u8> = Vec::new();
     while let Some(line) = lines.next_line().await? {
         if line.is_empty() {
             break;
         }
-        if line.len() >= MAX_LINE {
-            eprintln!(
-                "that line is {} bytes; {MAX_LINE} is what the buffer here holds",
-                line.len(),
-            );
-            continue;
-        }
         // The newline goes with it, so the far side can echo whatever it reads
         // without knowing where a line ends.
         stream.write_all(format!("{line}\n").as_bytes()).await?;
-        match tokio::time::timeout(REPLY_WITHIN, stream.read(&mut buf)).await {
-            // **Zero means the peer finished the stream**, which is the
-            // session being over rather than a quiet moment.
-            Ok(Ok(0)) => {
+        match answer(&mut stream, &mut buf, &mut pending).await {
+            Ok(Some(said)) => print!("{said}"),
+            Ok(None) => {
                 eprintln!("the peer closed the stream");
                 break;
             }
-            Ok(Ok(len)) => print!("{}", String::from_utf8_lossy(&buf[..len])),
-            Ok(Err(e)) => {
+            Err(e) => {
                 eprintln!("could not read the echo: {e}");
                 break;
             }
-            Err(_) => eprintln!("no echo within {REPLY_WITHIN:?}"),
         }
         use std::io::Write as _;
         let _ = std::io::stdout().flush();
     }
     Ok(())
+}
+
+/// Read until a whole line is in hand. `None` is the peer finishing the stream.
+///
+/// **On a deadline, and the deadline is per read.** A peer that has gone away
+/// should not hold the prompt for ever; a peer that is slow should not be given
+/// up on because an earlier line was.
+async fn answer(
+    stream: &mut msquic_async::Stream,
+    buf: &mut [u8],
+    pending: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    loop {
+        if let Some(at) = pending.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = pending.drain(..=at).collect();
+            return Ok(Some(String::from_utf8_lossy(&line).into_owned()));
+        }
+        let read = tokio::time::timeout(REPLY_WITHIN, stream.read(buf)).await;
+        match read {
+            // Zero is the peer finishing the stream, which is the session being
+            // over rather than a quiet moment.
+            Ok(Ok(0)) => return Ok(None),
+            Ok(Ok(len)) => pending.extend_from_slice(&buf[..len]),
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("no echo within {REPLY_WITHIN:?}"),
+                ))
+            }
+        }
+    }
 }

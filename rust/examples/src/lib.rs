@@ -83,7 +83,7 @@ pub fn newest_per_endpoint(
         // not running -- and telling somebody to pair again sends them to an
         // operator for something they already have.
         [] => Err(format!(
-            "nothing reachable on {protocol}. Is the server running?              (A grant outlives the listener it was made against, so having              paired is not the same as having something to connect to.)"
+            "nothing reachable on {protocol}. Is the server running? A grant outlives the listener it was made against, so having paired is not the same as having something to connect to."
         )
         .into()),
         several => {
@@ -106,7 +106,7 @@ pub fn newest_per_endpoint(
 /// The same five seconds `portal-core` and `camera-core` wait: generous next to
 /// cancelled tasks dropping a connection, and short enough that Ctrl-C does not
 /// look ignored. Exceeding it costs a peer a timeout instead of a close.
-const DRAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+pub const DRAIN_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Wind msquic down and leave with `code`. **Never returns.**
 ///
