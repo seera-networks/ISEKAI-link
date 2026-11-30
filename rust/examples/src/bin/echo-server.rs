@@ -108,13 +108,15 @@ async fn main() -> Result<(), Failed> {
     }
     println!();
     println!("now run:");
+    // **No `--listener`**, which is the point of `listeners().reachable()`:
+    // the client asks what it may connect to and takes the only answer. The
+    // id is printed above for a person who wants to check it, not because
+    // the client has to be told.
     println!(
         "  cargo run -p isekai-examples --bin echo-client -- \\\n    \
-         --auth0-tokens … --key echo-client.pem --register \\\n    \
-         --listener {}{}",
-        session.listener_id,
+         --auth0-tokens … --key echo-client.pem --register{}",
         if args.pair {
-            " --pair <the code above>"
+            " \\\n    --pair <the code above>"
         } else {
             ""
         },
@@ -122,8 +124,13 @@ async fn main() -> Result<(), Failed> {
 
     // **The driver, taking the session by value.** `bind` needs it mutably and
     // nothing else may hold it, which is why everything that would act on a
-    // running listener goes through a command instead -- nothing here does, so
-    // the sender is dropped and the channel's type is inferred from this call.
+    // running listener goes through a command instead. Nothing here sends one
+    // -- but the sender is **held, not dropped**: `run`'s command arm is
+    // `None => break`, so letting it go ends the driver on its next pass,
+    // which withdraws the listener and exits the program seconds after it
+    // printed the pairing code. The underscore is to silence the warning, not
+    // an invitation to delete the binding. (Its type is inferred from the
+    // `run` call below, which is why `ListenerCommand` is not named here.)
     let (_commands, cmd_rx) = tokio::sync::mpsc::channel(1);
     let (events, mut reports) = tokio::sync::broadcast::channel(EVENT_BACKLOG);
     // Nameable because the facade re-exports it (§3.23): a token that only
@@ -138,7 +145,16 @@ async fn main() -> Result<(), Failed> {
         shutdown.clone(),
     ));
 
-    loop {
+    // **One future for the signal, polled across every pass.** Building
+    // `ctrl_c()` inside the loop registers a fresh receiver each time, and
+    // tokio's own documentation is clear that a signal sent before a receiver
+    // exists is not delivered to it -- so a Ctrl-C landing between two passes
+    // would be swallowed, and swallowed silently, because the first call has
+    // already replaced the default terminate action.
+    let interrupted = tokio::signal::ctrl_c();
+    tokio::pin!(interrupted);
+
+    let stopped = loop {
         tokio::select! {
             report_in = reports.recv() => match report_in {
                 Ok(event) => report(&event),
@@ -147,24 +163,45 @@ async fn main() -> Result<(), Failed> {
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     println!("({missed} events went by while this was printing)")
                 }
-                // The driver has stopped, so there is nothing left to print.
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                // **The driver stopped without being asked** -- an unreachable
+                // control plane outliving `UNREACHABLE_AFTER`, say. It has
+                // already said why through an event; what is left is not to
+                // exit as though this were a clean shutdown.
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break Stopped::Itself,
             },
             // **Withdrawn rather than left to lapse.** `run` closes the
             // session on its way out, and a listener nobody closed "keeps
             // appearing in every paired peer's list of what it can reach -- as
             // something that looks connectable and is not" until its TTL.
-            _ = tokio::signal::ctrl_c() => {
+            _ = &mut interrupted => {
                 println!();
                 println!("withdrawing the listener");
                 shutdown.cancel();
-                break;
+                break Stopped::AsAsked;
             }
         }
+    };
+
+    // Awaited, because the withdrawal happens in there -- and the result is
+    // read, because a panic inside the driver would otherwise be an exit of 0.
+    driving
+        .await
+        .map_err(|e| format!("the listener's driver did not finish: {e}"))?;
+    match stopped {
+        Stopped::AsAsked => Ok(()),
+        Stopped::Itself => {
+            Err("the listener's driver stopped on its own; see the events above".into())
+        }
     }
-    // Awaited, because the withdrawal happens in there.
-    let _ = driving.await;
-    Ok(())
+}
+
+/// Why the loop above ended, which is the difference between an exit of 0 and
+/// one a supervisor should restart.
+enum Stopped {
+    /// Ctrl-C.
+    AsAsked,
+    /// The driver gave up.
+    Itself,
 }
 
 /// Answer every datagram with itself.

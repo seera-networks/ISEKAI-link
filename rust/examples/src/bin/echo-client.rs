@@ -180,10 +180,11 @@ async fn echo_lines(session: &InitiatorSession, socket: &UdpSocket) -> Result<()
     // token says so; waiting on it beside the read is the difference between
     // "this line was lost" and "stop asking".
     //
-    // **Reached by method and never named.** `ended()` answers a
-    // `tokio_util::sync::CancellationToken`, which the facade does not
-    // re-export -- so a caller depending on `isekai-sdk` alone can await it,
-    // as here, but cannot put it in a struct.
+    // **Awaited here, and nameable now.** `ended()` answers a
+    // `CancellationToken`, which the facade re-exports -- so a caller that
+    // holds one (a reconnect loop watching a session, say) can give it a type.
+    // This only awaits it, which never needed the name; `echo-server` is the
+    // half that holds one.
     let ended = session.ended();
 
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();

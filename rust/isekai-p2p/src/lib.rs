@@ -52,11 +52,12 @@ pub use config::{
 // this type too -- and a caller of `isekai-sdk` needs it without naming
 // `isekai-p2p-core` (D2 = B).
 pub use isekai_p2p_core::bind::RelayError;
-// **What `InitiatorSession::ended` and `ListenerSession`'s driver both answer
-// with.** A caller could always await it -- a method needs no import -- but
-// could not *name* it, so it could not be held in a struct or passed on. Out
-// here for the same reason as the line above: the type appears in this crate's
-// answers, and `isekai-sdk` promises an app one dependency.
+// **In this crate's signatures both ways round**: `InitiatorSession::ended`
+// answers one, and `listener::run` *takes* one. A caller could always await
+// what it was handed -- a method needs no import -- but could not name it, so
+// it could not be held in a struct, and the driver could not be called at all
+// without building one. Out here for the same reason as the line above: a type
+// this crate's surface names, and `isekai-sdk` promises an app one dependency.
 pub use tokio_util::sync::CancellationToken;
 // **The failure of the first call every session makes**, so it is nameable
 // beside the call itself rather than two modules down.

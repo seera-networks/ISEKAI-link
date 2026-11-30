@@ -175,12 +175,16 @@ pub use isekai_p2p::relay_rtt::ProbeOptions;
 /// `isekai_p2p::listener::run` does, and renaming it would hide which function
 /// a reader is looking at.
 pub mod listener {
-    /// **One `anyhow::Result` is in reach of a caller here**, in
-    /// [`ListenerCommand`]'s reply channels — the single place this crate's
-    /// one-dependency promise does not hold, since constructing one takes
-    /// `anyhow`. Driving a listener does not: `run` needs a receiver, and
-    /// `tokio::sync::mpsc::channel(1)` infers its type from the call. Typing
-    /// those replies is a change for the layer below.
+    /// **`anyhow` is named in [`ListenerCommand`]'s reply channels**, and a
+    /// caller does not have to name it back: `oneshot::channel()` takes its
+    /// type from the field the sender moves into, and the error that comes
+    /// back is readable through `Display` or convertible into a `Box<dyn
+    /// Error>`. So the one-dependency promise holds — what does not hold is
+    /// that this crate's *surface* is all its own types, which is why typing
+    /// those replies is still worth doing in the layer below.
+    ///
+    /// Driving a listener needs none of it: `run` takes a receiver, and
+    /// `tokio::sync::mpsc::channel(1)` infers its type from the call.
     pub use isekai_p2p::listener::{run, ListenerCommand};
 }
 
