@@ -777,17 +777,32 @@ pub mod reading {
     /// guess [`Reading::gone_kinds`] warns against.
     pub const PEER_CONNECT: Reading = PLAIN;
 
-    /// [`super::ProxyClient::certificate_parameters`] and the issuing route
-    /// behind it — the relay certificate a listener presents.
+    /// [`super::ProxyClient::certificate_parameters`] —
+    /// `GET /v1/peer/certificate-parameters`.
     ///
-    /// **`PLAIN`, and the reading is only half of the story here.** What this
-    /// covers is reaching the route; `endpoint_cert::issue` wraps the two calls
-    /// and the CSR in `anyhow`, so a caller sees its words rather than an
-    /// [`Outcome`]. Typing that is worth doing and is not done -- it is 108
-    /// lines with retries and an attestation in the middle -- and this const
-    /// exists so the facade's `Sdk::certificate` can mint a token for the route
-    /// without misattributing the failure to another one.
-    pub const CERTIFICATE: Reading = PLAIN;
+    /// `PLAIN`, and the `404` is not even reached: the method answers `Ok(None)`
+    /// for `404` and `405` alike, because a proxy that does not know the route
+    /// is one that issues no certificates rather than one that lost something.
+    /// Nothing on this route can be *already gone* -- it asks what the
+    /// deployment is configured for.
+    pub const CERTIFICATE_PARAMETERS: Reading = PLAIN;
+
+    /// [`super::ProxyClient::issue_certificate`] — `POST /v1/peer/certificates`.
+    ///
+    /// **`certificate-unavailable` is a wait, and it is the only one.** The ACME
+    /// order behind it may still be running, so the same CSR asked again is the
+    /// right request. `certificate-rate-limited` is deliberately not here: it is
+    /// the Endpoint's issuance quota and "clears in days, not seconds" -- the
+    /// words [`Reading::retryable_kinds`] uses about this very route when it
+    /// explains why that field is an allowlist.
+    ///
+    /// `endpoint_cert::issue_with_retries` already spends three short waits on
+    /// `certificate-unavailable` before anything escapes, so a caller reading
+    /// `Busy` here is being told the order is still running after those.
+    pub const CERTIFICATE_ISSUE: Reading = Reading {
+        retryable_kinds: &["certificate-unavailable"],
+        ..PLAIN
+    };
 
     /// [`super::ProxyClient::create_peer_listener`] —
     /// `POST /v1/peer-listeners` (spec §8.3.1).

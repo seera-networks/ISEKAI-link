@@ -61,6 +61,7 @@ pub use isekai_p2p_core::bind::RelayError;
 pub use tokio_util::sync::CancellationToken;
 // **The failure of the first call every session makes**, so it is nameable
 // beside the call itself rather than two modules down.
+pub use endpoint_cert::CertificateError;
 pub use session::{LegRefusal, SessionError};
 pub use token::TokenError;
 

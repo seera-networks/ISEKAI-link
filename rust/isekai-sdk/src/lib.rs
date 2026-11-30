@@ -106,7 +106,7 @@ use isekai_p2p::agent::{MasqueH3Transport, ProxyClient};
 // [`TokenError::outcome`], which is the same `Outcome` vocabulary as the rest.
 // `RelayError` with them: it is what `SessionError::Relay` carries, and a
 // caller that reads the arm without it would be back to matching on words.
-pub use isekai_p2p::{LegRefusal, RelayError, SessionError, TokenError};
+pub use isekai_p2p::{CertificateError, LegRefusal, RelayError, SessionError, TokenError};
 // **The session is `isekai-p2p`'s type, not a wrapper** (D9 = A, §3.5 stage 2).
 // Wrapping it would mean keeping a second name in step with it for no gain —
 // what this crate adds is one way in, and the readers a session already has
@@ -772,58 +772,54 @@ impl Sdk {
     /// two things still makes two; what went away is a third credential and a
     /// second client beside this handle's.
     ///
-    /// **The one method here whose failures are not an [`SdkError`]**, and the
-    /// error type says so rather than pretending otherwise.
-    /// `isekai_p2p::endpoint_cert::issue` is 108 lines with retries, a CSR and
-    /// an attestation, all of it reported through `anyhow`; typing it is worth
-    /// doing in the layer below and is not done. The two alternatives were
-    /// worse: an `SdkError` variant carrying those words would promise a
-    /// [`Reading`] this cannot supply, and naming `anyhow::Result` would make
-    /// `anyhow` this crate's second dependency, where it has exactly one on
-    /// purpose. So the signature names only `std`, both layers' errors convert
-    /// into it, and when `issue` is typed this becomes `Result<_, SdkError>`
-    /// like everything else. [`listener::ListenerCommand`]'s reply channels are
-    /// the same hole seen from the other side.
+    /// **Failures are an [`SdkError`] like everywhere else**, as of §3.27.
+    /// This returned `Box<dyn Error + Send + Sync>` for one revision, because
+    /// `isekai_p2p::endpoint_cert::issue` reported 108 lines of retries, a CSR
+    /// and an attestation through `anyhow` — and an `SdkError` arm carrying
+    /// those words would have promised a [`Reading`] it could not supply.
+    /// `issue` answers with [`CertificateError`] now, so
+    /// [`SdkError::Certificate`] carries the arm and
+    /// [`SdkError::outcome`] reads it like the rest.
+    /// [`listener::ListenerCommand`]'s reply channels are the last of that hole.
     pub async fn certificate(
         &self,
         key_path: &std::path::Path,
-    ) -> Result<Option<quic::EndpointCert>, Box<dyn std::error::Error + Send + Sync>> {
+    ) -> Result<Option<quic::EndpointCert>, SdkError> {
         let key = isekai_p2p::endpoint_cert::load_or_generate_cert_key(key_path)?;
-        let (client, minted) = self.control(&reading::CERTIFICATE).await?;
+        let (client, minted) = self.control(&reading::CERTIFICATE_PARAMETERS).await?;
         let failed = match isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key).await {
             Ok(got) => return Ok(got),
             Err(failed) => failed,
         };
         // **[`Sdk::call`]'s two guards, applied by hand.** `call` takes a
-        // closure answering with a [`ProxyError`] and this one answers with
-        // `anyhow`, so the wrapper cannot be reused -- but what it guards
-        // against does not care: without `forget_if_spent` a handle whose
-        // *first* call was this one, made while the proxy was away, would keep
-        // a client tower's `Buffer` has already closed the queue on, and every
-        // clone with it, answering `Unreachable` for the life of the process.
-        // And without the retry a `401` on a cached token would fail a
-        // certificate renewal outright, on a credential the caller cannot
-        // re-mint.
+        // closure answering with a [`ProxyError`], and this one answers with a
+        // [`CertificateError`] over two routes -- but what the guards protect
+        // does not care. Without `forget_if_spent` a handle whose *first* call
+        // was this one, made while the proxy was away, would keep a client
+        // tower's `Buffer` has already closed the queue on, and every clone
+        // with it, answering `Unreachable` for the life of the process. Without
+        // the retry a `401` on a cached token would fail a renewal outright, on
+        // a credential the caller cannot re-mint.
         //
-        // The answer is in the chain rather than at the top: `issue` adds
-        // context, and `anyhow`'s own `downcast_ref` walks it.
-        let answered = failed.downcast_ref::<ProxyError>();
-        if let Some(answer) = answered {
-            self.forget_if_spent(answer);
-        }
-        if !(minted == Minted::No && answered.is_some_and(token_refused)) {
+        // **This used to downcast through an `anyhow` chain to find the
+        // answer.** The arm is the answer now, which is what typing `issue`
+        // bought (§3.27).
+        let CertificateError::Proxy { answer, .. } = &failed else {
+            return Err(failed.into());
+        };
+        self.forget_if_spent(answer);
+        if !(minted == Minted::No && token_refused(answer)) {
             return Err(failed.into());
         }
-        let (client, _) = self.control(&reading::CERTIFICATE).await?;
-        match isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key).await {
-            Ok(got) => Ok(got),
-            Err(again) => {
-                if let Some(answer) = again.downcast_ref::<ProxyError>() {
+        let (client, _) = self.control(&reading::CERTIFICATE_PARAMETERS).await?;
+        isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key)
+            .await
+            .map_err(|again| {
+                if let CertificateError::Proxy { answer, .. } = &again {
                     self.forget_if_spent(answer);
                 }
-                Err(again.into())
-            }
-        }
+                again.into()
+            })
     }
 
     /// Stand a listener up, so peers can reach this Endpoint (§3.5).
@@ -1226,6 +1222,13 @@ pub enum SdkError {
     /// `ListenerSession::bind` still answers `anyhow::Result`, so a listener's
     /// bind-leg failure does not arrive as that arm yet.
     Session(SessionError),
+    /// A relay certificate could not be issued.
+    ///
+    /// Read through [`CertificateError::outcome`]: its arms say whether the
+    /// proxy refused, whether what came back disagreed with what was asked
+    /// for, or whether this host could not do its half -- and the last of
+    /// those never reached the proxy at all.
+    Certificate(CertificateError),
     /// The call did not answer inside the deadline this handle applies.
     ///
     /// **Only [`Sdk::redeem`] produces this today**, because its deadline is the
@@ -1265,6 +1268,7 @@ impl SdkError {
         match self {
             SdkError::Token(error) => error.outcome(),
             SdkError::Session(error) => error.outcome(),
+            SdkError::Certificate(error) => error.outcome(),
             SdkError::Proxy { source, reading } => Outcome::of_proxy(source, reading),
             // **With the membership sentence, when there is one.** Identity
             // tells an expired guest membership from a revoked one and from a
@@ -1323,6 +1327,12 @@ impl From<TokenError> for SdkError {
     }
 }
 
+impl From<CertificateError> for SdkError {
+    fn from(error: CertificateError) -> Self {
+        SdkError::Certificate(error)
+    }
+}
+
 impl From<SessionError> for SdkError {
     fn from(error: SessionError) -> Self {
         SdkError::Session(error)
@@ -1334,6 +1344,7 @@ impl fmt::Display for SdkError {
         match self {
             SdkError::Token(error) => write!(f, "{error}"),
             SdkError::Session(error) => write!(f, "{error}"),
+            SdkError::Certificate(error) => write!(f, "{error}"),
             SdkError::Proxy { source, .. } => write!(f, "{source}"),
             SdkError::Identity { source, .. } => write!(f, "{source}"),
             // **The reason is printed here or nowhere.** This arm has no
@@ -1381,6 +1392,7 @@ impl std::error::Error for SdkError {
         match self {
             SdkError::Token(error) => error.source(),
             SdkError::Session(error) => error.source(),
+            SdkError::Certificate(error) => error.source(),
             SdkError::Proxy { source, .. } => source.source(),
             SdkError::Identity { source, .. } => source.source(),
             // **Nothing typed underneath.** The credential arm's reason is

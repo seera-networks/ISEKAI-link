@@ -3,8 +3,8 @@
 - status: 設計（§9 Q1 の答え）。**判断は 20 すべて決定済み**。
   **§7 の段は 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / 5b / 6a / 6b
   —— すべて実装済み**
-- version: 0.33
-- 対象: `aa68a9f`（`main`, v0.10.2）
+- version: 0.34
+- 対象: `fac774a`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
   - `docs/p2p_sdk_api_review.md` §9 — 決めるべき 7 問（Q1–Q7）
@@ -1501,6 +1501,51 @@ QUIC 組は `isekai-p2p` / `portal-core` / `msquic-async` を落とした）。
 「relay のまま・理由はどのログにも無い」になる。名前は下の層のままにした
 （`quic::keep_on_the_best_path`）—— `listener` module の理由と同じで、どの層の
 関数を見ているのか読者に数えさせないためである。
+
+### 3.27 証明書の型付け —— facade の最後の `anyhow`
+
+`endpoint_cert::issue` が `CertificateError` を返す。**§3.26 で残した借りの返済**で、
+効果は `Sdk::certificate` の署名に出る: `Box<dyn Error + Send + Sync>` から
+`Result<_, SdkError>` に戻り、他のすべてのルートと同じ読み（`outcome()`）になった。
+
+**腕は 3 つ、失敗の数は 8 つ。** 2 ルート、CSR、期限の整形、発行ルートの不在、
+返ってきたものについての 2 つの不一致、束の組み立て —— これを 8 腕にすると、
+呼び出し側が**実装の手順を読む**ことになる。`Outcome` の規則（「腕は行動で切る」）
+に従って 3 つにした:
+
+| 腕 | `Outcome` | 呼び出し側 |
+| --- | --- | --- |
+| `Proxy { answer, reading }` | `of_proxy` | ルートの読みどおり |
+| `Malformed { explain }` | `Malformed` | 両者の食い違い。**再試行は発行枠を 1 つ使う** |
+| `Local { step, explain }` | `Rejected` | 何も送られていない。直してもう一度 |
+
+**`Local` を `Rejected` にしたのは `RelayError::Local` からの意図的な逸脱である。**
+あちらは `Unreachable` に写し、その理由を「`Outcome` に『このホストが準備できな
+かった』腕が無く、作れば型の全読者に届く」と書き、「束縛されたポートは空くこと
+もあるので再試行は常に間違いではない」と続けている。ここにそれは当てはまらない
+—— parse できない鍵ファイルは 2 回目も parse できず、rcgen が拒んだ CSR は次も
+拒まれる。全部に当てはまるのは `Rejected` の定義そのもの（「要求は立たなかった。
+**状態は動いていない**ので、直して送り直せる」）で、直すのはこのホストである。
+`Unreachable` はそこから目を逸らさせる。
+
+**読みは 2 つに分けた**（`CERTIFICATE_PARAMETERS` / `CERTIFICATE_ISSUE`）。
+`certificate-unavailable` は ACME の注文が走っている最中という意味なので、発行
+ルートでは**どの status に載っていても待ち**である（`retryable_kinds` は status
+より先に見られる）。`certificate-rate-limited` は入れない —— 発行枠で、
+`Reading::retryable_kinds` 自身が「days, not seconds」と、まさにこのルートについて
+書いている。
+
+**今日の挙動は変わらない**（実際の答えは `503` で、どちらの読みでも `Busy`）。
+分けたのは規約に従ったからで、その規約の理由は `SessionError::Proxy` の
+`reading` が書いている: 「どちらも今は `PLAIN` で、それはこの間違いが**無料で、
+見えない**ときである」。テストは status を変えて規則が見える形で固定している。
+
+**facade が downcast を止めた。** §3.26 の `Sdk::certificate` は `call` の 2 つの
+guard（`forget_if_spent` と `401` の 1 回再試行）を当てるために、`anyhow` の
+チェーンを `downcast_ref::<ProxyError>()` で掘っていた。今は腕がその答えである。
+
+**残っているのは `ListenerCommand` の返信チャネルだけ**（`oneshot::Sender<anyhow::Result<..>>`）。
+facade の表面にある最後の `anyhow` で、`listener` module の doc がそう書いている。
 
 ## 4. 横断的な事項
 
