@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use isekai_p2p_core::bind::{open_connect_relay, ConnectRelay, RelayOptions};
-use isekai_p2p_core::observed::ObservedAddressWatch;
+use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
 use isekai_p2p_core::proxy::{
     Candidate, Grant, PeerConnection, ProxyClient, ProxyError, ReachableListener,
     RedeemedProvisioningKey, RedeemedTicket,
@@ -971,6 +971,65 @@ impl InitiatorSession {
     /// The connection id, to hand to the target so it can bind its relay leg.
     pub fn connection_id(&self) -> String {
         self.facts.borrow().connection.connection_id.clone()
+    }
+
+    /// Wait up to `within` for the relay leg to report where the proxy sees it,
+    /// for [`crate::transport::connect`]'s candidates.
+    ///
+    /// **An empty set means carry on relay-only.** A missing report costs a
+    /// direct path, not the session, so this gives up rather than blocking: the
+    /// traffic works over the relay either way, and a dial that waits for ever
+    /// on a leg that will never report is the worse failure. The report normally
+    /// lands within a round trip of the leg coming up, so this is for the race
+    /// and not for the usual case.
+    ///
+    /// **Why there is a wait at all, rather than a read.** A connection has to
+    /// be configured for a direct path *before* it starts, and the leg's
+    /// address arrives when the proxy answers it -- which may be after the
+    /// session is up and the application wants to dial. Reading
+    /// [`observed_address`](Self::observed_address) once and dialling with
+    /// whatever is there loses the candidate on a timing that nothing reports;
+    /// `portal-core` had this function privately for exactly that reason.
+    ///
+    /// `shutdown` ends the wait early: a session being torn down should not hold
+    /// a dial open for `within`.
+    pub async fn wait_for_observed(
+        &self,
+        within: Duration,
+        shutdown: &CancellationToken,
+    ) -> ObservedAddresses {
+        let mut watch = self.observed_address();
+        let held = watch.borrow_and_update().clone();
+        if !held.is_empty() {
+            return held;
+        }
+        let waited = tokio::time::timeout(within, async {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return ObservedAddresses::default(),
+                    changed = watch.changed() => {
+                        if changed.is_err() {
+                            return ObservedAddresses::default();
+                        }
+                        let held = watch.borrow_and_update().clone();
+                        if !held.is_empty() {
+                            return held;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        match waited {
+            Ok(addresses) => addresses,
+            Err(_) => {
+                tracing::warn!(
+                    "no observed address from the relay leg within {within:?}; \
+                     carrying on without a direct-path candidate",
+                );
+                ObservedAddresses::default()
+            }
+        }
     }
 
     /// How the proxy sees this session's relay connect leg — `None` until the

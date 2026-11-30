@@ -12,15 +12,16 @@
 //! **What makes a direct path possible is on this side too.** The client offers
 //! a candidate; this end advertises where its own relay leg is bound. One half
 //! alone is a session that stays relayed with nothing in either log to say why
-//! (`isekai_p2p::direct_path`). So both are here, and this is the half that is
+//! (`isekai_sdk::quic::advertise`). So both are here, and this is the half that is
 //! easy to leave out.
 //!
 //! **One registration for the listener and the leg.** msquic looks bindings up
 //! per registration, so a leg on one and the accepted connections on another
 //! can never share a binding -- `set_share_binding` finds nothing, the
 //! candidate never validates, and the direct path silently does not happen.
-//! `portal_core::transport::bind` makes the registration; the facade's
-//! `Listening::registration` is where the leg is told to use it.
+//! `isekai_sdk::quic::registration` makes it, `quic::bind` puts the listener on
+//! it, and `Listening::registration` is where the leg is told to use the same
+//! one.
 //!
 //! ## Running it
 //!
@@ -39,10 +40,9 @@
 
 use std::net::SocketAddr;
 
-use isekai_examples::{leave, say_why, sign_in, Common, Failed, DRAIN_WITHIN, MAX_LINE};
-use isekai_p2p::direct_path::{self, RelayLegs};
+use isekai_examples::{leave, say_why, sign_in, Common, Failed, ALPN, DRAIN_WITHIN, MAX_LINE};
+use isekai_sdk::quic::{self, Connection, RelayLegs};
 use isekai_sdk::{AcceptPolicy, CancellationToken, Sdk, SignalingEvent};
-use msquic_async::Connection;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 /// How many events to hold while this program is printing the last one.
@@ -118,16 +118,13 @@ async fn run() -> Result<(), Failed> {
     // neither side checking anything means any listener reaching the bridge
     // would be taken for this one.
     //
-    // **This costs an Identity round trip the facade would rather not spend.**
-    // `Listening::session` mints its own token on purpose (a listener's
-    // renewal starts by sleeping, so a cached token with a minute left would
-    // have it answering `401` for minutes), and the token needed here is a
-    // second one. `portal-core`'s `serve` issues one and uses it for both,
-    // which the facade deliberately does not offer.
-    let token = isekai_p2p::issue_endpoint_token(&cfg).await?.endpoint_token;
-    let proxy = isekai_p2p::proxy_client(&cfg, &token)?;
-    let cert_key = isekai_p2p::endpoint_cert::load_or_generate_cert_key(&args.cert_key)?;
-    let cert = isekai_p2p::endpoint_cert::issue(&proxy, &cfg.key, &cert_key).await?;
+    // **One call, and no token of its own.** This used to be four lines below
+    // the facade -- mint a token, build a proxy client, load the key, issue --
+    // and the token was a *second* one beside the listener's, because
+    // `Listening::session` mints its own on purpose. `Sdk::certificate` uses
+    // the handle's cached client, so the two share one credential.
+    let sdk = Sdk::open(cfg);
+    let cert = sdk.certificate(&args.cert_key).await?;
     if cert.is_none() {
         eprintln!("this proxy issues no relay certificate; a development one is presented");
     }
@@ -135,9 +132,8 @@ async fn run() -> Result<(), Failed> {
     // The QUIC listener the relay delivers to, and the registration its
     // accepted connections and the relay leg both have to be on.
     let bind: SocketAddr = "127.0.0.1:0".parse().expect("valid loopback addr");
-    let (reg, listener, quic_addr) = portal_core::transport::bind(None, bind, cert.as_ref())?;
+    let (reg, listener, quic_addr) = quic::bind(ALPN, None, bind, cert.as_ref())?;
 
-    let sdk = Sdk::open(cfg);
     let session = sdk
         .listen(quic_addr)
         .registration(reg.clone())
@@ -215,7 +211,7 @@ async fn run() -> Result<(), Failed> {
         .map_err(|e| format!("the listener's driver did not finish: {e}"))?;
 
     // **Drained and then forgotten, which is the documented answer and not a
-    // leak by accident.** `portal_core::transport::bind` made a registration of
+    // leak by accident.** `quic::bind` made a registration of
     // its own -- not the process-wide one `isekai_sdk::drain` handles -- and the
     // accept loop's `Listener` and every accepted connection are tracked
     // handles on it. Dropping the last `Arc` while one is live runs
@@ -230,7 +226,7 @@ async fn run() -> Result<(), Failed> {
     // here and says nothing.
     shutdown.cancel();
     let _ = tokio::time::timeout(DRAIN_WITHIN, accepting).await;
-    if !isekai_p2p::peer::drain_registration(&reg, DRAIN_WITHIN).await {
+    if !quic::drain_registration(&reg, DRAIN_WITHIN).await {
         eprintln!("msquic still had live handles after {DRAIN_WITHIN:?}");
     }
     std::mem::forget(reg);
@@ -243,11 +239,7 @@ async fn run() -> Result<(), Failed> {
 }
 
 /// Take QUIC connections off the listener and echo on each of their streams.
-async fn accept_echoes(
-    listener: msquic_async::Listener,
-    legs: RelayLegs,
-    shutdown: CancellationToken,
-) {
+async fn accept_echoes(listener: quic::Listener, legs: RelayLegs, shutdown: CancellationToken) {
     loop {
         let accepted = tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -269,7 +261,7 @@ async fn accept_echoes(
         // **This is the half a server forgets.** The client's candidate says
         // where *it* can be reached; until this end says where its leg is
         // bound, the peer has no address to probe towards.
-        direct_path::advertise(conn.clone(), legs.clone(), serving.clone());
+        quic::advertise(conn.clone(), legs.clone(), serving.clone());
         tokio::spawn(async move {
             let _ended = serving.clone().drop_guard();
             if let Err(e) = echo_streams(conn, serving).await {

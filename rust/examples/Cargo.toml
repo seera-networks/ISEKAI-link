@@ -30,16 +30,13 @@ tokio = { workspace = true }
 # where its logs go.
 tracing-subscriber = { workspace = true }
 
-# **The QUIC pair needs four more, and that is the finding** (§3.25). A direct
-# path cannot be driven from the facade today: the registration both ends share,
-# the candidate to offer, the QUIC that carries the echo and the loop that moves
-# traffic onto a validated path all live below or beside it. The UDP pair above
-# needs none of these -- which is why they are two pairs and not one.
+# **Both pairs, on one dependency.** The QUIC pair needed four more until the
+# §3.25 lift: `isekai-p2p` for the token and proxy client the certificate was
+# issued through and for `direct_path`'s two halves, `portal-core` for the QUIC
+# transport and `keep_on_the_best_path`, and `msquic-async` for the registration
+# and the streams. All five pieces are `isekai_sdk::quic` now, the certificate
+# is `Sdk::certificate`, and `portal-core` -- an application of this stack, not
+# a layer of it -- is out of the line entirely.
 #
-# `isekai-p2p` for the Endpoint Token and proxy client the relay certificate is
-# issued through, and for `direct_path`'s two halves; `portal-core` for the QUIC
-# transport, the certificate and `keep_on_the_best_path`; `msquic-async` for the
-# registration and the streams.
-isekai-p2p = { workspace = true }
-msquic-async = { workspace = true }
-portal-core = { path = "../portal-core" }
+# What is left above is what an application brings anyway: a runtime, an
+# argument parser, somewhere for its logs to go.

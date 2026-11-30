@@ -859,46 +859,18 @@ async fn open_the_peer_connection(
 
 /// Wait briefly for the relay leg's observed address.
 ///
-/// `None` means carry on relay-only: a missing report costs a direct path, not
-/// the forwarding, and blocking on it would be the wrong trade.
+/// **[`InitiatorSession::wait_for_observed`] now**, which is where this was: the
+/// §3.25 lift took it down so an application outside this repository could reach
+/// it, and what is left here is portal's answer to "how briefly"
+/// ([`OBSERVED_ADDRESS_WAIT`]). An empty set means carry on relay-only -- a
+/// missing report costs a direct path, not the forwarding.
 async fn wait_for_observed(
     session: &InitiatorSession,
     shutdown: &CancellationToken,
 ) -> isekai_p2p::agent::ObservedAddresses {
-    use isekai_p2p::agent::ObservedAddresses;
-
-    let mut watch = session.observed_address();
-    let held = watch.borrow_and_update().clone();
-    if !held.is_empty() {
-        return held;
-    }
-    let waited = tokio::time::timeout(OBSERVED_ADDRESS_WAIT, async {
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => return ObservedAddresses::default(),
-                changed = watch.changed() => {
-                    if changed.is_err() {
-                        return ObservedAddresses::default();
-                    }
-                    let held = watch.borrow_and_update().clone();
-                    if !held.is_empty() {
-                        return held;
-                    }
-                }
-            }
-        }
-    })
-    .await;
-    match waited {
-        Ok(addresses) => addresses,
-        Err(_) => {
-            tracing::warn!(
-                "no observed address from the relay leg within {OBSERVED_ADDRESS_WAIT:?}; \
-                 forwarding over the relay without a direct-path candidate",
-            );
-            ObservedAddresses::default()
-        }
-    }
+    session
+        .wait_for_observed(OBSERVED_ADDRESS_WAIT, shutdown)
+        .await
 }
 
 /// How long to wait for the relay leg's observed address before dialing without

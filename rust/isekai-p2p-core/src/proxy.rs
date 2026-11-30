@@ -777,6 +777,18 @@ pub mod reading {
     /// guess [`Reading::gone_kinds`] warns against.
     pub const PEER_CONNECT: Reading = PLAIN;
 
+    /// [`super::ProxyClient::certificate_parameters`] and the issuing route
+    /// behind it — the relay certificate a listener presents.
+    ///
+    /// **`PLAIN`, and the reading is only half of the story here.** What this
+    /// covers is reaching the route; `endpoint_cert::issue` wraps the two calls
+    /// and the CSR in `anyhow`, so a caller sees its words rather than an
+    /// [`Outcome`]. Typing that is worth doing and is not done -- it is 108
+    /// lines with retries and an attestation in the middle -- and this const
+    /// exists so the facade's `Sdk::certificate` can mint a token for the route
+    /// without misattributing the failure to another one.
+    pub const CERTIFICATE: Reading = PLAIN;
+
     /// [`super::ProxyClient::create_peer_listener`] —
     /// `POST /v1/peer-listeners` (spec §8.3.1).
     ///

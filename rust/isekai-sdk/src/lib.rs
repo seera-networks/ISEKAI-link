@@ -188,6 +188,69 @@ pub mod listener {
     pub use isekai_p2p::listener::{run, ListenerCommand};
 }
 
+/// An application's own QUIC, and keeping it on the best path.
+///
+/// **The five things a direct path needs, in one place** (§3.25). Writing the
+/// QUIC echo pair in `rust/examples` found that a direct path takes five
+/// pieces, that the facade offered one and a half of them, and that the rest
+/// was only reachable through `portal-core` -- which an application outside
+/// this repository has no business depending on:
+///
+/// | what it takes | here |
+/// | --- | --- |
+/// | one registration shared by the relay leg and the application's QUIC | [`quic::registration`] |
+/// | the leg's observed addresses, in hand **before** the dial | [`crate::InitiatorSession::wait_for_observed`] |
+/// | the application's QUIC, configured so a path can be added later | [`quic::bind`] and [`quic::connect`] |
+/// | the listener half, advertising where its leg is bound | [`quic::advertise`] |
+/// | something that moves the traffic once a path validates | [`quic::keep_on_the_best_path`] |
+///
+/// **Both ends or neither.** The initiator offers a candidate and the listener
+/// advertises its leg; one half alone leaves the session relayed with nothing
+/// in either log saying why. [`quic::advertise`] is the half that gets forgotten,
+/// because the end that notices is the other one.
+///
+/// **A module rather than flat names**, for the reason [`crate::listener`]
+/// gives: `isekai_sdk::quic::keep_on_the_best_path` reads the way
+/// `isekai_p2p::path::keep_on_the_best_path` does, and a reader looking at one
+/// of these functions should not have to work out which layer it came from.
+pub mod quic {
+    /// What the leg reports, and whether a direct path can be built from it.
+    ///
+    /// `SocketBinding::Unconnected` is the only mode one can: asking for an
+    /// unconnected binding is not getting one, and a report from a connected
+    /// socket is a true NAT mapping with no shared binding behind it.
+    pub use isekai_p2p::agent::{ObservedAddress, ObservedAddresses, SocketBinding};
+    /// The listener half of a direct path, and re-offering after a renumber.
+    ///
+    /// `advertise` tells one accepted connection where **its own** leg is
+    /// bound -- `RelayLegs::PerConnection` is how a listener serving several
+    /// peers says which leg each arrived on -- and `reoffer` puts a new
+    /// candidate on a running connection when this end's leg moves.
+    pub use isekai_p2p::direct_path::{advertise, reoffer, RelayLegs};
+    /// The certificate a listener presents, for [`bind`].
+    ///
+    /// [`crate::Sdk::certificate`] is where one comes from.
+    pub use isekai_p2p::endpoint_cert::EndpointCert;
+    /// Moving the traffic onto the best path, and reporting what it did.
+    ///
+    /// `LargestDatagram` is `None` for an application that sends no datagrams;
+    /// `portal_core::path` passes portal's own size.
+    pub use isekai_p2p::path::{keep_on_the_best_path, LargestDatagram, PathReports, PathSnapshot};
+    /// What a peer connection is, what pins it, and how to put it down.
+    ///
+    /// `drain_registration` is not optional: see [`registration`].
+    pub use isekai_p2p::peer::{
+        drain_registration, require_something_to_check, AttestedPeer, PeerSession,
+    };
+    /// The connection itself, and the types an application frames on top of it.
+    pub use isekai_p2p::transport::{
+        bind, connect, registration, ConnectOptions, Connection, Listener, Registration, Stream,
+        StreamType,
+    };
+    /// Where the relay leg is, as it moves -- [`keep_on_the_best_path`] takes it.
+    pub use isekai_p2p::RelayLegWatch;
+}
+
 /// How each route's answers are read.
 ///
 /// **Every reading a [`SdkError`] can carry is nameable from here.** The error
@@ -677,6 +740,50 @@ impl Sdk {
                 datapath_hook: None,
             },
         }
+    }
+
+    /// The relay certificate this Endpoint's listener presents, if the proxy
+    /// issues one.
+    ///
+    /// **A listener that presents nothing cannot be validated**, and then the
+    /// initiator has to dial with checking off -- which means any listener
+    /// reaching the relay bridge would be taken for this one. With a
+    /// certificate the initiator validates the name it dialled, which is what
+    /// `Connecting::verify` is for. `None` is a proxy with no
+    /// `--p2p-cert-domain`: there is nothing to ask for, [`quic::bind`] falls
+    /// back to a development certificate, and the pair has to arrange its own
+    /// pinning.
+    ///
+    /// `key_path` is where the certificate's **own** key lives -- not this
+    /// Endpoint's signing key -- generated on first use and read after that. It
+    /// is a separate key because it is a separate lifetime: the certificate is
+    /// reissued without the Endpoint's identity changing.
+    ///
+    /// **This spends no token of its own.** The sequence it replaces -- mint a
+    /// token, build a proxy client, issue -- is what the QUIC example had to
+    /// write, and the token was a second one beside the listener's. This uses
+    /// the handle's cached client, so standing a listener up and getting its
+    /// certificate is one credential between them.
+    ///
+    /// **The one method here whose failures are not an [`SdkError`]**, and the
+    /// error type says so rather than pretending otherwise.
+    /// `isekai_p2p::endpoint_cert::issue` is 108 lines with retries, a CSR and
+    /// an attestation, all of it reported through `anyhow`; typing it is worth
+    /// doing in the layer below and is not done. The two alternatives were
+    /// worse: an `SdkError` variant carrying those words would promise a
+    /// [`Reading`] this cannot supply, and naming `anyhow::Result` would make
+    /// `anyhow` this crate's second dependency, where it has exactly one on
+    /// purpose. So the signature names only `std`, both layers' errors convert
+    /// into it, and when `issue` is typed this becomes `Result<_, SdkError>`
+    /// like everything else. [`listener::ListenerCommand`]'s reply channels are
+    /// the same hole seen from the other side.
+    pub async fn certificate(
+        &self,
+        key_path: &std::path::Path,
+    ) -> Result<Option<quic::EndpointCert>, Box<dyn std::error::Error + Send + Sync>> {
+        let key = isekai_p2p::endpoint_cert::load_or_generate_cert_key(key_path)?;
+        let (client, _) = self.control(&reading::CERTIFICATE).await?;
+        Ok(isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key).await?)
     }
 
     /// Stand a listener up, so peers can reach this Endpoint (§3.5).

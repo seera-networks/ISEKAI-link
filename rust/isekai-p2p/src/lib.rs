@@ -114,10 +114,12 @@ pub use listener::{
 // resolved in *this* scope, so every `[`dial`]` in it would break.
 pub mod direct_path;
 pub mod endpoint_cert;
+pub mod path;
 pub mod peer;
 pub mod relay_family;
 /// Measuring the relays so a near one is chosen (`relay_proximity_plan.md`).
 pub mod relay_rtt;
+pub mod transport;
 
 /// `Debug` that leaves secrets out; for the FFI crates, which reach
 /// `isekai-p2p-core` only through this one.

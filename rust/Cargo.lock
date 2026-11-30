@@ -3023,10 +3023,7 @@ name = "isekai-examples"
 version = "0.10.2"
 dependencies = [
  "argh",
- "isekai-p2p",
  "isekai-sdk",
- "msquic-async",
- "portal-core",
  "tokio",
  "tracing-subscriber",
 ]
@@ -3066,6 +3063,7 @@ dependencies = [
  "argh",
  "axum",
  "base64",
+ "isekai-link-utils",
  "isekai-p2p-core",
  "msquic-async",
  "openssl",

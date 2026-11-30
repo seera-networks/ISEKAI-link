@@ -17,6 +17,17 @@ path = "src/bin/isekai-agent.rs"
 # the relay legs, so — unlike `isekai-agent` — there is no msquic-free build.
 [dependencies]
 isekai-p2p-core = { workspace = true, features = ["msquic"] }
+# **For `transport::bind`'s listener**, which is the §3.25 lift's one new edge.
+# The wrapper used to sit in `portal-core` and in `camera-core`, each needing
+# this crate and `isekai-p2p` at once -- and the note beside it said it would
+# stay with each caller "until something above them wants it too". The facade
+# is that third caller, so it moved down here, where both already reach.
+#
+# No cycle: this crate is a leaf of the workspace's own graph (its internal
+# dependencies are `channel-masque`, `h3-util` and `isekai-p2p-core`, all below
+# this one). It costs four crates in the closure -- itself, `tempfile` and the
+# two `rustix` carries -- because the rest was already shared.
+isekai-link-utils = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

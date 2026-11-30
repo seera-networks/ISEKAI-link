@@ -1,10 +1,10 @@
 # SDK の設計 — 7 群から面を決める
 
-- status: 設計（§9 Q1 の答え）。**判断は 19 すべて決定済み**。
+- status: 設計（§9 Q1 の答え）。**判断は 20 すべて決定済み**。
   **§7 の段は 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / 5b / 6a / 6b
   —— すべて実装済み**
-- version: 0.32
-- 対象: `1d63993`（`main`, v0.10.2）
+- version: 0.33
+- 対象: `aa68a9f`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
   - `docs/p2p_sdk_api_review.md` §9 — 決めるべき 7 問（Q1–Q7）
@@ -1443,8 +1443,64 @@ framing はアプリのもの）の帰結であると同時に、**その先に�
 **facade だけで書けるようにするなら**、`portal-core` の汎用部分
 （`transport::{bind,connect}` と `path`）を `isekai-p2p` へ持ち上げ、
 `new_registration` / `ObservedAddresses` / `direct_path` と一緒に出すことに
-なる。portal の本番経路（`portal-client` / `portal-server` / FFI）に触る
-変更なので、**別件**として残す。
+なる。→ **§3.26 でそうした。** この節の表はもう歴史である。
+
+### 3.26 §3.25 の持ち上げ —— direct path を facade だけで駆動する
+
+§3.25 の表の 5 行すべてを `isekai_sdk::quic` に出した。**サンプルの依存が
+`isekai-sdk` 1 本になった**ことが、そのまま検証である（`rust/examples` の
+QUIC 組は `isekai-p2p` / `portal-core` / `msquic-async` を落とした）。
+
+**どこへ降ろすか（D20）。** `portal-core` の `transport` と `path` を
+`isekai-p2p` へ移した。`path` は portal 固有の参照が 1 つ（datagram の最大長）
+だけで、あとは完全に汎用だった。`transport` の `bind` は
+`isekai-link-utils::make_msquic_async_listener_with` を要し、その隣のコメントは
+**「両方のクレートが要るので各呼び出し側に置いておく —— その上の何かが欲しがる
+までは」**と書いていた。facade がその 3 番目の呼び出し側で、しかも
+`portal-core` には手が届かない。だから `isekai-p2p` が `isekai-link-utils` に
+依存する（循環しない。あのクレートはワークスペース内部の葉である）。
+
+**閉包の増分は 4 クレート**（`isekai-link-utils` 自身、`tempfile`、それが連れる
+`rustix` と `linux-raw-sys`）。残りは既に共有されていた。測ってから決めた。
+
+**portal の呼び出し側は 1 文字も変えていない。** `portal_core::{transport,path}`
+は **shim** として残り、`PORTAL_ALPN` と portal の datagram 最大長を渡す。
+これが「本番経路に触る」という §3.25 の懸念への答えである —— 触るのは置き場所
+だけで、呼び出し側ではない。
+
+| §3.25 の表 | 出した先 |
+| --- | --- |
+| 共有 registration | `quic::registration()`（`camera_core::new_registration` と同じもの） |
+| dial 前の候補 | `InitiatorSession::wait_for_observed(within, shutdown)` —— `portal-core` が private に持っていたものを降ろした |
+| アプリの QUIC | `quic::{bind, connect}`（**ALPN は引数**。アプリのものだから） |
+| 再提示／広告 | `quic::{reoffer, advertise, RelayLegs}` |
+| 経路を移すループ | `quic::keep_on_the_best_path`（**datagram の最大長は引数**） |
+
+**アプリ固有だったものは引数になった、2 つとも。** ALPN と datagram の最大長で、
+どちらも「下の層が知らないこと」である。`LargestDatagram` の `None` は
+「このアプリは datagram を送らない」で、そのとき `DatagramStateChanged` は
+**何も言わない** —— 送らないアプリに「ピアが datagram を拒否した」と `warn`
+するのは、ログが読まれなくなる作り方である。
+
+**証明書は 6 つ目の穴だった。** `quic::bind` は `Option<&EndpointCert>` を取る
+——つまり §3.2 の規則で名前が要る—— のに、facade からは**手に入らなかった**。
+サンプルは Endpoint トークンを**2 本目**発行して proxy client を組み、
+`endpoint_cert::issue` を自分で呼んでいた。`Sdk::certificate(key_path)` にした
+ので、ハンドルのキャッシュ済みクライアントを使い、**資格情報は 1 つ**になる。
+
+**その 1 つだけ `SdkError` を返さない。** `endpoint_cert::issue` は 108 行で、
+再試行と CSR と attestation を `anyhow` で報告する。選べたのは 3 つで、残りの 2
+つの方が悪い: `SdkError` の腕にその文字列を載せると、供給できない `Reading` を
+約束することになる。`anyhow::Result` と書くと、**依存を 1 本に保っている
+`isekai-sdk` の 2 本目**が `anyhow` になる。だから署名は `std` だけを名乗り
+（`Box<dyn Error + Send + Sync>`）、下の層で `issue` が型付けされたら
+`Result<_, SdkError>` になる。`ListenerCommand` の返信チャネルと同じ穴を
+反対側から見たものである。
+
+**`quic` という 1 つの module**（D19 = B の形）。5 つは一緒に使われ、1 つ欠けると
+「relay のまま・理由はどのログにも無い」になる。名前は下の層のままにした
+（`quic::keep_on_the_best_path`）—— `listener` module の理由と同じで、どの層の
+関数を見ているのか読者に数えさせないためである。
 
 ## 4. 横断的な事項
 
@@ -1588,6 +1644,7 @@ A。2 本は**別のアプリの都合**（frame sink があるかどうか、�
 | D17 | ポート面を facade に載せるか | セッションで止める / SDK が framing を採用 / 別クレート | **A** セッションで止める | facade は protocol を約束しない。`connect()` は `InitiatorSession` を返し、ポートは各アプリのもの |
 | D19 | §3.23 の穴をどう閉じるか | 出さない（アプリが下の層を見る）/ 群と module で出す / facade 独自の型で包む | **B** 群と module で出す | 「アプリの依存は 1 本」（D2 = B）が穴の分だけ嘘になる。包む案は、facade がセッション型をそのまま手渡す設計と噛み合わない（§3.24） |
 | D18 | 段 6 を 1 回で出すか | 一括 / `on_state` を先に出し path・rtt を後に | **B** 2 回に割る | `on_state` は FFI の背景タスクが既に知っていて 4 秒ポーリングを捨てられる。`on_path` / `on_rtt` の出所（`portal_core::path`）には送り先が無く、作る作業である（§4.2 / §3.21） |
+| D20 | 汎用の `transport` / `path` をどこに置くか | `portal-core` に残す（facade が複製する）/ `isekai-p2p` へ降ろす / facade に持ち上げる | **B** `isekai-p2p` へ降ろす | `bind` の隣のコメントが「その上の何かが欲しがるまで各呼び出し側に置く」と予告していた。facade はその 3 番目の呼び出し側で、`portal-core` には手が届かない。`isekai-p2p` が `isekai-link-utils` に依存する（閉包 +4、実測）。portal の呼び出し側は shim で無変更（§3.26） |
 | D16 | 制御プレーン呼び出しの締め切り | 掛けない（利用者が包む）/ 3 つ目の既定値を足す / 呼び出しごとに引数 | **A** 掛けない | 面は締め切りを持たない。逃げ道（`tokio::time::timeout`）を文書化し、3 つ目を足す余地は `#[non_exhaustive]` が残す |
 
 **決定 A。** `Deadlines` の 2 つは「引き換え」と「接続」で、**どちらも計測された

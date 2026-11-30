@@ -22,6 +22,20 @@ pub type Failed = Box<dyn std::error::Error + Send + Sync>;
 /// echo has anything to do with portals.
 pub const PROTOCOL: &str = "isekai-portal-v1";
 
+/// The ALPN the QUIC pair speaks, which is **not** [`PROTOCOL`].
+///
+/// Two different agreements, and conflating them is easy because portal's
+/// happen to be the same string. [`PROTOCOL`] is what the *proxy* enforces: a
+/// token narrowed to one protocol reaches no listener on another, so it has to
+/// be a protocol the deployment is configured for. This is what the two QUIC
+/// ends agree between themselves, inside the tunnel, where the proxy has no
+/// say -- so an application picks its own, and only the other end has to know
+/// it.
+///
+/// `isekai_sdk::quic::{bind, connect}` take it as an argument for that reason;
+/// `portal_core::transport` passes `PORTAL_ALPN` and `camera-core` its own.
+pub const ALPN: &str = "isekai-echo-v1";
+
 /// What [`sign_in`] needs, gathered from whichever binary is asking.
 ///
 /// **Not an `argh::FromArgs`, and it was one for a revision.** `argh` has no
@@ -93,7 +107,12 @@ pub fn say_why() {
 /// the mover says about which path it is judging. At plain `info` a run can
 /// still stay on the relay and not say why, which is the one outcome these
 /// examples exist to explain.
-pub const WHAT_TO_SAY: &str = "info,isekai_p2p::direct_path=debug,portal_core::path=debug";
+///
+/// **Target names are module paths, so a module that moves breaks this
+/// silently.** The mover was `portal_core::path` until the §3.25 lift and this
+/// still said so for a commit: the filter parses, the run is quieter, and
+/// nothing reports a directive that matches nothing.
+pub const WHAT_TO_SAY: &str = "info,isekai_p2p::direct_path=debug,isekai_p2p::path=debug";
 
 /// The listener to reach, out of everything this Endpoint may connect to.
 ///

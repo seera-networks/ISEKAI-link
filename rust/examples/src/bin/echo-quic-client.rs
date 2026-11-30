@@ -27,7 +27,7 @@
 //!    bindings up per registration, so two registrations mean the candidate
 //!    never validates and the direct path silently does not happen.
 //! 3. **Something that moves the traffic** once a path validates:
-//!    `portal_core::path::keep_on_the_best_path`, which also reports what it
+//!    `isekai_sdk::quic::keep_on_the_best_path`, which also reports what it
 //!    did — the `route:` lines above.
 //!
 //! The server has a fourth: it advertises where *its* leg is bound. One half
@@ -49,25 +49,27 @@
 //! The note there says the LAN case is not covered from this side today, which
 //! is what a same-host run of this example demonstrates.
 //!
-//! ## What this needed from below the facade
+//! ## One dependency, as of the §3.25 lift
 //!
-//! Of those four, the facade offers one and a half: `Connecting::registration`
-//! takes the registration, and the session reports the observed address. The
-//! rest — making a registration, the QUIC itself, `direct_path`'s two halves
-//! and the mover — is reached below it. `docs/p2p_sdk_design.md` §3.25 lists
-//! what a facade-only version would need.
+//! This used to need four crates for those three things, and that was the
+//! finding: the facade offered one and a half of them, and the rest was in
+//! `portal-core` -- which is an application of this stack, not a layer of it.
+//! All of it is `isekai_sdk::quic` now (`docs/p2p_sdk_design.md` §3.25), so
+//! this file and the UDP one next to it depend on the same single crate. What
+//! moved is only where the code lives: `portal_core::transport` and
+//! `portal_core::path` are shims over it, and portal's own call sites did not
+//! change.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use isekai_examples::{
-    leave, newest_per_endpoint, say_why, sign_in, Common, Failed, DRAIN_WITHIN, MAX_LINE, PROTOCOL,
+    leave, newest_per_endpoint, say_why, sign_in, Common, Failed, ALPN, DRAIN_WITHIN, MAX_LINE,
+    PROTOCOL,
 };
-use isekai_p2p::agent::ObservedAddresses;
-use isekai_p2p::direct_path;
-use isekai_p2p::peer::{require_something_to_check, AttestedPeer};
-use isekai_sdk::{CancellationToken, InitiatorSession, Redeemed, Sdk};
-use portal_core::path::{PathReports, PathSnapshot};
+use isekai_sdk::quic::{
+    self, require_something_to_check, AttestedPeer, ObservedAddresses, PathReports, PathSnapshot,
+};
+use isekai_sdk::{CancellationToken, Redeemed, Sdk};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
 /// How long to wait for the relay leg to report where it is reachable.
@@ -177,9 +179,7 @@ async fn run() -> Result<(), Failed> {
     // below is dialled on the same one -- msquic looks bindings up per
     // registration, so this is what lets the direct path be opened from the
     // leg's own binding.
-    let reg = Arc::new(msquic_async::Registration::new(
-        &msquic_async::msquic::RegistrationConfig::default(),
-    )?);
+    let reg = quic::registration()?;
 
     let shutdown = CancellationToken::new();
     let session = sdk
@@ -196,7 +196,7 @@ async fn run() -> Result<(), Failed> {
         println!("staying on the relay: no candidate is offered, so no direct path is probed");
         ObservedAddresses::default()
     } else {
-        let seen = observed(&session, &shutdown).await;
+        let seen = session.wait_for_observed(OBSERVED_WITHIN, &shutdown).await;
         // **Said when it works, not only when it does not.** The first version
         // printed a line for the empty answer and nothing for a good one, so a
         // session that stayed relayed gave no clue whether this half had done
@@ -231,11 +231,12 @@ async fn run() -> Result<(), Failed> {
     // for this peer.
     require_something_to_check(verify, pin.is_some())?;
 
-    let peer = portal_core::transport::connect(
+    let peer = quic::connect(
+        ALPN,
         Some(reg),
         &host,
         session.local_addr().port(),
-        portal_core::transport::ConnectOptions {
+        quic::ConnectOptions {
             verify,
             pin,
             candidates: candidates.clone(),
@@ -253,7 +254,7 @@ async fn run() -> Result<(), Failed> {
     // this end's moves: a renewed lease, a different network. Without this the
     // session drops to the relay at the first such change and stays there.
     if !candidates.is_empty() {
-        direct_path::reoffer(
+        quic::reoffer(
             conn.clone(),
             session.observed_address(),
             &candidates,
@@ -266,7 +267,7 @@ async fn run() -> Result<(), Failed> {
     // of whatever is carrying them.
     let (routes, routes_rx) = tokio::sync::watch::channel(PathSnapshot::default());
     let (rtt, rtt_rx) = tokio::sync::watch::channel(None);
-    tokio::spawn(portal_core::path::keep_on_the_best_path(
+    tokio::spawn(quic::keep_on_the_best_path(
         conn.clone(),
         shutdown.clone(),
         session.relay_leg(),
@@ -274,6 +275,10 @@ async fn run() -> Result<(), Failed> {
             paths: Some(routes),
             rtt: Some(rtt),
         },
+        // **No datagrams here, so there is no size to check against.** An
+        // application that sends them passes its own largest, header included;
+        // `portal_core::path` passes portal's.
+        None,
     ));
     tokio::spawn(say_the_route(routes_rx, rtt_rx, args.relay_only));
 
@@ -331,39 +336,6 @@ fn describe(seen: &ObservedAddresses) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Wait briefly for the relay leg's observed address.
-async fn observed(session: &InitiatorSession, shutdown: &CancellationToken) -> ObservedAddresses {
-    let mut watch = session.observed_address();
-    let held = watch.borrow_and_update().clone();
-    if !held.is_empty() {
-        return held;
-    }
-    let waited = tokio::time::timeout(OBSERVED_WITHIN, async {
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => return ObservedAddresses::default(),
-                changed = watch.changed() => {
-                    if changed.is_err() {
-                        return ObservedAddresses::default();
-                    }
-                    let seen = watch.borrow_and_update().clone();
-                    if !seen.is_empty() {
-                        return seen;
-                    }
-                }
-            }
-        }
-    })
-    .await;
-    match waited {
-        Ok(seen) if !seen.is_empty() => seen,
-        _ => {
-            println!("the leg reported no address in {OBSERVED_WITHIN:?}; staying on the relay");
-            ObservedAddresses::default()
-        }
-    }
 }
 
 /// Print the route whenever it changes, and the round trip with it.
@@ -446,11 +418,11 @@ async fn say_the_route(
 }
 
 /// Send each line on one bidirectional stream and print what comes back.
-async fn echo_lines(conn: &msquic_async::Connection) -> Result<(), Failed> {
+async fn echo_lines(conn: &quic::Connection) -> Result<(), Failed> {
     // **One stream for the session, not one per line.** A stream is ordered and
     // retransmitted, so the answers come back in the order the lines went.
     let mut stream = conn
-        .open_outbound_stream(msquic_async::StreamType::Bidirectional, false)
+        .open_outbound_stream(quic::StreamType::Bidirectional, false)
         .await?;
 
     let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
@@ -492,7 +464,7 @@ async fn echo_lines(conn: &msquic_async::Connection) -> Result<(), Failed> {
 /// should not hold the prompt for ever; a peer that is slow should not be given
 /// up on because an earlier line was.
 async fn answer(
-    stream: &mut msquic_async::Stream,
+    stream: &mut quic::Stream,
     buf: &mut [u8],
     pending: &mut Vec<u8>,
 ) -> std::io::Result<Option<String>> {
