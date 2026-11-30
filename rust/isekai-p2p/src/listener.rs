@@ -27,6 +27,7 @@ use isekai_p2p_core::bind::{
 };
 use isekai_p2p_core::endpoint::EndpointKey;
 use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
+use isekai_p2p_core::proxy::reading;
 use isekai_p2p_core::proxy::{
     Capability, ConnectionStateFilter, Grant, ListenerEvent, PairingCode, PeerConnection,
     ProxyClient,
@@ -517,12 +518,14 @@ impl ListenerSession {
         &self,
         allowed_endpoint: &str,
         ttl: Option<u64>,
-    ) -> anyhow::Result<Capability> {
-        let cap = self
-            .proxy
+    ) -> Result<Capability, SessionError> {
+        self.proxy
             .issue_capability(&self.listener_id, allowed_endpoint, &self.protocol, ttl)
-            .await?;
-        Ok(cap)
+            .await
+            .map_err(|answer| SessionError::Proxy {
+                answer,
+                reading: &reading::CAPABILITY_ISSUE,
+            })
     }
 
     /// Attach a relay bind leg for `connection_id` (the id the initiator's
@@ -726,19 +729,37 @@ impl ListenerSession {
     /// there is only ever one, because the owner is showing it on one screen.
     /// What it hands out is access to this Endpoint, not to this listener, so
     /// it keeps working across a restart that replaces the listener.
-    pub async fn show_pairing_code(&self, ttl: Option<u64>) -> anyhow::Result<PairingCode> {
-        Ok(self.proxy.create_pairing_code(&self.protocol, ttl).await?)
+    pub async fn show_pairing_code(&self, ttl: Option<u64>) -> Result<PairingCode, SessionError> {
+        self.proxy
+            .create_pairing_code(&self.protocol, ttl)
+            .await
+            .map_err(|answer| SessionError::Proxy {
+                answer,
+                reading: &reading::PAIRING_CREATE,
+            })
     }
 
     /// Who is currently allowed to connect to this Endpoint (spec §8.8.2).
-    pub async fn list_grants(&self) -> anyhow::Result<Vec<Grant>> {
-        Ok(self.proxy.list_grants().await?)
+    pub async fn list_grants(&self) -> Result<Vec<Grant>, SessionError> {
+        self.proxy
+            .list_grants()
+            .await
+            .map_err(|answer| SessionError::Proxy {
+                answer,
+                reading: &reading::GRANT_LIST,
+            })
     }
 
     /// Withdraw a grant (spec §8.8.3). Takes effect on that peer's next
     /// connect; anything already established stays up.
-    pub async fn revoke_grant(&self, grant_id: &str) -> anyhow::Result<()> {
-        Ok(self.proxy.revoke_grant(grant_id).await?)
+    pub async fn revoke_grant(&self, grant_id: &str) -> Result<(), SessionError> {
+        self.proxy
+            .revoke_grant(grant_id)
+            .await
+            .map_err(|answer| SessionError::Proxy {
+                answer,
+                reading: &reading::GRANT_REVOKE,
+            })
     }
 
     /// Look for connections waiting on this listener and bind one, once.
@@ -1198,12 +1219,24 @@ const UNREACHABLE_AFTER: Duration = Duration::from_secs(300);
 /// Every one of these is a method on the session. The channel exists because
 /// [`run`] owns it exclusively -- `bind` takes `&mut` -- so anything else that
 /// wants to act on the session has to ask.
+///
+/// **The replies are [`SessionError`], as of §3.28.** They were
+/// `anyhow::Result` for every revision until then, which was the last place
+/// `isekai-sdk` named a type that is not from this stack -- its `listener`
+/// module's own documentation said so while re-exporting these. One type for
+/// all five, because every one of them is a control-plane call on a session and
+/// `SessionError::Proxy` carries the answer with the reading of the route it
+/// came from; `outcome()` then says what to do about it.
+///
+/// **A reply channel is still the one place a failure can be dropped.** `run`
+/// uses `let _ = reply.send(..)` throughout: a caller that stopped waiting is
+/// not an error, and nothing else can be done with the answer.
 pub enum ListenerCommand {
     /// Mint a capability for the initiator's Endpoint ID; replies with the token.
     IssueCapability {
         allowed_endpoint: String,
         ttl: Option<u64>,
-        reply: oneshot::Sender<anyhow::Result<String>>,
+        reply: oneshot::Sender<Result<String, SessionError>>,
     },
     /// Attach the relay bind leg for the initiator's connection id.
     ///
@@ -1211,21 +1244,21 @@ pub enum ListenerCommand {
     /// what the proxy says is waiting, without anyone carrying an id across.
     Bind {
         connection_id: String,
-        reply: oneshot::Sender<anyhow::Result<()>>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
     },
     /// Mint a pairing code to display. Replaces whatever code this listener had.
     ShowPairingCode {
         ttl: Option<u64>,
-        reply: oneshot::Sender<anyhow::Result<PairingCode>>,
+        reply: oneshot::Sender<Result<PairingCode, SessionError>>,
     },
     /// Who is currently allowed to connect.
     ListGrants {
-        reply: oneshot::Sender<anyhow::Result<Vec<Grant>>>,
+        reply: oneshot::Sender<Result<Vec<Grant>, SessionError>>,
     },
     /// Withdraw one. Takes effect on that peer's next connect.
     RevokeGrant {
         grant_id: String,
-        reply: oneshot::Sender<anyhow::Result<()>>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
     },
 }
 /// Has the control plane been unreachable long enough to stop?
@@ -1454,6 +1487,15 @@ pub async fn run(
                     // the registered relay, which the data path then refuses
                     // for naming another relay — the exact confusion this
                     // change exists to remove, reintroduced by a `.ok()`.
+                    // **Both failures are the same shape now**, which is what
+                    // let the channel be typed (§3.28). The objection written
+                    // here before -- that widening it "would mean a type that
+                    // says one of two unrelated things" -- was about carrying a
+                    // `ProxyError` from one arm and a `SessionError` from the
+                    // other. They are both `SessionError::Proxy` with the
+                    // reading of the route they came from, and a `404` on the
+                    // read is `Vanished` rather than something to retry, which
+                    // the words alone never said.
                     let result = match session.proxy.get_connection(&connection_id).await {
                         Ok(c) => {
                             session
@@ -1464,18 +1506,11 @@ pub async fn run(
                                     c.relay.as_ref().and_then(|r| r.family.as_deref()),
                                 )
                                 .await
-                                // **The type stops at this channel.** The
-                                // command's reply carries the other arm's
-                                // failure too -- reading a connection, which
-                                // is a `ProxyError` -- so widening it would
-                                // mean a type that says "one of two
-                                // unrelated things" for a caller that logs
-                                // the words either way.
-                                .map_err(anyhow::Error::from)
                         }
-                        Err(e) => Err(anyhow::anyhow!(
-                            "could not read {connection_id} to find its relay: {e}"
-                        )),
+                        Err(answer) => Err(SessionError::Proxy {
+                            answer,
+                            reading: &reading::CONNECTION_READ,
+                        }),
                     };
                     let _ = reply.send(result);
                 }

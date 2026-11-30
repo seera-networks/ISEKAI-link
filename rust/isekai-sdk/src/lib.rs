@@ -175,15 +175,21 @@ pub use isekai_p2p::relay_rtt::ProbeOptions;
 /// `isekai_p2p::listener::run` does, and renaming it would hide which function
 /// a reader is looking at.
 pub mod listener {
-    /// **`anyhow` is named in [`ListenerCommand`]'s reply channels**, and a
-    /// caller does not have to name it back: `oneshot::channel()` takes its
-    /// type from the field the sender moves into, and the error that comes
-    /// back is readable through `Display` or convertible into a `Box<dyn
-    /// Error>`. So the one-dependency promise holds — what does not hold is
-    /// that this crate's *surface* is all its own types, which is why typing
-    /// those replies is still worth doing in the layer below.
+    /// **The replies are [`SessionError`] now** (§3.28), so this crate's
+    /// surface is all types from this stack. They were `anyhow::Result` for
+    /// every revision until then — the last place the promise held only in the
+    /// weak form, that a caller "does not have to name it back" because
+    /// `oneshot::channel()` infers its type and the error is readable through
+    /// `Display`.
     ///
-    /// Driving a listener needs none of it: `run` takes a receiver, and
+    /// One type for all five commands, because each is a control-plane call on
+    /// a session: `SessionError::Proxy` carries the proxy's answer with the
+    /// reading of the route it came from, and
+    /// [`outcome()`](SessionError::outcome) says what to do about it. A
+    /// `DELETE` of a grant that is already gone reads as `AlreadyGone` rather
+    /// than as a failure, which the words alone never said.
+    ///
+    /// Driving a listener needs none of this: `run` takes a receiver, and
     /// `tokio::sync::mpsc::channel(1)` infers its type from the call.
     pub use isekai_p2p::listener::{run, ListenerCommand};
 }
@@ -1218,9 +1224,14 @@ pub enum SdkError {
     /// Read through [`SessionError::outcome`]: its arms say whether the control
     /// plane refused, whether the answer was unusable, or whether the relay leg
     /// did not stand up — three things a caller does different things about.
-    /// `Malformed` is the initiating side's alone, and so is `Relay` for now:
-    /// `ListenerSession::bind` still answers `anyhow::Result`, so a listener's
-    /// bind-leg failure does not arrive as that arm yet.
+    /// `Malformed` is the initiating side's alone, and so is `Relay` **as it
+    /// reaches this arm**: a listener's leg is bound by
+    /// [`listener::run`](listener::run), which answers the command that asked
+    /// rather than this handle, so a bind-leg failure arrives as a
+    /// [`SessionError`] on that reply channel and never through here. The
+    /// reason used to be that `ListenerSession::bind` answered
+    /// `anyhow::Result`; it has not since the relay-leg typing, and the reply
+    /// channels carry the same type now (§3.28).
     Session(SessionError),
     /// A relay certificate could not be issued.
     ///

@@ -142,7 +142,7 @@ impl Control {
             })
             .await
             .map_err(|_| anyhow::anyhow!("server stopped"))?;
-        rx.await?
+        Ok(rx.await??)
     }
 
     async fn pair(&self) -> anyhow::Result<String> {
@@ -151,7 +151,7 @@ impl Control {
             .send(ServerCommand::ShowPairingCode { ttl: None, reply })
             .await
             .map_err(|_| anyhow::anyhow!("server stopped"))?;
-        rx.await?.map(|code| code.code)
+        Ok(rx.await??.code)
     }
 
     async fn bind(&self, connection_id: &str) -> anyhow::Result<()> {
@@ -163,7 +163,7 @@ impl Control {
             })
             .await
             .map_err(|_| anyhow::anyhow!("server stopped"))?;
-        rx.await?
+        Ok(rx.await??)
     }
 }
 

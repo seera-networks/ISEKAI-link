@@ -17,7 +17,16 @@ use isekai_p2p_core::bind::RelayError;
 use isekai_p2p_core::outcome::{Outcome, Reading};
 use isekai_p2p_core::proxy::ProxyError;
 
-/// Why a session did not come up.
+/// Why a session did not come up, **or why a call on a running one did not
+/// answer**.
+///
+/// The second half is as of §3.28, which typed [`crate::listener::run`]'s reply
+/// channels: minting a capability, showing a pairing code, listing and revoking
+/// grants, and binding a leg by id are all control-plane calls on a session, and
+/// they all fail the way `Proxy` describes. Widening this rather than adding a
+/// type kept one answer for five commands, which is what a caller reading
+/// replies off a channel wants — and the arms that cannot happen for a given
+/// call are the ordinary cost of a per-type error rather than a per-call one.
 ///
 /// **Read it with [`SessionError::outcome`]** rather than by matching the arms:
 /// the arms say where it failed and the [`Outcome`] says what the caller can do

@@ -328,13 +328,14 @@ async fn collect_paths(
 
 async fn command<T>(
     commands: &mpsc::Sender<ServerCommand>,
-    make: impl FnOnce(oneshot::Sender<anyhow::Result<T>>) -> ServerCommand,
+    make: impl FnOnce(oneshot::Sender<Result<T, isekai_p2p::SessionError>>) -> ServerCommand,
 ) -> anyhow::Result<T> {
     let (reply, rx) = oneshot::channel();
     commands
         .send(make(reply))
         .await
         .map_err(|_| anyhow::anyhow!("P2P server command channel closed"))?;
-    rx.await
-        .map_err(|_| anyhow::anyhow!("P2P server dropped the reply"))?
+    Ok(rx
+        .await
+        .map_err(|_| anyhow::anyhow!("P2P server dropped the reply"))??)
 }

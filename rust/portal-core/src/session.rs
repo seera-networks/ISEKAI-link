@@ -118,9 +118,9 @@ impl ServerHandle {
             })
             .await
             .map_err(|_| anyhow::anyhow!("the listener session has stopped"))?;
-        answer
+        Ok(answer
             .await
-            .map_err(|_| anyhow::anyhow!("the listener session dropped the request"))?
+            .map_err(|_| anyhow::anyhow!("the listener session dropped the request"))??)
     }
 
     /// Stop, withdraw the Peer Listener, and wait for msquic.
