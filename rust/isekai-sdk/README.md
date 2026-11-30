@@ -1,0 +1,258 @@
+# isekai-sdk
+
+One dependency for an application that wants two of its own devices to talk to
+each other, wherever they are.
+
+```toml
+[dependencies]
+isekai-sdk = { path = "../isekai-sdk" }   # or a git/registry reference
+tokio = { version = "1", features = ["full"] }
+```
+
+`tokio` is yours either way — this crate brings no runtime of its own, and it is
+the only Isekai Link crate you depend on. Everything below it (`isekai-p2p`,
+`isekai-p2p-core`, the MASQUE transport, msquic) is reached through here.
+
+## What it does, and where it stops
+
+It gets you a **session**: a relayed path between two Endpoints that the control
+plane has agreed may talk, with a local UDP address at each end.
+
+```
+  initiator                                      listener
+  your app ──▶ 127.0.0.1:p ══ relay ══ 127.0.0.1:q ──▶ your app
+               │                       │
+               │                       └── you bind this and pass it to
+               │                           `listen(..)`; the relay delivers here
+               └── `session.local_addr()` tells you this one
+```
+
+What goes over it is yours. The SDK promises no protocol, no framing and no
+request/response shape — if you want QUIC on top, open it yourself on the
+address you were given. That is a deliberate line (`docs/p2p_sdk_design.md`
+D17): the moment this crate picked a framing it would be wrong for the next
+application.
+
+## Signing in
+
+An `Sdk` handle is a configuration plus a cached control-plane client. The
+configuration names the two services, the credential, the protocol the two ends
+agree on, and this device's signing key.
+
+```rust
+use std::path::Path;
+
+use isekai_sdk::{
+    Auth0Config, Auth0TokenSource, Credential, P2pConfig, RefreshingAuth0Token, Sdk,
+};
+
+// `portal-client --login --organization org_…` writes this file once.
+let tokens = RefreshingAuth0Token::load(Path::new("auth0-tokens.json"))?;
+let source = RefreshingAuth0Token::new(
+    Auth0Config::default(),
+    tokens,
+    Some("auth0-tokens.json".into()),  // write refreshes back
+);
+
+let sdk = Sdk::open(P2pConfig {
+    identity_url: "https://identity.example".to_owned(),
+    proxy_url: "https://proxy.example".to_owned(),
+    identity_http3: false,
+    credential: Credential::auth0(
+        Auth0TokenSource::auth0_token(source.as_ref()).await?,
+        Some(source.clone()),
+        true,  // register this Endpoint if it is new
+    ),
+    protocol: "isekai-portal-v1".to_owned(),
+    device_name: Some("my-app".to_owned()),
+    key: isekai_sdk::load_or_generate_key(Path::new("endpoint-key.pem"))?,
+    token_ttl: None,
+    // Everything this account is entitled to. A narrowing is for when a stolen
+    // token should not open the rest of a person's access.
+    narrowing: Default::default(),
+});
+```
+
+`P2pConfig` has no `Default`, on purpose: every field here is a decision, and
+the shortest way to write it should not be the one that picks for you.
+
+**Both ends must agree on `protocol`.** A token narrowed to one protocol reaches
+no listener on another, so it has to be one the deployment is configured for.
+
+## Serving: stand a listener up and drive it
+
+```rust
+use isekai_sdk::{listener, AcceptPolicy, CancellationToken, SignalingEvent};
+
+// Whatever serves your traffic, bound locally. The relay delivers here.
+let serving = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+let session = sdk.listen(serving.local_addr()?).session().await?;
+println!("endpoint {} listener {}", session.endpoint_id, session.listener_id);
+
+// `run` is the driver: it polls for waiting peers, binds their relay legs,
+// backs off, and renews the leases. Do not assemble those by hand -- the
+// renewal is the only thing keeping a served peer's lease from lapsing.
+let (commands, command_rx) = tokio::sync::mpsc::channel(1);
+let (events, mut watching) = tokio::sync::broadcast::channel(64);
+let shutdown = CancellationToken::new();
+let driving = tokio::spawn(listener::run(
+    session,
+    command_rx,
+    AcceptPolicy::Auto,
+    events,
+    shutdown.clone(),
+));
+
+while let Ok(event) = watching.recv().await {
+    if let SignalingEvent::Bound { connection_id, .. } = event {
+        println!("a peer is through: {connection_id}");
+    }
+}
+```
+
+`AcceptPolicy` is `Auto`, `AutoNotify` or `Manual` — whether a waiting peer is
+bound for you, bound and announced, or left for you to decide about.
+
+`run` takes the session **by value**, because binding needs it mutably and
+nothing else may hold it. So anything you want from the session, ask for before
+handing it over — or afterwards through `commands`, which is what it is for:
+`ListenerCommand::{IssueCapability, ShowPairingCode, ListGrants, RevokeGrant,
+Bind}`, each carrying a reply channel.
+
+## Connecting
+
+Two ways to find the other end. If the two Endpoints are already paired, list
+what this one may reach:
+
+```rust
+let reachable = sdk.listeners().reachable().await?;
+let listener = reachable.first().expect("something to connect to");
+let session = sdk.connect(&listener.listener_id).session().await?;
+
+println!("local address {}", session.local_addr());  // send your traffic here
+```
+
+If they are not paired yet, the serving end shows a code and this end redeems
+it:
+
+```rust
+// On the listener, before `run` takes the session:
+let code = session.show_pairing_code(None).await?;
+println!("pairing code: {} (until {})", code.code, code.expires_at);
+
+// On the initiator — one door for every kind of secret a person can paste:
+match sdk.redeem(&pasted, Some("my-app")).await? {
+    isekai_sdk::Redeemed::Paired(grant) => {
+        println!("paired with {}", grant.owner_endpoint)
+    }
+    isekai_sdk::Redeemed::Ticket(ticket) => { /* listeners are named in it */ }
+    isekai_sdk::Redeemed::ProvisioningKey(_) => { /* this one enrols a device */ }
+    _ => {}  // the enum is `#[non_exhaustive]`
+}
+```
+
+An `Endpoint` ID is a public identifier; a pairing code and a ticket are
+secrets. Nothing here logs them.
+
+## Reading failures
+
+Every call answers `Result<_, SdkError>`, and the arms say *where* it failed.
+What to do about it is one call away:
+
+```rust
+use isekai_sdk::Outcome;
+
+match sdk.listeners().reachable().await {
+    Ok(listeners) => { /* … */ }
+    Err(e) => match e.outcome() {
+        Outcome::Busy { after, .. } => { /* come back, after `after` if given */ }
+        Outcome::Reauthenticate { .. } => { /* get another credential */ }
+        Outcome::Refused { explain } => eprintln!("not allowed: {explain}"),
+        other => eprintln!("{other}"),
+    },
+}
+```
+
+`outcome()` is the one to branch on. The arms are cut by **what the caller can
+do**, not by failure kind — several of the protocol's answers deliberately
+collapse unknown, expired and revoked into one reply so that holding a
+credential tells an attacker nothing, and a caller that branches on those has
+rebuilt the oracle that uniformity exists to deny.
+
+## Leaving
+
+A process that has carried traffic cannot simply return from `main`: dropping
+the msquic registration calls `RegistrationClose`, which blocks
+uninterruptibly. Drain first.
+
+```rust
+session.close().await;                   // or cancel the listener's shutdown token
+isekai_sdk::drain(std::time::Duration::from_secs(2)).await;
+```
+
+## Beyond the relay
+
+A session is relayed. To let the traffic leave the relay for a direct path
+between the two devices, the `quic` module holds the five pieces that takes —
+one shared registration, the leg's observed addresses offered as candidates
+*before* the dial, your QUIC, the listener's advertisement, and the loop that
+moves the traffic once a path validates.
+
+```rust
+use isekai_sdk::quic;
+
+let reg = quic::registration()?;
+let session = sdk.connect(&listener_id).registration(reg.clone()).session().await?;
+let candidates = session.wait_for_observed(Duration::from_secs(3), &shutdown).await;
+let peer = quic::connect(MY_ALPN, Some(reg), &host, port,
+    quic::ConnectOptions { verify, pin, candidates }, &shutdown).await?;
+tokio::spawn(quic::keep_on_the_best_path(
+    peer.connection().clone(), shutdown.clone(), session.relay_leg(),
+    quic::PathReports::default(), None,
+));
+```
+
+**Both ends or neither**: the initiator offers a candidate and the listener
+advertises where its leg is bound (`quic::advertise`). One half alone leaves the
+session relayed with nothing in either log to say why.
+
+Two devices behind the same NAT — the same machine above all — stay on the relay
+whatever you do, because the only address either end advertises is the one the
+relay observes, and most NATs do not hairpin. See
+[#407](https://github.com/seera-networks/ISEKAI-link/issues/407).
+
+## The snippets on this page compile
+
+`tests/readme_snippets.rs` holds every block above, so a signature that changes
+breaks the test rather than the page. Worth saying because the first draft of
+this file had five errors in its code -- a `&str` where a `&Path` was wanted,
+twice; a `..Default::default()` on a struct with no `Default`; an
+`AcceptPolicy` variant that does not exist; and a `match` missing the arm a
+`#[non_exhaustive]` enum requires -- and compiling them is what found all five.
+
+## Working examples
+
+`rust/examples` has four runnable programs, and they are the honest version of
+this page:
+
+| | |
+| --- | --- |
+| `echo-server` / `echo-client` | a UDP echo over a session — this crate and nothing else |
+| `echo-quic-server` / `echo-quic-client` | the same over QUIC, moving onto a direct path and printing which route it is on |
+
+```sh
+cargo run -p isekai-examples --bin echo-server -- --auth0-tokens auth0-tokens.json --pair
+```
+
+Both pairs install a `tracing` subscriber, and that matters: this stack explains
+itself through the log. A session that stays on the relay says why there.
+
+## Rough edges
+
+- Five items still answer `anyhow::Result` rather than this crate's own error
+  type: `quic::{registration, bind, connect}` and
+  `ListenerSession::{poll_signaling, subscribe}`. An application using them
+  needs `anyhow` in its manifest. Everything else on the surface is typed
+  (`docs/p2p_sdk_design.md` §3.28).
+- No `1.0` is promised. The crate carries its own version precisely because the
+  crates behind it do not promise semver, and the surface is not settled.

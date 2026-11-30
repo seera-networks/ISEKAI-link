@@ -9,6 +9,8 @@ name = "isekai-sdk"
 # and the surface is not settled — no `1.0` is promised until it is.
 version = "0.1.0"
 edition = "2021"
+# The crate's front page, and `tests/readme_snippets.rs` keeps its code compiling.
+readme = "README.md"
 
 [lib]
 name = "isekai_sdk"
