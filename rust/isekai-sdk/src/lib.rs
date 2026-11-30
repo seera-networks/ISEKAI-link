@@ -175,19 +175,30 @@ pub use isekai_p2p::relay_rtt::ProbeOptions;
 /// `isekai_p2p::listener::run` does, and renaming it would hide which function
 /// a reader is looking at.
 pub mod listener {
-    /// **The replies are [`SessionError`] now** (§3.28), so this crate's
-    /// surface is all types from this stack. They were `anyhow::Result` for
-    /// every revision until then — the last place the promise held only in the
-    /// weak form, that a caller "does not have to name it back" because
-    /// `oneshot::channel()` infers its type and the error is readable through
+    /// **The replies are [`crate::SessionError`] now** (§3.28). They were
+    /// `anyhow::Result` for every revision until then, which is why the
+    /// paragraph here used to say a caller "does not have to name it back" --
+    /// `oneshot::channel()` infers its type and the error reads through
     /// `Display`.
     ///
     /// One type for all five commands, because each is a control-plane call on
     /// a session: `SessionError::Proxy` carries the proxy's answer with the
     /// reading of the route it came from, and
-    /// [`outcome()`](SessionError::outcome) says what to do about it. A
+    /// [`outcome()`](crate::SessionError::outcome) says what to do about it. A
     /// `DELETE` of a grant that is already gone reads as `AlreadyGone` rather
     /// than as a failure, which the words alone never said.
+    ///
+    /// **This is not the whole surface typed, and a first draft of it claimed
+    /// otherwise.** Five public items still answer `anyhow::Result`:
+    /// [`crate::quic::registration`], [`crate::quic::bind`],
+    /// [`crate::quic::connect`], [`crate::ListenerSession::poll_signaling`] and
+    /// [`crate::ListenerSession::subscribe`] -- the first three being §3.26's
+    /// lift and
+    /// the last two the pieces `run` is assembled from. An application using
+    /// them holds an error it cannot name, so `anyhow` is still in its
+    /// manifest. The claim was made from the rendered docs, where **rustdoc
+    /// prints `anyhow::Result<T>` as `Result<T>`** and keeps the crate only in
+    /// the link, so searching the declarations for the word found nothing.
     ///
     /// Driving a listener needs none of this: `run` takes a receiver, and
     /// `tokio::sync::mpsc::channel(1)` infers its type from the call.
@@ -1226,7 +1237,7 @@ pub enum SdkError {
     /// did not stand up — three things a caller does different things about.
     /// `Malformed` is the initiating side's alone, and so is `Relay` **as it
     /// reaches this arm**: a listener's leg is bound by
-    /// [`listener::run`](listener::run), which answers the command that asked
+    /// [`listener::run`], which answers the command that asked
     /// rather than this handle, so a bind-leg failure arrives as a
     /// [`SessionError`] on that reply channel and never through here. The
     /// reason used to be that `ListenerSession::bind` answered

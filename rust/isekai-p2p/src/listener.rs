@@ -27,9 +27,8 @@ use isekai_p2p_core::bind::{
 };
 use isekai_p2p_core::endpoint::EndpointKey;
 use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
-use isekai_p2p_core::proxy::reading;
 use isekai_p2p_core::proxy::{
-    Capability, ConnectionStateFilter, Grant, ListenerEvent, PairingCode, PeerConnection,
+    reading, Capability, ConnectionStateFilter, Grant, ListenerEvent, PairingCode, PeerConnection,
     ProxyClient,
 };
 use isekai_p2p_core::transport::MasqueH3Transport;
@@ -522,10 +521,7 @@ impl ListenerSession {
         self.proxy
             .issue_capability(&self.listener_id, allowed_endpoint, &self.protocol, ttl)
             .await
-            .map_err(|answer| SessionError::Proxy {
-                answer,
-                reading: &reading::CAPABILITY_ISSUE,
-            })
+            .map_err(|answer| SessionError::proxy(answer, &reading::CAPABILITY_ISSUE))
     }
 
     /// Attach a relay bind leg for `connection_id` (the id the initiator's
@@ -733,10 +729,7 @@ impl ListenerSession {
         self.proxy
             .create_pairing_code(&self.protocol, ttl)
             .await
-            .map_err(|answer| SessionError::Proxy {
-                answer,
-                reading: &reading::PAIRING_CREATE,
-            })
+            .map_err(|answer| SessionError::proxy(answer, &reading::PAIRING_CREATE))
     }
 
     /// Who is currently allowed to connect to this Endpoint (spec §8.8.2).
@@ -744,10 +737,7 @@ impl ListenerSession {
         self.proxy
             .list_grants()
             .await
-            .map_err(|answer| SessionError::Proxy {
-                answer,
-                reading: &reading::GRANT_LIST,
-            })
+            .map_err(|answer| SessionError::proxy(answer, &reading::GRANT_LIST))
     }
 
     /// Withdraw a grant (spec §8.8.3). Takes effect on that peer's next
@@ -756,10 +746,7 @@ impl ListenerSession {
         self.proxy
             .revoke_grant(grant_id)
             .await
-            .map_err(|answer| SessionError::Proxy {
-                answer,
-                reading: &reading::GRANT_REVOKE,
-            })
+            .map_err(|answer| SessionError::proxy(answer, &reading::GRANT_REVOKE))
     }
 
     /// Look for connections waiting on this listener and bind one, once.
@@ -1507,10 +1494,22 @@ pub async fn run(
                                 )
                                 .await
                         }
-                        Err(answer) => Err(SessionError::Proxy {
-                            answer,
-                            reading: &reading::CONNECTION_READ,
-                        }),
+                        Err(answer) => {
+                            // **The id and the step, said here.** The typed
+                            // reply carries neither -- `SessionError::Proxy`
+                            // prints the proxy's answer and nothing else -- so
+                            // without this line an operator gets "bind failed:
+                            // proxy returned status 404" with no id and no
+                            // sign that the *read* failed rather than the leg.
+                            // Under `Manual`, where the id crossed from
+                            // somewhere else and several binds may be in
+                            // flight, that is the whole diagnosis.
+                            tracing::warn!(
+                                %connection_id,
+                                "could not read the connection to find its relay: {answer}",
+                            );
+                            Err(SessionError::proxy(answer, &reading::CONNECTION_READ))
+                        }
                     };
                     let _ = reply.send(result);
                 }

@@ -1547,10 +1547,17 @@ guard（`forget_if_spent` と `401` の 1 回再試行）を当てるために�
 **残っているのは `ListenerCommand` の返信チャネルだけ**（`oneshot::Sender<anyhow::Result<..>>`）。
 facade の表面にある最後の `anyhow` で、`listener` module の doc がそう書いている。
 
-### 3.28 返信チャネルの型付け —— facade の表面が全部自前の型になった
+### 3.28 返信チャネルの型付け —— 面の最後の 5 つはまだ残っている
 
-`ListenerCommand` の 5 つの返信チャネルが `SessionError` を運ぶ。**D15 = B の
-適用がこれで完結する**: `isekai-sdk` の表面に、このスタック外の型は無くなった。
+`ListenerCommand` の 5 つの返信チャネルが `SessionError` を運ぶ。
+
+**最初の草稿は「これで facade の面から `anyhow` が消えた」と書いた。嘘である。**
+`quic::{registration, bind, connect}`（§3.26 の持ち上げ）と
+`ListenerSession::{poll_signaling, subscribe}`（`run` の部品）が `anyhow::Result`
+を返したままで、これらを使うアプリの manifest には `anyhow` が残る。
+**rustdoc は `anyhow::Result<T>` を `Result<T>` と描画し**、crate 名をリンクの中
+だけに置く —— 生成した doc の宣言ブロックを「anyhow」で検索して 0 件だったのを
+根拠にしたのが誤りだった。レビューが 5 つを名指しして見つけた。
 
 **約束の弱い形が残っていた。** facade の `listener` module の doc はこう書いて
 いた —— 「`anyhow` は `ListenerCommand` の返信チャネルに現れるが、呼び出し側は
@@ -1578,15 +1585,21 @@ facade の表面にある最後の `anyhow` で、`listener` module の doc が�
 もので、connect ルートが再利用していると仮定するのは `gone_kinds` が警告する
 推測だ」と書いている。同じ推測はしない。
 
-`CONNECTION_READ` だけ `not_found: Vanished` にした。根拠は `Outcome::Vanished`
-自身の記述（このルートの `404 connection-not-found` を名指ししている）で、
-**`GRANT_REVOKE` とは逆向きの判断**である: あちらは slug で読む（bare `404` は
-base path の誤りでもあり、まだ立っている grant を台帳から落とすと権限が残る）。
-こちらの代価は逆で、誰も待っていない接続に再試行を掛けることになる。
+`CONNECTION_READ` も `PLAIN` である。**最初は `not_found: Vanished` にし、それは
+間違いだった**: `Outcome::Vanished` がこのルートの `404 connection-not-found` を
+名指ししているのは本当だが、status で読むと**本文の無い `404`**（中間装置のページ、
+base path の誤り、ルートを持たないプロキシ）も同じ答えになる —— `GRANT_REVOKE`
+が slug で読む理由としてまさにそれを挙げている。`proxy_url` を間違えたリスナーが
+全ての bind を「接続はもう無い」と報告し、`Outcome::Vanished` の契約に従う
+呼び出し側はそれを忘れていき、設定ミスを指すものは何も残らない。slug で読む
+手は `Reading` に無い（`gone_kinds` は `AlreadyGone` になる）ので、
+`vanished_kinds` を足すか `PLAIN` のままにするかで、**まだ誰も分岐していない
+1 ルートのために型を広げない**方を選んだ。テストは逆向きに固定している。
 
-**残っている `anyhow` はどこか。** `isekai-p2p` の内部にはまだある
-（`certificate_request`、`bundle`、`dev_cert` —— いずれも rcgen の失敗で、
-外部呼び出し側が 5〜8 ある）。facade の**面**には無い。
+**残っている `anyhow` はどこか。** facade の面に 5 つ（上記）。`isekai-p2p` の
+内部にも（`certificate_request`、`bundle`、`dev_cert` —— いずれも rcgen の失敗で、
+外部呼び出し側が 5〜8 ある）。**D15 = B の適用は完結していない** —— 完結したのは
+返信チャネルで、次は `quic` の 3 つと `poll_signaling` / `subscribe` である。
 
 ## 4. 横断的な事項
 
