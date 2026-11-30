@@ -1,0 +1,161 @@
+//! The other end: read lines from standard input, send each to the echo server
+//! through Isekai Link, print what comes back. On `isekai-sdk` alone.
+//!
+//! ```text
+//!   stdin ──→ this process ──→ UDP to session.local_addr()
+//!                                      │
+//!                              the relay carries it
+//!                                      ↓
+//!                              echo-server's --forward-to
+//! ```
+//!
+//! **`local_addr()` is the whole seam.** The facade stops at a session (D17 =
+//! A): what it hands back is a local UDP address, and traffic sent there
+//! reaches the peer. There is no framing, no stream and no reliability in it --
+//! which is why this example is an echo and not a file transfer. A datagram
+//! can be dropped, and the only thing below that notices is the deadline on
+//! the read.
+//!
+//! ## Running it
+//!
+//! ```sh
+//! portal-client --login --organization org_…   # once
+//!
+//! cargo run -p isekai-examples --bin echo-client -- \
+//!     --auth0-tokens portal-client-auth0.json --key echo-client.pem --register \
+//!     --listener lsn_… --pair ABCD-1234
+//! ```
+//!
+//! `--pair` is needed once: it redeems the code the server printed and leaves a
+//! standing Grant. After that, `--listener` alone is enough.
+//!
+//! ```sh
+//! $ echo hello | cargo run -p isekai-examples --bin echo-client -- …
+//! hello
+//! ```
+
+use std::time::Duration;
+
+use isekai_examples::{sign_in, Common, Failed};
+use isekai_sdk::{Redeemed, Sdk};
+use tokio::io::AsyncBufReadExt as _;
+
+/// How long to wait for an echo before saying so and reading the next line.
+///
+/// **A deadline, because UDP has no retransmit.** Nothing between here and the
+/// server will send a lost datagram again, so a reply that never arrives has
+/// to end the wait rather than the session: the next line may well get
+/// through. A real protocol over this seam brings its own reliability -- QUIC,
+/// in the apps this stack was built for.
+const REPLY_WITHIN: Duration = Duration::from_secs(5);
+
+/// Echo lines off a peer over Isekai Link.
+#[derive(argh::FromArgs)]
+struct Args {
+    #[argh(option, default = "String::from(\"https://link.isekai.tools:6443\")")]
+    /// the control plane
+    proxy_url: String,
+    #[argh(
+        option,
+        default = "String::from(\"https://identity.isekai.tools:9443\")"
+    )]
+    /// where Endpoint Tokens come from
+    identity_url: String,
+    /// the Auth0 token store written by `portal-client --login`
+    #[argh(option)]
+    auth0_tokens: std::path::PathBuf,
+    /// this Endpoint's signing key, generated on first use
+    #[argh(option, default = "std::path::PathBuf::from(\"echo-client.pem\")")]
+    key: std::path::PathBuf,
+    /// register the Endpoint before issuing a token (first run with a new key)
+    #[argh(switch)]
+    register: bool,
+    /// the listener to reach, as echo-server printed it
+    #[argh(option)]
+    listener: String,
+    /// a pairing code from the server, to be let in (needed once)
+    #[argh(option)]
+    pair: Option<String>,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Failed> {
+    let args: Args = argh::from_env();
+    let common = Common {
+        proxy_url: args.proxy_url,
+        identity_url: args.identity_url,
+        auth0_tokens: args.auth0_tokens,
+        key: args.key,
+        register: args.register,
+    };
+    let sdk = Sdk::open(sign_in(&common, "echo-client").await?);
+
+    // **Once, because what it leaves is standing.** Redeeming a code produces a
+    // Grant, and the Grant is what every later run connects on -- which is why
+    // this is a flag rather than something the program does every time. (The
+    // code itself is minted per Endpoint and protocol, and issuing a new one
+    // invalidates the last; whether a redemption also consumes it is the
+    // proxy's business and not something this example relies on.)
+    if let Some(code) = &args.pair {
+        match sdk.redeem(code, Some("echo-client")).await? {
+            Redeemed::Paired(grant) => {
+                println!("paired: {} lets this Endpoint in", grant.owner_endpoint)
+            }
+            // `redeem` is one door for three kinds of secret, and the other two
+            // answer something this program cannot use.
+            other => return Err(format!("that is not a pairing code: {other:?}").into()),
+        }
+    }
+
+    let session = sdk.connect(&args.listener).session().await?;
+    let through = session.local_addr();
+    println!(
+        "connected: {} (connection {})",
+        through,
+        session.connection_id()
+    );
+    println!("type a line; blank input ends it");
+
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+    // **Connected, so the kernel does the filtering.** `send`/`recv` then need
+    // no address, and anything arriving from somewhere other than the leg is
+    // dropped before this program sees it.
+    socket.connect(through).await?;
+
+    // The session can end under this loop -- a revoked Grant, a relay leg that
+    // could not be replaced -- and then no echo will ever arrive again. The
+    // token says so; waiting on it beside the read is the difference between
+    // "this line was lost" and "stop asking".
+    //
+    // **Reached by method and never named.** `ended()` answers a
+    // `tokio_util::sync::CancellationToken`, which the facade does not
+    // re-export -- so a caller depending on `isekai-sdk` alone can await it,
+    // as here, but cannot put it in a struct.
+    let ended = session.ended();
+
+    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut buf = vec![0u8; 2048];
+    while let Some(line) = lines.next_line().await? {
+        if line.is_empty() {
+            break;
+        }
+        socket.send(line.as_bytes()).await?;
+        tokio::select! {
+            _ = ended.cancelled() => {
+                eprintln!("the session ended; nothing will answer");
+                break;
+            }
+            reply = tokio::time::timeout(REPLY_WITHIN, socket.recv(&mut buf)) => match reply {
+                Ok(Ok(len)) => println!("{}", String::from_utf8_lossy(&buf[..len])),
+                Ok(Err(e)) => eprintln!("could not read the echo: {e}"),
+                Err(_) => eprintln!("no echo within {REPLY_WITHIN:?}; a datagram was lost"),
+            },
+        }
+    }
+
+    // **Closed, not dropped.** `Drop` cancels the session, but only `close`
+    // waits for the proxy to be told -- and a connection nobody reported
+    // closed holds a relay edge until its lease lapses.
+    session.close().await;
+    Ok(())
+}

@@ -1,6 +1,8 @@
 [workspace]
 members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "isekai-sdk", "privacy", "utils", "webrtc-app",
     "portal-core", "portal-server", "portal-client",
+    # Applications written against `isekai-sdk` alone -- see its own manifest.
+    "examples",
 ]
 resolver = "3"
 package.edition = "2021"

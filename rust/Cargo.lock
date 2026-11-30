@@ -3019,6 +3019,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "isekai-examples"
+version = "0.10.2"
+dependencies = [
+ "argh",
+ "isekai-sdk",
+ "tokio",
+]
+
+[[package]]
 name = "isekai-link-utils"
 version = "0.10.2"
 dependencies = [

@@ -1,0 +1,21 @@
+[package]
+name = "isekai-examples"
+version.workspace = true
+edition = "2021"
+# Nothing here is a library and nothing is published; the crate exists so the
+# two binaries have somewhere to live that is **outside** `isekai-sdk`.
+publish = false
+
+# **The dependency list is part of what these examples show.** `isekai-sdk`
+# promises that an application needs one dependency on this stack (D2 = B), and
+# an example living in `isekai-sdk/examples/` could not demonstrate that: it
+# would be built with that crate's dev-dependencies on hand. From out here the
+# claim is checkable -- if either binary needed `isekai-p2p`, or
+# `isekai-p2p-core`, or `channel-masque`, it would have to say so below.
+#
+# `tokio` is the runtime the facade's `async fn`s need, and `argh` parses
+# arguments. Neither is part of this stack.
+[dependencies]
+isekai-sdk = { path = "../isekai-sdk" }
+argh = { workspace = true }
+tokio = { workspace = true }
