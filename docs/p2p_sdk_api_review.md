@@ -109,7 +109,7 @@ connect_with_grant_and_token   (cfg, token, listener_id, candidates, local_bind,
 PeerDirectory::connect         (&self, cfg, listener_id, candidates, local_bind, opts)            :614
 ```
 以降 `local_addr()`、`connection()`、`connection_id()`、`observed_address()`、
-`relay_leg()` `:917`、`video_host()`、`ended()`、`stop_replacing_the_leg()`、`close`。
+`relay_leg()` `:917`、`peer_hostname()`（かつて `video_host()`）、`ended()`、`stop_replacing_the_leg()`、`close`。
 
 **設定と資格情報**: `P2pConfig` は 9 フィールドのフラットな構造体
 （`config.rs:30`）。`Credential`（`auth.rs:68`）が人の Auth0 サインインと

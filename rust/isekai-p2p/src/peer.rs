@@ -371,7 +371,7 @@ pub struct AttestedPeer {
     /// by this Endpoint or it is about somebody else.
     pub peer_endpoint: String,
     /// The name being dialed, which is inside the signed text.
-    pub video_host: String,
+    pub hostname: String,
 }
 
 impl AttestedPeer {
@@ -400,11 +400,13 @@ impl AttestedPeer {
             .clone()
             .or_else(|| connection.target_endpoint.clone())
             .ok_or(Unpinnable::NoPeerEndpoint)?;
-        let video_host = connection.video_host.clone().ok_or(Unpinnable::NoHost)?;
+        // The wire field is the protocol's `video_host`; everything above it
+        // calls this a hostname.
+        let hostname = connection.video_host.clone().ok_or(Unpinnable::NoHost)?;
         Ok(Self {
             attestation,
             peer_endpoint,
-            video_host,
+            hostname,
         })
     }
 
@@ -421,7 +423,7 @@ impl AttestedPeer {
         isekai_p2p_core::attestation::verify(
             &self.attestation,
             &self.peer_endpoint,
-            &self.video_host,
+            &self.hostname,
             &spki,
             OffsetDateTime::now_utc(),
         )

@@ -270,9 +270,11 @@ let candidates = session
     .wait_for_observed(Duration::from_secs(3), &shutdown)
     .await;
 
-// `host` is a **name**, used only to validate the certificate; the port is the
-// **local** relay bridge's, not the peer's. Over a proxy this dials loopback.
-let (host, verify) = match session.video_host() {
+// `peer_hostname()` is a **name**, used only to validate the certificate, and
+// it resolves to loopback; the port is the **local** relay bridge's, not the
+// peer's. `None` is a proxy with relay certificates off, and then there is
+// nothing to validate against.
+let (host, verify) = match session.peer_hostname() {
     Some(host) => (host, true),
     None => ("127.0.0.1".to_owned(), false),
 };

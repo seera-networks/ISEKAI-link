@@ -1014,7 +1014,7 @@ pub fn connect(
             None
         }
     };
-    let (video_host, verify) = match session.video_host() {
+    let (hostname, verify) = match session.peer_hostname() {
         Some(host) => (host.to_string(), true),
         None => ("127.0.0.1".to_string(), false),
     };
@@ -1049,7 +1049,7 @@ pub fn connect(
     runtime.spawn(async move {
         tokio::select! {
             received = receive_frames_with(
-                &video_host,
+                &hostname,
                 video_port,
                 frame_tx,
                 recv_shutdown,

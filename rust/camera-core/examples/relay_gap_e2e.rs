@@ -145,7 +145,7 @@ async fn run(
     .await?;
     let connection_id = session.connection_id().to_owned();
     let local_addr = session.local_addr();
-    let (video_host, verify) = match session.video_host() {
+    let (hostname, verify) = match session.peer_hostname() {
         Some(host) => (host.to_string(), true),
         None => ("127.0.0.1".to_string(), false),
     };
@@ -159,15 +159,8 @@ async fn run(
     let (recv_tx, mut recv_rx) = mpsc::channel::<(u64, Bytes)>(16);
     let recv_shutdown = shutdown.clone();
     let receiver = tokio::spawn(async move {
-        camera_core::receive_frames(
-            None,
-            &video_host,
-            video_port,
-            verify,
-            recv_tx,
-            recv_shutdown,
-        )
-        .await
+        camera_core::receive_frames(None, &hostname, video_port, verify, recv_tx, recv_shutdown)
+            .await
     });
     println!("initiator is dialing the video QUIC BEFORE the bind (retry must bridge the gap)");
 

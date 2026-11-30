@@ -218,7 +218,7 @@ async fn run() -> Result<(), Failed> {
     // A *name*, never an address: the per-Endpoint FQDN the peer's relay
     // certificate is issued for. `None` is a proxy with relay certificates
     // off, and then there is nothing to validate against.
-    let (host, verify) = match session.video_host() {
+    let (host, verify) = match session.peer_hostname() {
         Some(host) => (host, true),
         None => ("127.0.0.1".to_owned(), false),
     };

@@ -769,7 +769,7 @@ async fn open_the_peer_connection(
     // certificate is issued for, and its only DNS record points back at
     // loopback. `None` means the proxy has relay certificates disabled, and
     // then there is nothing to validate against.
-    let (host, verify) = match session.video_host() {
+    let (host, verify) = match session.peer_hostname() {
         Some(host) => (host.to_owned(), true),
         None => ("127.0.0.1".to_owned(), false),
     };

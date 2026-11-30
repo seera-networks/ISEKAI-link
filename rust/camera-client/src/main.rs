@@ -388,7 +388,7 @@ impl MyApp {
             // Dial the peer's loopback FQDN (which resolves to 127.0.0.1) so the
             // per-endpoint relay certificate can be validated. When the proxy has
             // relay certificates disabled, fall back to 127.0.0.1 unvalidated.
-            let (video_host, verify) = match session.video_host() {
+            let (hostname, verify) = match session.peer_hostname() {
                 Some(host) => (host.to_string(), true),
                 None => ("127.0.0.1".to_string(), false),
             };
@@ -438,7 +438,7 @@ impl MyApp {
             let ended = session.ended();
             tokio::select! {
                 received = camera_core::receive_frames_with(
-                    &video_host,
+                    &hostname,
                     local_port,
                     tx,
                     shutdown,

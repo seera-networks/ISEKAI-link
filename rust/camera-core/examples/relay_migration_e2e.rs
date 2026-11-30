@@ -171,14 +171,14 @@ async fn run(auth0: &str, identity: &str, proxy: &str, protocol: &str) -> anyhow
     .await?;
     let connection_id = session.connection_id().to_owned();
     let local_addr = session.local_addr();
-    let (video_host, verify) = match session.video_host() {
+    let (hostname, verify) = match session.peer_hostname() {
         Some(host) => (host.to_string(), true),
         None => ("127.0.0.1".to_string(), false),
     };
     let video_port = local_addr.port();
     println!(
         "initiator connected: connection={connection_id} local={local_addr} \
-         host={video_host} verify={verify}"
+         host={hostname} verify={verify}"
     );
 
     command(&server.commands, |reply| ServerCommand::Bind {
@@ -195,7 +195,7 @@ async fn run(auth0: &str, identity: &str, proxy: &str, protocol: &str) -> anyhow
     let observed = session.observed_address();
     let receiver = tokio::spawn(async move {
         camera_core::receive_frames_with(
-            &video_host,
+            &hostname,
             video_port,
             recv_tx,
             recv_shutdown,

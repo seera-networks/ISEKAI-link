@@ -1048,10 +1048,22 @@ impl InitiatorSession {
         self.facts.borrow().observed.clone()
     }
 
-    /// The loopback FQDN to dial for the video QUIC so its per-endpoint
-    /// certificate can be validated, or `None` when the proxy has relay
-    /// certificates disabled (dial `127.0.0.1` unvalidated instead).
-    pub fn video_host(&self) -> Option<String> {
+    /// The name to dial the peer by, so the per-Endpoint certificate it
+    /// presents can be validated — or `None` when the proxy has relay
+    /// certificates disabled, and then there is nothing to validate against
+    /// (dial `127.0.0.1` with `verify` off, and pin instead).
+    ///
+    /// **A name, and never an address to resolve.** It resolves to loopback:
+    /// the traffic goes to the local relay bridge either way, and this is only
+    /// ever what the certificate is held against. [`crate::peer::dial`] says
+    /// the same at length.
+    ///
+    /// **Was `video_host` until the SDK had a reader outside the camera.** The
+    /// protocol's field is still called that ([`PeerConnection::video_host`]),
+    /// because renaming a wire name is not this crate's to do; what the name
+    /// described — "the FQDN to dial for the video QUIC" — stopped being true
+    /// the moment anything else dialed a peer.
+    pub fn peer_hostname(&self) -> Option<String> {
         self.facts.borrow().connection.video_host.clone()
     }
 
