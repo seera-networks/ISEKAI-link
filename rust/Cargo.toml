@@ -96,7 +96,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.6.8", features = ["full"] }
-tower-jwt = { git = "https://github.com/masa-koz/tower-jwt.git", branch = "masa-koz/use-latest" }
+tower-jwt = { git = "https://github.com/seera-networks/tower-jwt.git", branch = "masa-koz/use-latest" }
 tracing = "0.1.40"
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "time", "tracing-log"] }

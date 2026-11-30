@@ -1869,7 +1869,6 @@ version = "0.10.2"
 dependencies = [
  "anyhow",
  "bytes",
- "isekai-link-utils",
  "isekai-p2p",
  "isekai-privacy",
  "msquic-async",
@@ -2868,7 +2867,7 @@ dependencies = [
 [[package]]
 name = "tower-jwt"
 version = "0.2.1"
-source = "git+https://github.com/masa-koz/tower-jwt.git?branch=masa-koz%2Fuse-latest#901b4b23ec621f978830739ce5e5eb6aa9c8c600"
+source = "git+https://github.com/seera-networks/tower-jwt.git?branch=masa-koz%2Fuse-latest#901b4b23ec621f978830739ce5e5eb6aa9c8c600"
 dependencies = [
  "async-trait",
  "headers",
