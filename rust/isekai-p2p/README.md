@@ -8,8 +8,9 @@ each side of a relayed path, and the loops that keep one alive.
 
 An application should depend on [`isekai-sdk`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-sdk/README.md) and
 nothing else from this stack — it is the surface that promises semver, and it
-re-exports what is here. This crate is the layer behind it, depended on
-directly by `portal-core`, `camera-core` and the facade itself.
+re-exports what appears in its own API. This crate is the layer behind it,
+depended on directly by five others in this repository: `portal-core`,
+`portal-client`, `portal-server`, `camera-core` and the facade itself.
 
 **No semver promise.** It moves with the workspace version; the facade carries
 a version of its own precisely because this one does not.
@@ -21,8 +22,8 @@ a version of its own precisely because this one does not.
 | `listener` | `ListenerSession` — stand a Peer Listener up, mint capabilities and pairing codes, bind each peer's relay leg to a local address. **`listener::run` is the driver**: two poll rates, the reconcile a fresh event stream needs, the backoff, and the renewal that is the only thing keeping a served peer's lease from lapsing |
 | `initiator` | `InitiatorSession` — `peer_connect`, then open the relay connect leg, and hand back a local address the application dials |
 
-Both are configured by a `P2pConfig` (`config`) and start from the same
-`issue_endpoint_token`.
+Both are configured by a `P2pConfig` and start from the same
+`issue_endpoint_token`, which `config` holds.
 
 ## Around them
 
@@ -34,8 +35,12 @@ Both are configured by a `P2pConfig` (`config`) and start from the same
 | `path` | `keep_on_the_best_path` — watch a connection's paths and move the traffic onto the best one, reporting what it did |
 | `endpoint_cert` | the per-Endpoint certificate a listener presents, and the key that stays on the device |
 | `relay_lease`, `relay_family`, `relay_rtt` | keeping a leg's lease, choosing a family, and measuring the relays so a near one is picked |
-| `endpoints`, `enrollment`, `grants`, `membership`, `public` | the inventory and access routes, authenticated as the person rather than as the Endpoint |
-| `auth`, `auth0`, `oidc`, `token`, `secret` | credentials in, Endpoint Tokens out, and the secrets that are written `0600` and never logged |
+| `endpoints`, `enrollment`, `membership` | the owner's side: the Endpoints an account has (§8.1.3 / §8.1.4 / §8.7), its Enrollment Keys (§8.8.2 / §8.8.9), and who the signed-in person is (`GET /v1/me`). These are the routes authenticated as the **person** rather than as the Endpoint |
+| `public` | publishing a UDP service at an address the world can reach — strangers rather than this account's own devices. An Endpoint Token and PoP like the rest of the control plane, not person auth |
+| `grants` | **no routes at all**: a local ledger of which grants this process made, and which it must not touch. Creating one is an upsert whose answer cannot be taken at face value, so anything creating them on a schedule needs this bookkeeping |
+| `auth`, `auth0`, `oidc` | where a current Auth0 token or a workload assertion comes from, and staying signed in |
+| `config`, `secret` | the configuration both sessions take, the Endpoint Token acquisition they share, and the long-lived secrets written `0600` and never logged |
+| `session`, `token` | the typed failures: why a session did not come up, and why no Endpoint Token came back |
 
 `transport` and `path` were lifted out of `portal-core` so an application
 outside this repository could reach them (`docs/p2p_sdk_design.md` §3.26);

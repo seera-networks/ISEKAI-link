@@ -6,9 +6,15 @@ legs, and one vocabulary for reading what a server answered.
 
 ## You probably want `isekai-sdk`
 
-An application should depend on [`isekai-sdk`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-sdk/README.md) and
-nothing else from this stack: it is the surface that promises semver, and it
-reaches everything here. This crate and [`isekai-p2p`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-p2p/README.md)
+An application should depend on [`isekai-sdk`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-sdk/README.md)
+and nothing else from this stack if it can: that is the surface which promises
+semver.
+
+**It does not reach everything here, though.** The facade re-exports what
+appears in its own API, and `isekai-p2p::agent` re-exports what appears in
+*its* — so `mtu`, `pop`, `https` and `certificate`'s own functions are not on
+it. An application that sizes its datagrams against the tunnel's MTU, say,
+comes here for it. This crate and [`isekai-p2p`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-p2p/README.md)
 are the layers behind it. This one is depended on directly by `isekai-p2p`,
 `isekai-link-utils` and `isekai-client-ffi`, and it is what a tool reaches for
 when it needs exactly one control-plane call — `isekai-agent`'s single-step
@@ -23,23 +29,26 @@ Always built:
 
 | | |
 | --- | --- |
-| `endpoint` | the Endpoint keypair, its JWK (`cnf`) and its Endpoint ID — derived the same way the proxy derives it (spec §4.2) |
+| `endpoint` | the Endpoint keypair: identity, JWK (`cnf`) and the Endpoint ID, derived the way the proxy derives it (spec §4.2) |
 | `pop` | Proof-of-Possession headers, on every request (spec §8.0) |
-| `identity` | the Identity API client: Endpoint Tokens, registration, enrolment |
-| `proxy` | the P2P control plane — Peer Listeners, capabilities, Peer Connect, connection state, grants, tickets |
+| `identity` | the Identity API client (spec §8.1 / §8.2 / §8.7 / §8.8): registration, enrolment, Endpoint Tokens |
+| `proxy` | the P2P control plane (spec §8.3–§8.5) — Peer Listeners, capabilities, Peer Connect, connection state, grants, tickets |
+| `https` | the transport those two clients run over by default: TCP, HTTP/1.1 or HTTP/2 by ALPN. **This is the one a default build has**, which is why the clients above are not gated |
 | `outcome` | **how an answer is read.** `Outcome` says what the caller can do; a `Reading` beside each route says how that route's statuses and problem kinds map onto it |
-| `certificate`, `attestation`, `hostname` | the per-Endpoint certificate: the CSR, the signed statement about the key it is for (spec §8.6.5), and the name it is held against |
-| `mtu` | what fits through the relay tunnel |
+| `certificate`, `attestation`, `hostname` | the per-Endpoint certificate: asking for one and reading it back, the signed statement about the key it is for (spec §8.6.5), and whether what came back belongs to the host that was dialled |
+| `mtu` | what a peer connection's MTU leaves for a datagram |
 
 Behind the `msquic` feature, which is **off by default** so the crate builds and
 tests without the native stack:
 
 | | |
 | --- | --- |
-| `transport` | the msquic/HTTP-3 transport the control plane runs over (`ProxyClient` is generic in its transport, which is why the client above is not gated) |
+| `transport` | the msquic/HTTP-3 transport for the control plane. `ProxyClient` is generic in its transport, which is how `https` serves a default build |
 | `bind` | the MASQUE relay legs, tagged with the connection id so the proxy relays through the edge address |
-| `observed` | what the proxy observes a leg's binding at, and whether that binding can carry a direct path |
-| `datapath`, `local_address`, `path_preference` | which socket a leg ends up on, and which path is preferred |
+| `observed` | observed-address reports from a leg, and whether its binding can carry a direct path |
+| `local_address` | which of this host's own addresses the stack may use |
+| `path_preference` | keeping one path of a control-plane or relay connection carrying the traffic |
+| `datapath` | **interposing on the packets** of an inner QUIC connection — the hook a relay leg and a test both consult, for dropping or delaying what crosses |
 
 ## Notes for working on it
 
