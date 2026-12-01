@@ -2,6 +2,9 @@
 name = "isekai-p2p"
 version.workspace = true
 edition = "2021"
+# The crate's front page: what the two sessions are, and that an application
+# wants `isekai-sdk` instead.
+readme = "README.md"
 
 [lib]
 name = "isekai_p2p"

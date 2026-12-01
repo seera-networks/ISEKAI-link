@@ -2,6 +2,9 @@
 name = "isekai-p2p-core"
 version.workspace = true
 edition = "2024"
+# The crate's front page: what the primitives are, which of them the `msquic`
+# feature gates, and that an application wants `isekai-sdk` instead.
+readme = "README.md"
 
 # P2P Connect protocol primitives: Endpoint keys + PoP, the Identity API and
 # proxy control-plane clients, and the MASQUE relay legs. The high-level session
