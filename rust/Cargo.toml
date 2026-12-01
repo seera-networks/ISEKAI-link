@@ -25,6 +25,21 @@ package.edition = "2021"
 # facade's number moves when its surface does.
 package.version = "0.10.2"
 
+# **Inherited, because a licence is the repository's and not each crate's.** The
+# file is the one at the top of the tree; a path inherited from here is resolved
+# against *this* manifest, not against the member's, which is why it is
+# `../LICENSE` and not `../../LICENSE`. `cargo package --list` is what settles
+# that -- it shows `LICENSE` inside the packaged crate, copied in from outside
+# the package directory.
+#
+# `license-file` rather than `license = "MIT"`: the text that governs is the one
+# in the repository, and a crate carrying the file carries exactly it. The SPDX
+# name is in that file's first line either way.
+package.license-file = "../LICENSE"
+# What puts the source link on a crate's page, and what cargo warns about when
+# no `documentation`, `homepage` or `repository` is set.
+package.repository = "https://github.com/seera-networks/ISEKAI-link"
+
 [workspace.dependencies]
 anyhow = "1"
 argh = "0.1.10"

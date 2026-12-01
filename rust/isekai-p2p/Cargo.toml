@@ -5,6 +5,10 @@ edition = "2021"
 # The crate's front page: what the two sessions are, and that an application
 # wants `isekai-sdk` instead.
 readme = "README.md"
+description = "Relayed peer-to-peer sessions over an ISEKAI MASQUE proxy: a listener side, an initiator side, and the loops that keep one alive."
+# The repository's own MIT text, inherited so there is one copy of it.
+license-file.workspace = true
+repository.workspace = true
 
 [lib]
 name = "isekai_p2p"

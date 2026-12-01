@@ -11,6 +11,10 @@ version = "0.1.0"
 edition = "2021"
 # The crate's front page, and `tests/readme_snippets.rs` keeps its code compiling.
 readme = "README.md"
+description = "Two of your own devices talking to each other wherever they are: one dependency, relayed sessions, and a direct path when one can be had."
+# The repository's own MIT text, inherited so there is one copy of it.
+license-file.workspace = true
+repository.workspace = true
 
 [lib]
 name = "isekai_sdk"

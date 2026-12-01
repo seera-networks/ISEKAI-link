@@ -5,6 +5,10 @@ edition = "2024"
 # The crate's front page: what the primitives are, which of them the `msquic`
 # feature gates, and that an application wants `isekai-sdk` instead.
 readme = "README.md"
+description = "Client-side protocol primitives for ISEKAI P2P Connect: Endpoint keys and proofs, the Identity and proxy clients, and the MASQUE relay legs."
+# The repository's own MIT text, inherited so there is one copy of it.
+license-file.workspace = true
+repository.workspace = true
 
 # P2P Connect protocol primitives: Endpoint keys + PoP, the Identity API and
 # proxy control-plane clients, and the MASQUE relay legs. The high-level session
