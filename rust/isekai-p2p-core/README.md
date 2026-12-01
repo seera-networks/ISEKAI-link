@@ -6,9 +6,9 @@ legs, and one vocabulary for reading what a server answered.
 
 ## You probably want `isekai-sdk`
 
-An application should depend on [`isekai-sdk`](../isekai-sdk/README.md) and
+An application should depend on [`isekai-sdk`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-sdk/README.md) and
 nothing else from this stack: it is the surface that promises semver, and it
-reaches everything here. This crate and [`isekai-p2p`](../isekai-p2p/README.md)
+reaches everything here. This crate and [`isekai-p2p`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-p2p/README.md)
 are the layers behind it. This one is depended on directly by `isekai-p2p`,
 `isekai-link-utils` and `isekai-client-ffi`, and it is what a tool reaches for
 when it needs exactly one control-plane call — `isekai-agent`'s single-step
@@ -48,7 +48,7 @@ tests without the native stack:
   crate's `lib.rs` also reformats every module it declares.
 - `cargo test -p isekai-p2p-core` runs without the feature;
   `--features msquic` builds MsQuic natively and takes considerably longer.
-  `docs/Build.md` has the prerequisites.
+  [`docs/Build.md`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/Build.md) has the prerequisites.
 
 ## Where the explanations are
 

@@ -1,12 +1,12 @@
 # isekai-p2p
 
 The two flows an application actually runs, built from
-[`isekai-p2p-core`](../isekai-p2p-core/README.md)'s primitives: a session on
+[`isekai-p2p-core`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-p2p-core/README.md)'s primitives: a session on
 each side of a relayed path, and the loops that keep one alive.
 
 ## You probably want `isekai-sdk`
 
-An application should depend on [`isekai-sdk`](../isekai-sdk/README.md) and
+An application should depend on [`isekai-sdk`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-sdk/README.md) and
 nothing else from this stack — it is the surface that promises semver, and it
 re-exports what is here. This crate is the layer behind it, depended on
 directly by `portal-core`, `camera-core` and the facade itself.
@@ -55,14 +55,14 @@ that uniformity exists to deny.
 - **`isekai-agent`**, a CLI with one subcommand per step of the flow, so they
   can be chained by hand. The multi-step flows go through the sessions above;
   the single control-plane calls use `isekai-p2p-core` directly.
-- **`examples/public-udp-service.rs`** — a UDP service published at an address
+- **[`examples/public-udp-service.rs`](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-p2p/examples/public-udp-service.rs)** — a UDP service published at an address
   the world can reach. The peers there are strangers rather than this account's
   own devices, which is the point of it.
 
 ## Where the code to copy is
 
-Not here: [`isekai-sdk`'s README](../isekai-sdk/README.md) has worked snippets
-that are compiled by a test, and `rust/examples` has four runnable programs —
+Not here: [`isekai-sdk`'s README](https://github.com/seera-networks/ISEKAI-link/blob/main/rust/isekai-sdk/README.md) has worked snippets
+that are compiled by a test, and [`rust/examples`](https://github.com/seera-networks/ISEKAI-link/tree/main/rust/examples) has four runnable programs —
 a UDP echo over a session, and the same over QUIC moving onto a direct path.
 This page stays a map, so that it cannot drift out of date in the way a
 code sample can.
