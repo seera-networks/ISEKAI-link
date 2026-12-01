@@ -179,13 +179,13 @@ dependencies = [
  "anyhow",
  "argh",
  "axum",
- "axum-h3",
  "bytes",
  "channel-masque",
- "h3-util",
  "http",
  "http-body",
  "http-body-util",
+ "seera-axum-h3",
+ "seera-h3-util",
  "serde",
  "serde_json",
  "tempfile",
@@ -762,21 +762,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "axum-h3"
-version = "0.0.5"
-dependencies = [
- "axum",
- "futures",
- "h3",
- "h3-util",
- "hyper",
- "hyper-util",
- "tokio",
- "tower",
- "tracing",
-]
-
-[[package]]
 name = "base16ct"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1089,7 +1074,6 @@ dependencies = [
  "channel-masque",
  "eframe",
  "egui",
- "h3-util",
  "http",
  "http-body",
  "http-body-util",
@@ -1098,6 +1082,7 @@ dependencies = [
  "opencv",
  "qrcode",
  "schannel",
+ "seera-h3-util",
  "serde",
  "serde_json",
  "tempfile",
@@ -1239,10 +1224,6 @@ dependencies = [
  "bytes",
  "futures",
  "futures-concurrency",
- "h3",
- "h3-datagram",
- "h3-quinn",
- "h3-util",
  "http",
  "http-body",
  "http-body-util",
@@ -1251,6 +1232,11 @@ dependencies = [
  "quinn",
  "rustls",
  "rustls-pemfile",
+ "seera-h3",
+ "seera-h3-datagram",
+ "seera-h3-quinn",
+ "seera-h3-util",
+ "seera-tower-jwt",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
@@ -1259,7 +1245,6 @@ dependencies = [
  "tokio-util",
  "tower",
  "tower-http",
- "tower-jwt",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -1576,6 +1561,7 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "curve25519-dalek-derive",
+ "digest",
  "fiat-crypto",
  "rustc_version",
  "subtle",
@@ -1772,6 +1758,30 @@ checksum = "a05fbfa222ffb51989d5ccf33e5f7aebfcf96c5023413856b0c3618a7f79896e"
 dependencies = [
  "bytemuck",
  "emath",
+]
+
+[[package]]
+name = "ed25519"
+version = "2.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
+dependencies = [
+ "pkcs8",
+ "signature",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
+dependencies = [
+ "curve25519-dalek",
+ "ed25519",
+ "serde",
+ "sha2",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -2553,65 +2563,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "h3"
-version = "0.0.8"
-source = "git+https://github.com/hyperium/h3?rev=c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1#c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1"
-dependencies = [
- "bytes",
- "fastrand",
- "futures-util",
- "http",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
-name = "h3-datagram"
-version = "0.0.2"
-source = "git+https://github.com/hyperium/h3?rev=c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1#c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1"
-dependencies = [
- "bytes",
- "h3",
-]
-
-[[package]]
 name = "h3-msquic-async"
-version = "0.4.0"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b3372e0fecafc3ed89be3026767f1067d3974728afad3f2bbd86e8ae54f58ee2"
 dependencies = [
  "bytes",
  "futures",
- "h3",
- "h3-datagram",
  "msquic-async",
+ "seera-h3",
+ "seera-h3-datagram",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "h3-quinn"
-version = "0.0.10"
-source = "git+https://github.com/hyperium/h3?rev=c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1#c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1"
-dependencies = [
- "bytes",
- "futures-util",
- "h3",
- "quinn",
- "tokio-util",
-]
-
-[[package]]
-name = "h3-util"
-version = "0.0.5"
-dependencies = [
- "bytes",
- "futures",
- "h3",
- "h3-msquic-async",
- "hyper",
- "hyper-util",
- "tokio",
- "tower",
- "tracing",
 ]
 
 [[package]]
@@ -3036,13 +2999,13 @@ dependencies = [
  "base64",
  "bytes",
  "channel-masque",
- "h3-util",
  "http",
  "http-body",
  "http-body-util",
  "isekai-p2p-core",
  "rcgen",
  "schannel",
+ "seera-h3-util",
  "serde",
  "serde_json",
  "tempfile",
@@ -3091,7 +3054,6 @@ dependencies = [
  "base64",
  "bytes",
  "channel-masque",
- "h3-util",
  "http",
  "http-body",
  "http-body-util",
@@ -3099,6 +3061,7 @@ dependencies = [
  "rand 0.8.6",
  "rcgen",
  "reqwest",
+ "seera-h3-util",
  "serde",
  "serde_json",
  "sha2",
@@ -3231,11 +3194,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eba32bfb4ffdeaca3e34431072faf01745c9b26d25504aa7a6cf5684334fc4fc"
 dependencies = [
  "base64",
+ "ed25519-dalek",
  "getrandom 0.2.17",
+ "hmac",
  "js-sys",
+ "p256",
+ "p384",
  "pem",
+ "rand 0.8.6",
+ "rsa",
  "serde",
  "serde_json",
+ "sha2",
  "signature",
  "simple_asn1",
  "zeroize",
@@ -3275,6 +3245,9 @@ name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
+dependencies = [
+ "spin",
+]
 
 [[package]]
 name = "libc"
@@ -3480,7 +3453,9 @@ dependencies = [
 
 [[package]]
 name = "msquic-async"
-version = "0.5.0"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a09b98d72c8ae9f07dd972c6e2649b19135eb65c4392327cb655d2082ee20bab"
 dependencies = [
  "bytes",
  "futures-io",
@@ -3618,6 +3593,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "num-bigint-dig"
+version = "0.8.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e661dda6640fad38e827a6d4a310ff4763082116fe217f279885c97f511bb0b7"
+dependencies = [
+ "lazy_static",
+ "libm",
+ "num-integer",
+ "num-iter",
+ "num-traits",
+ "rand 0.8.6",
+ "smallvec",
+ "zeroize",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3629,6 +3620,16 @@ version = "0.1.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7969661fd2958a5cb096e56c8e1ad0444ac2bbcd0061bd28660485a44879858f"
 dependencies = [
+ "num-traits",
+]
+
+[[package]]
+name = "num-iter"
+version = "0.1.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c92800bd69a1eac91786bcfe9da64a897eb72911b8dc3095decbd07429e8048b"
+dependencies = [
+ "num-integer",
  "num-traits",
 ]
 
@@ -4309,6 +4310,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "pkcs1"
+version = "0.7.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c8ffb9f10fa047879315e6625af03c164b16962a5368d724ed16323b68ace47f"
+dependencies = [
+ "der",
+ "pkcs8",
+ "spki",
+]
+
+[[package]]
 name = "pkcs8"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4936,6 +4948,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsa"
+version = "0.9.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b8573f03f5883dcaebdfcf4725caa1ecb9c15b2ef50c43a07b816e06799bb12d"
+dependencies = [
+ "const-oid",
+ "digest",
+ "num-bigint-dig",
+ "num-integer",
+ "num-traits",
+ "pkcs1",
+ "pkcs8",
+ "rand_core 0.6.4",
+ "signature",
+ "spki",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "rtcp"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5202,8 +5234,81 @@ dependencies = [
 ]
 
 [[package]]
+name = "seera-axum-h3"
+version = "0.0.7-p1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8beaeb544cedcc45d11975e2ce4433af13e7e30c1f94565213116a87358e022"
+dependencies = [
+ "axum",
+ "futures",
+ "hyper",
+ "hyper-util",
+ "seera-h3",
+ "seera-h3-util",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "seera-h3"
+version = "0.0.9-p1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ce15082b70ed76a84fb4b0d5515d099b99794b76fe31162f803e122cf13ecc3"
+dependencies = [
+ "bytes",
+ "fastrand",
+ "futures-util",
+ "http",
+ "pin-project-lite",
+ "tokio",
+]
+
+[[package]]
+name = "seera-h3-datagram"
+version = "0.0.3-p1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1bab8e252c85c31b3758c1c99d6c9c489628415e8001a84bc05898c867dc8c38"
+dependencies = [
+ "bytes",
+ "seera-h3",
+]
+
+[[package]]
+name = "seera-h3-quinn"
+version = "0.0.11-p1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "355ed8a072de143e52a3abd4b01e92c69d630a1875254709d04466d34432f39a"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "quinn",
+ "seera-h3",
+ "tokio-util",
+]
+
+[[package]]
+name = "seera-h3-util"
+version = "0.0.7-p1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c62b558d8b4b6e58efbcd636bcbd641b19d83ea3257e1d949285bdb1a3557daa"
+dependencies = [
+ "bytes",
+ "futures",
+ "h3-msquic-async",
+ "hyper",
+ "hyper-util",
+ "seera-h3",
+ "tokio",
+ "tower",
+ "tracing",
+]
+
+[[package]]
 name = "seera-msquic"
 version = "2.7.0-beta"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f06c040f2fa59b192a0cc33c4a73ba313437fac656b5cfe32a87de263706c9c"
 dependencies = [
  "bitflags 2.13.0",
  "c-types",
@@ -5211,6 +5316,23 @@ dependencies = [
  "dtor",
  "libc",
  "socket2 0.6.4",
+]
+
+[[package]]
+name = "seera-tower-jwt"
+version = "0.3.0-p1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "756eb802aa52e41e22e3cfb1ea809c33eecc199a3759f835ba5410d85d6829f6"
+dependencies = [
+ "async-trait",
+ "headers",
+ "http",
+ "jsonwebtoken",
+ "pin-project",
+ "serde",
+ "time",
+ "tower",
+ "tracing",
 ]
 
 [[package]]
@@ -5556,6 +5678,12 @@ dependencies = [
  "libc",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spirv"
@@ -6042,22 +6170,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
-]
-
-[[package]]
-name = "tower-jwt"
-version = "0.2.1"
-source = "git+https://github.com/seera-networks/tower-jwt.git?branch=masa-koz%2Fuse-latest#901b4b23ec621f978830739ce5e5eb6aa9c8c600"
-dependencies = [
- "async-trait",
- "headers",
- "http",
- "jsonwebtoken",
- "pin-project",
- "serde",
- "time",
- "tower",
- "tracing",
 ]
 
 [[package]]
