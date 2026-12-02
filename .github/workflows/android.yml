@@ -371,6 +371,16 @@ jobs:
           targets: aarch64-linux-android
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
+      # **The one place this lockfile is checked.** `portal-client-ffi` is its
+      # own workspace with its own `Cargo.lock`, and nothing builds it with
+      # `--locked`: the Gradle task below runs `cargo ndk` without it, so a
+      # stale lock is quietly rewritten at build time and shows up later as a
+      # dirty file. It has gone stale three times that way. `cargo metadata`
+      # resolves without compiling, so this costs seconds and fails exactly
+      # when the lock no longer matches the manifests.
+      - name: Check the FFI lockfile is current
+        run: cargo metadata --locked --format-version 1 > /dev/null
+        working-directory: rust/portal-client-ffi
       # `arm64-v8a` only, which is what `portalAbis` defaults to and what a
       # phone needs. The x86_64 an emulator wants is a `-PportalAbis` away and
       # doubles a full native build of msquic and quictls, which is not worth

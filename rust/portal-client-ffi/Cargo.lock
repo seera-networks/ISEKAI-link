@@ -1059,7 +1059,7 @@ checksum = "b3372e0fecafc3ed89be3026767f1067d3974728afad3f2bbd86e8ae54f58ee2"
 dependencies = [
  "bytes",
  "futures",
- "msquic-async 0.6.0",
+ "msquic-async 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "seera-h3",
  "seera-h3-datagram",
  "tokio",
@@ -1400,7 +1400,7 @@ dependencies = [
  "base64",
  "isekai-link-utils",
  "isekai-p2p-core",
- "msquic-async 0.6.0",
+ "msquic-async 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "openssl",
  "rand 0.8.7",
  "rcgen",
@@ -1640,7 +1640,7 @@ dependencies = [
 
 [[package]]
 name = "msquic-async"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bytes",
  "futures-io",
@@ -1968,7 +1968,7 @@ dependencies = [
  "anyhow",
  "isekai-privacy",
  "isekai-sdk",
- "msquic-async 0.5.0",
+ "msquic-async 0.6.0",
  "portal-core",
  "thiserror 2.0.20",
  "tokio",
@@ -1986,7 +1986,7 @@ dependencies = [
  "bytes",
  "isekai-p2p",
  "isekai-privacy",
- "msquic-async 0.6.0",
+ "msquic-async 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "regex",
  "serde",
  "serde_json",
