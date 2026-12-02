@@ -58,7 +58,7 @@ To build `camera-server` / `camera-client`, you additionally need **OpenCV 4.11 
 ## 1. Clone the repository
 
 ```sh
-git clone https://github.com/masa-koz/ISEKAI-link.git
+git clone https://github.com/seera-networks/ISEKAI-link.git
 cd ISEKAI-link
 ```
 
