@@ -80,6 +80,33 @@ val portalAbis: List<String> = run {
     abis
 }
 
+/**
+ * Whether to cross-compile the core with cargo's release profile.
+ *
+ * **Debug unless a release variant is being built.** `generateJniLibs` is one
+ * task that every variant's JNI merge depends on, so it cannot tell from
+ * inside which variant asked for it. What it can read is the command line: a
+ * build that names a release task (`assembleRelease`, `bundleRelease`,
+ * `installRelease`) gets the optimised core, which is what a user should run
+ * and about half the size (arm64-v8a, stripped: 19.6 MB debug, 9.2 MB
+ * release). Before this, every APK -- a release one included -- carried a
+ * debug-profile `libportal_client_ffi.so`.
+ *
+ * One check that does not carry over: msquic's release build leaves out its
+ * trace strings, so grepping `libmsquic.so` for an event name (e.g.
+ * `LOCAL_ADDRESSES_CHANGED`) to tell which msquic went in only works on a
+ * debug build.
+ *
+ * `-PportalRustRelease=true|false` overrides the guess, e.g. to profile a
+ * debug APK with an optimised core.
+ */
+val portalRustRelease: Boolean =
+    (findProperty("portalRustRelease") as String?)?.toBooleanStrict()
+        ?: gradle.startParameter.taskNames.any { it.contains("Release") }
+
+/** cargo's output directory name for that profile. */
+val portalRustProfileDir = if (portalRustRelease) "release" else "debug"
+
 val generateJniLibs by tasks.registering(Exec::class) {
     group = "build"
     description = "Cross-compile portal-client-ffi into app/src/main/jniLibs"
@@ -117,7 +144,8 @@ val generateJniLibs by tasks.registering(Exec::class) {
                 "--platform", "29",
                 "-o", file("src/main/jniLibs").absolutePath,
                 "build",
-            ),
+            ) +
+            (if (portalRustRelease) listOf("--release") else emptyList()),
     )
     doLast {
         // cargo-ndk only copies portal-client-ffi's own cdylib. As of the
@@ -136,7 +164,10 @@ val generateJniLibs by tasks.registering(Exec::class) {
         for (abi in portalAbis) {
             // Non-null: `portalAbis` is validated against this map above.
             val triple = rustTargetOf.getValue(abi)
-            val libmsquic = fileTree("$rustDir/portal-client-ffi/target/$triple/debug/build") {
+            // From the profile just built: the other profile's directory may
+            // hold an older msquic, and copying that would pair a fresh core
+            // with a stale library.
+            val libmsquic = fileTree("$rustDir/portal-client-ffi/target/$triple/$portalRustProfileDir/build") {
                 include("**/out/lib/libmsquic.so")
             }.files.maxByOrNull { it.lastModified() }
                 ?: throw GradleException(
@@ -149,6 +180,51 @@ val generateJniLibs by tasks.registering(Exec::class) {
         }
     }
 }
+
+/**
+ * The app's version, `MAJOR.MINOR.PATCH`.
+ *
+ * **From the release tag when there is one** (`-PportalVersion=v0.8.6`, which
+ * the release workflow passes), otherwise from `portal-client-ffi`'s own
+ * `Cargo.toml`, which the version bumps already move with the rest of the
+ * repository. It used to be a hardcoded `0.1` that no release ever changed,
+ * so every APK called itself the same version and Android could not tell an
+ * upgrade from a reinstall.
+ */
+val portalVersionName: String =
+    (findProperty("portalVersion") as String?)?.removePrefix("v")
+        ?: Regex("""(?m)^version\s*=\s*"([^"]+)"""")
+            .find(file("$rustDir/portal-client-ffi/Cargo.toml").readText())
+            ?.groupValues?.get(1)
+        ?: throw GradleException("no version in rust/portal-client-ffi/Cargo.toml")
+
+/**
+ * `versionCode` from the version: `MAJOR * 1_000_000 + MINOR * 1_000 + PATCH`.
+ *
+ * Android refuses to install a lower `versionCode` over a higher one, so it
+ * has to grow with every release; deriving it means nobody has to remember
+ * to. 0.8.6 is 8006. A pre-release suffix (`0.9.0-rc1`) is ignored here, so an
+ * rc and its final release share a code -- install the final one over the rc
+ * with `adb install -r -d` if you need to.
+ */
+val portalVersionCode: Int = run {
+    val m = Regex("""^(\d+)\.(\d+)\.(\d+)""").find(portalVersionName)
+        ?: throw GradleException("version \"$portalVersionName\" is not MAJOR.MINOR.PATCH")
+    val (major, minor, patch) = m.destructured.toList().map { it.toInt() }
+    if (minor > 999 || patch > 999) throw GradleException("version \"$portalVersionName\" overflows versionCode")
+    major * 1_000_000 + minor * 1_000 + patch
+}
+
+/**
+ * The release signing key, from the environment, never from the repository.
+ *
+ * `PORTAL_SIGNING_KEYSTORE` is the path of a keystore file; the release
+ * workflow writes it from a secret just before building. With it unset a
+ * release build still assembles, unsigned (`app-release-unsigned.apk`), which
+ * is what a contributor without the key gets -- and the workflow refuses to
+ * publish such an APK rather than attaching something that will not install.
+ */
+val portalSigningKeystore: String? = System.getenv("PORTAL_SIGNING_KEYSTORE")?.ifBlank { null }
 
 android {
     namespace = "tools.isekai.portalclient"
@@ -163,8 +239,31 @@ android {
         applicationId = "tools.isekai.portalclient"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = portalVersionCode
+        versionName = portalVersionName
+    }
+
+    signingConfigs {
+        if (portalSigningKeystore != null) {
+            create("release") {
+                storeFile = file(portalSigningKeystore)
+                storePassword = System.getenv("PORTAL_SIGNING_STORE_PASSWORD")
+                keyAlias = System.getenv("PORTAL_SIGNING_KEY_ALIAS")
+                keyPassword = System.getenv("PORTAL_SIGNING_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            if (portalSigningKeystore != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // Off on purpose: R8 would have to be taught to keep JNA and the
+            // generated UniFFI bindings, which it removes as unused, and the
+            // native core is most of the APK anyway.
+            isMinifyEnabled = false
+        }
     }
 
     compileOptions {

@@ -1,0 +1,154 @@
+name: Portal Android release
+
+# A signed APK of the Portal app, attached to the GitHub release of the tag
+# that built it -- the same release `portal.yml` attaches the desktop bundles
+# to, so one tag ships every Portal client.
+#
+# **Its own workflow, not a job in `android.yml`.** That one is filtered by
+# paths, and a path filter on a tag push is evaluated against a diff that does
+# not mean what it does on a branch: a release cut from a commit that touched
+# only `docs/` would match nothing, and the release would ship without an APK.
+# `portal.yml` records the same hole for its bundles.
+#
+# **Signing is the one thing a fork or a contributor cannot reproduce**, and
+# that is deliberate. The key lives in four repository secrets:
+#
+#   PORTAL_SIGNING_KEYSTORE_B64   the keystore file, base64 (`base64 -w0 portal.jks`)
+#   PORTAL_SIGNING_STORE_PASSWORD
+#   PORTAL_SIGNING_KEY_ALIAS
+#   PORTAL_SIGNING_KEY_PASSWORD
+#
+# Keep a copy of the keystore and its passwords outside GitHub (the password
+# manager). An APK can only ever be updated by one signed with the same key:
+# lose it and every installed copy has to be uninstalled -- signed-out, pairing
+# and data gone -- before a new build will install.
+#
+# Without the secrets (a fork, or `workflow_dispatch` before they are set) the
+# job still builds, unsigned, so the build itself stays checked; it publishes
+# nothing.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+jobs:
+  apk:
+    name: Build the release APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/submodules
+      - name: Prepare machine for seera-msquic
+        run: scripts/prepare-machine.ps1 -Tls quictls -ForBuild
+        shell: pwsh
+        working-directory: submodules/msquic-async-rs/seera-msquic
+      # Same cache, same key, as `android.yml`'s portal job.
+      - name: Cache the Gradle distribution
+        uses: actions/cache@v4
+        with:
+          path: ~/.gradle/wrapper/dists
+          key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android-portal/gradle/wrapper/gradle-wrapper.properties') }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      # As in `android.yml`'s portal job, whose comment explains why both
+      # variables point at the NDK the app pins.
+      - name: Install the NDK this app pins
+        run: |
+          ndk=$(sed -nE 's/.*ndkVersion = "([^"]+)".*/\1/p' android-portal/app/build.gradle.kts)
+          test -n "$ndk" || { echo "::error::no ndkVersion in android-portal/app/build.gradle.kts"; exit 1; }
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      # Written to the runner's temp directory, outside the checkout, so no
+      # later step can pick it up as a source file or upload it by accident.
+      - name: Write the signing key
+        id: key
+        env:
+          KEYSTORE_B64: ${{ secrets.PORTAL_SIGNING_KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "::warning::no signing secrets; building unsigned and publishing nothing"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/portal.jks"
+          echo "PORTAL_SIGNING_KEYSTORE=$RUNNER_TEMP/portal.jks" >> "$GITHUB_ENV"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # `-PportalVersion` from the tag sets versionName and versionCode; on
+      # `workflow_dispatch` from a branch the build falls back to the version
+      # in `portal-client-ffi`'s Cargo.toml. A release task on the command line
+      # is what makes `generateJniLibs` build the core with `--release`.
+      - name: Assemble
+        env:
+          PORTAL_SIGNING_STORE_PASSWORD: ${{ secrets.PORTAL_SIGNING_STORE_PASSWORD }}
+          PORTAL_SIGNING_KEY_ALIAS: ${{ secrets.PORTAL_SIGNING_KEY_ALIAS }}
+          PORTAL_SIGNING_KEY_PASSWORD: ${{ secrets.PORTAL_SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          version=()
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then version=(-PportalVersion="$GITHUB_REF_NAME"); fi
+          ./gradlew --no-daemon "${version[@]}" assembleRelease
+        working-directory: android-portal
+
+      - name: Check and name the APK
+        if: steps.key.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          apk=android-portal/app/build/outputs/apk/release/app-release.apk
+          test -f "$apk" || { echo "::error::no signed APK at $apk"; ls -l android-portal/app/build/outputs/apk/release/; exit 1; }
+          # The certificate is printed so the run log records which key signed
+          # it; a mismatch with the last release is the thing to catch here.
+          apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
+          "$apksigner" verify --print-certs "$apk"
+          name="isekai-portal-android-${GITHUB_REF_NAME}.apk"
+          mkdir -p dist && cp "$apk" "dist/$name"
+          (cd dist && sha256sum "$name" > "$name.sha256")
+          ls -l dist
+          rm -f "$RUNNER_TEMP/portal.jks"
+      - uses: actions/upload-artifact@v4
+        if: steps.key.outputs.signed == 'true'
+        with:
+          name: portal-android
+          path: dist/*
+          if-no-files-found: error
+    outputs:
+      signed: ${{ steps.key.outputs.signed }}
+
+  release:
+    name: Attach to the release
+    needs: apk
+    if: startsWith(github.ref, 'refs/tags/v') && needs.apk.outputs.signed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: portal-android
+          path: dist
+      # Attach if the release exists, create it if not, with `--repo` on every
+      # call because there is no checkout: `portal.yml`'s publish step explains
+      # all three.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --generate-notes dist/*
+          fi
