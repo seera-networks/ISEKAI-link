@@ -598,7 +598,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            if (BuildConfig.CHAT) "ISEKAI Portal" else "ISEKAI Portal Share",
+            if (BuildConfig.CHAT) "ISEKAI Portal" else "ISEKAI Portal Companion",
             style = MaterialTheme.typography.headlineSmall,
         )
 

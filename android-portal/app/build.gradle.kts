@@ -186,7 +186,7 @@ android {
             applicationIdSuffix = ".share"
             buildConfigField("boolean", "CHAT", "false")
             buildConfigField("boolean", "SHARE", "true")
-            resValue("string", "app_name", "ISEKAI Portal Share")
+            resValue("string", "app_name", "ISEKAI Portal Companion")
         }
     }
 
