@@ -52,27 +52,56 @@ has it.
 
 ## Five minutes to an echo
 
-The deployment is public and free while the trial runs. You need a browser once,
-to sign in.
+The deployment is public and free while the trial runs, and signing in needs one
+download rather than a checkout.
+
+### 1. Sign in
+
+`portal-client` ships as a binary on the
+[Releases page](https://github.com/seera-networks/ISEKAI-link/releases) —
+`portal-windows-latest.zip`, `portal-ubuntu-24.04.zip`, `portal-macos-15.zip`.
+Extract one and put its directory on your `PATH`. (Building it from this
+repository works too; `docs/Build.md` has that path.)
+
+```sh
+mkdir -p ~/.config/ISEKAI-portal
+portal-client --key ~/.config/ISEKAI-portal/portal-client.pem \
+    --login --accept-privacy-policy
+```
+
+It prints a URL. Open it in a browser:
+
+- **Enter Your Organization** → *Continue with personal account*. An
+  organization id is for a tenant; without one your Endpoints are filed to you
+  personally, which is what you want here.
+- **Welcome** → sign in, or **Sign up** if this is your first time. Accounts are
+  Auth0: an email address and password, a Google account or a GitHub account.
+
+`--accept-privacy-policy` is recorded, so it is asked once rather than on every
+run (and again if the policy changes); `--show-privacy-policy` prints it.
+
+That leaves two files beside each other: the key, and
+`portal-client-auth0.json` — **the token store this crate reads**.
+`portal-client --key … --whoami` prints the Endpoint ID it belongs to.
+
+### 2. Echo something
+
+The example pair lives in this repository, so this step is the one that wants a
+clone:
 
 ```sh
 git clone https://github.com/seera-networks/ISEKAI-link.git
 cd ISEKAI-link
 
-# Sign in. Opens a browser; writes portal-client.pem and
-# portal-client-auth0.json next to you. No organization id needed -- without
-# one your Endpoints are filed to you personally. On a machine with no browser,
-# add --device-code and type the code into one somewhere else.
-cargo run -p portal-client -- --login
-
 # One terminal: serve an echo, and print a pairing code.
 cargo run -p isekai-examples --bin echo-server -- \
-    --auth0-tokens portal-client-auth0.json --key server.pem --register --pair
+    --auth0-tokens ~/.config/ISEKAI-portal/portal-client-auth0.json \
+    --key server.pem --register --pair
 
 # Another: redeem the code and type at it.
 cargo run -p isekai-examples --bin echo-client -- \
-    --auth0-tokens portal-client-auth0.json --key client.pem --register \
-    --pair <the code the server printed>
+    --auth0-tokens ~/.config/ISEKAI-portal/portal-client-auth0.json \
+    --key client.pem --register --pair <the code the server printed>
 ```
 
 No submodule checkout is needed: everything the Rust build wants comes from
@@ -80,13 +109,15 @@ crates.io, and `submodules/` is there for working on the forks.
 
 Both ends default to the public deployment —
 `https://identity.isekai.tools:9443` and `https://link.isekai.tools:6443` — so
-there is nothing to configure. `--register` is needed the first time each key
-is used, because `--key` generates a new Endpoint on the spot.
+there is nothing to configure. `--register` is needed the first time each key is
+used, because `--key` generates a new Endpoint on the spot, and the two
+Endpoints here are deliberately not the one `portal-client` made.
 
-**The sign-in tool is this repository's, not a published crate.** That is the
-one step a `cargo add isekai-sdk` cannot cover today: `portal-client --login`
-is what writes the token store the SDK reads, so the quickest path to a working
-session starts with a clone. Everything after it is `isekai-sdk` alone.
+### 3. Or skip to your own program
+
+Nothing above is a prerequisite for using the crate: with the token store from
+step 1 in hand, `isekai-sdk = "0.1"` and the sections below are the whole of it.
+Who may connect is managed at <https://dashboard.isekai.tools/>.
 
 ## What it does, and where it stops
 
@@ -455,12 +486,13 @@ itself through the log. A session that stays on the relay says why there.
   (`docs/p2p_sdk_design.md` §3.28).
 - No `1.0` is promised. The crate carries its own version precisely because the
   crates behind it do not promise semver, and the surface is not settled.
-- **Signing in needs `portal-client`, which is not published.** It writes the
-  token store this crate reads, so a consumer who only ran
-  `cargo add isekai-sdk` cannot get a credential yet — see
-  [Five minutes to an echo](#five-minutes-to-an-echo). An unattended route
-  exists in the shape of provisioning keys and Enrollment Keys (`Sdk::redeem`
-  answers `Redeemed::ProvisioningKey`), and it is not documented here yet.
+- **Signing in goes through a separate tool.** `portal-client` writes the token
+  store this crate reads, and it is a binary from the
+  [Releases page](https://github.com/seera-networks/ISEKAI-link/releases) rather
+  than a crate — so getting a credential is a download and a browser once, not
+  `cargo add`. An unattended route exists in the shape of provisioning keys and
+  Enrollment Keys (`Sdk::redeem` answers `Redeemed::ProvisioningKey`); it is not
+  documented here yet.
 - **The shortest working program is nearer forty lines than twenty**, and all
   of the length is sign-in: the credential, the key and the two URLs are
   explicit on purpose, because each is a decision. A thin constructor over a
