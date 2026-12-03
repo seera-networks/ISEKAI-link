@@ -63,20 +63,20 @@ import java.net.URL
 // UI, per the plan's minimal-UI scope.
 internal const val IDENTITY_URL = "https://identity.isekai.tools:9443"
 internal const val PROXY_URL = "https://link.isekai.tools:6443"
-// Deliberately NOT portal-core's own default ("isekai-portal-v1"): the
-// Identity API rejects that protocol string for this account with 403
-// protocol-not-allowed (confirmed against a brand-new, never-registered
-// Endpoint key too, so it is an account/tenant-level allowlist, not a
-// per-Endpoint registration issue). "isekai-validator-v1" is camera-client's
-// protocol string, already authorized for this account, and portal-server on
-// the Jetson is deliberately started with --protocol isekai-validator-v1 to
-// match. Whatever this app uses here MUST match portal-server's --protocol
-// flag exactly, or pairing silently succeeds (a Grant is protocol-scoped but
-// pairing itself doesn't check reachability) while every subsequent connect
-// fails with "nothing reachable" -- hit exactly this after switching this
-// constant to "isekai-portal-v1" without updating portal-server's flag to
-// match, then again the other way around.
-internal const val PROTOCOL = "isekai-validator-v1"
+// portal-core's own default, the same one portal-server and portal-client use
+// when started without --protocol, so the app reaches a server set up the way
+// docs/portal.md says. It MUST match the server's protocol exactly: pairing
+// succeeds either way (a Grant is protocol-scoped, but pairing doesn't check
+// reachability), and every connect then fails with "nothing reachable".
+//
+// Until now this was "isekai-validator-v1", camera-client's old name, because
+// in October the Identity API answered 403 protocol-not-allowed for
+// isekai-portal-v1 on our tenant. What an account may use is the Identity
+// server's ceiling -- INDIVIDUAL_PROTOCOLS for accounts without an
+// organisation, DEFAULT_PROTOCOLS for organisation tenants, or a per-user row
+// (ISEKAI-identity's README) -- so this only works for accounts whose ceiling
+// carries isekai-portal-v1. Same change as the chat app on main (#422).
+internal const val PROTOCOL = "isekai-portal-v1"
 
 /**
  * Which LLM server on the Jetson the chat goes to. Each is its own entry in
