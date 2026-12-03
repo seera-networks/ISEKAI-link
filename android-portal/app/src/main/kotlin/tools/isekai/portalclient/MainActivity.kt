@@ -106,6 +106,28 @@ private sealed interface SessionNews {
     data class Rtt(override val attempt: Long, val millis: Double) : SessionNews
 }
 
+/**
+ * What to do about Identity's "could not verify" answer, or null for any other
+ * error.
+ *
+ * Identity says that both for a bad signature and for an Endpoint it cannot
+ * find in the tenant the Auth0 token names (rust/isekai-p2p's config.rs). On a
+ * phone it is the second: this app's key was registered under one sign-in -- an
+ * organization, or "Continue with personal account" -- and the current sign-in
+ * is the other. Signing out keeps the key, so signing back in the other way is
+ * enough to hit it. The raw text names neither way out and talks about
+ * `--organization`, a flag this app does not have.
+ */
+private fun signInMismatchHint(e: Throwable): String? =
+    if (e.message?.contains("Identity could not verify") == true) {
+        "this phone was set up with a different sign-in (an organization or a " +
+            "personal account). Sign out and sign in the same way as the first " +
+            "time, or clear this app's data (Settings > Apps > Portal Client > " +
+            "Storage) to start over."
+    } else {
+        null
+    }
+
 /** "relay" or "direct", and the round trip once there is one. */
 private fun routeLine(route: PathStatus?, rttMs: Double?): String? {
     val where = when {
@@ -528,8 +550,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             return Attempt.GiveUp
         } catch (e: Exception) {
             statusIsError = true
-            status = "$reason failed: ${e.message}"
-            return Attempt.Failed
+            val hint = signInMismatchHint(e)
+            status = "$reason failed: ${hint ?: e.message}"
+            // Retrying cannot fix a sign-in mismatch, so stop, as for AuthError.
+            return if (hint != null) Attempt.GiveUp else Attempt.Failed
         } finally {
             connecting = false
         }
@@ -949,7 +973,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                                 if (kept) "" else " (could not be saved -- this app will ask to pair again next launch)"
                         } catch (e: Exception) {
                             statusIsError = true
-                            status = "Pair failed: ${e.message}"
+                            status = "Pair failed: ${signInMismatchHint(e) ?: e.message}"
                         } finally {
                             busy = false
                         }
