@@ -2565,8 +2565,6 @@ dependencies = [
 [[package]]
 name = "h3-msquic-async"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3372e0fecafc3ed89be3026767f1067d3974728afad3f2bbd86e8ae54f58ee2"
 dependencies = [
  "bytes",
  "futures",
@@ -3454,8 +3452,6 @@ dependencies = [
 [[package]]
 name = "msquic-async"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a09b98d72c8ae9f07dd972c6e2649b19135eb65c4392327cb655d2082ee20bab"
 dependencies = [
  "bytes",
  "futures-io",
@@ -5236,8 +5232,6 @@ dependencies = [
 [[package]]
 name = "seera-axum-h3"
 version = "0.0.7-p1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d8beaeb544cedcc45d11975e2ce4433af13e7e30c1f94565213116a87358e022"
 dependencies = [
  "axum",
  "futures",
@@ -5290,8 +5284,6 @@ dependencies = [
 [[package]]
 name = "seera-h3-util"
 version = "0.0.7-p1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c62b558d8b4b6e58efbcd636bcbd641b19d83ea3257e1d949285bdb1a3557daa"
 dependencies = [
  "bytes",
  "futures",
@@ -5307,8 +5299,6 @@ dependencies = [
 [[package]]
 name = "seera-msquic"
 version = "2.7.0-beta"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f06c040f2fa59b192a0cc33c4a73ba313437fac656b5cfe32a87de263706c9c"
 dependencies = [
  "bitflags 2.13.0",
  "c-types",
