@@ -45,8 +45,8 @@ async fn signing_in() -> Result<Sdk, Failed> {
     );
 
     let sdk = Sdk::open(P2pConfig {
-        identity_url: "https://identity.example".to_owned(),
-        proxy_url: "https://proxy.example".to_owned(),
+        identity_url: "https://identity.isekai.tools:9443".to_owned(),
+        proxy_url: "https://link.isekai.tools:6443".to_owned(),
         identity_http3: false,
         credential: Credential::auth0(
             Auth0TokenSource::auth0_token(source.as_ref()).await?,
