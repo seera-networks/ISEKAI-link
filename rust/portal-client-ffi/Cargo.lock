@@ -1054,12 +1054,10 @@ dependencies = [
 [[package]]
 name = "h3-msquic-async"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b3372e0fecafc3ed89be3026767f1067d3974728afad3f2bbd86e8ae54f58ee2"
 dependencies = [
  "bytes",
  "futures",
- "msquic-async 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "msquic-async",
  "seera-h3",
  "seera-h3-datagram",
  "tokio",
@@ -1400,7 +1398,7 @@ dependencies = [
  "base64",
  "isekai-link-utils",
  "isekai-p2p-core",
- "msquic-async 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "msquic-async",
  "openssl",
  "rand 0.8.7",
  "rcgen",
@@ -1647,24 +1645,7 @@ dependencies = [
  "hex",
  "libc",
  "rangemap",
- "seera-msquic 2.7.0-beta",
- "thiserror 1.0.69",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "msquic-async"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a09b98d72c8ae9f07dd972c6e2649b19135eb65c4392327cb655d2082ee20bab"
-dependencies = [
- "bytes",
- "futures-io",
- "hex",
- "libc",
- "rangemap",
- "seera-msquic 2.7.0-beta (registry+https://github.com/rust-lang/crates.io-index)",
+ "seera-msquic",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
@@ -1968,7 +1949,7 @@ dependencies = [
  "anyhow",
  "isekai-privacy",
  "isekai-sdk",
- "msquic-async 0.6.0",
+ "msquic-async",
  "portal-core",
  "thiserror 2.0.20",
  "tokio",
@@ -1986,7 +1967,7 @@ dependencies = [
  "bytes",
  "isekai-p2p",
  "isekai-privacy",
- "msquic-async 0.6.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "msquic-async",
  "regex",
  "serde",
  "serde_json",
@@ -2467,8 +2448,6 @@ dependencies = [
 [[package]]
 name = "seera-h3-util"
 version = "0.0.7-p1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c62b558d8b4b6e58efbcd636bcbd641b19d83ea3257e1d949285bdb1a3557daa"
 dependencies = [
  "bytes",
  "futures",
@@ -2484,20 +2463,6 @@ dependencies = [
 [[package]]
 name = "seera-msquic"
 version = "2.7.0-beta"
-dependencies = [
- "bitflags",
- "c-types",
- "cmake",
- "dtor",
- "libc",
- "socket2",
-]
-
-[[package]]
-name = "seera-msquic"
-version = "2.7.0-beta"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f06c040f2fa59b192a0cc33c4a73ba313437fac656b5cfe32a87de263706c9c"
 dependencies = [
  "bitflags",
  "c-types",
