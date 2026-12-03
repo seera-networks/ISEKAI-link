@@ -1,5 +1,6 @@
 package tools.isekai.portalclient
 
+import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
@@ -14,6 +15,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -77,6 +79,12 @@ private const val PROTOCOL = "isekai-portal-v1"
  * Lemonade on the Jetson currently fronts the same Ollama as a "cloud"
  * provider, hence the `ollama.` prefix on its model id -- same weights, but
  * reached through Lemonade's OpenAI-style API instead of Ollama's own.
+ */
+/**
+ * `model` is only the first choice: once connected, the app lists the models
+ * the server actually has (`listModels`) and the person picks one. It is kept
+ * as the default because the demo and the guides name it, and a server that
+ * has it gets it selected without anyone touching the picker.
  */
 private enum class Backend(val label: String, val service: String, val model: String) {
     OLLAMA("Ollama", "ollama", "qwen3.5:4b"),
@@ -409,7 +417,36 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 
     var backend by remember { mutableStateOf(Backend.OLLAMA) }
 
+    // **The model is the tester's choice, not the app's.** A fixed model only
+    // worked on servers that happened to have it; anyone else got an HTTP 404
+    // from Ollama or Lemonade on the first Send. Listed from the server once
+    // the session is up, remembered per backend across launches.
+    val modelPrefs = remember { context.getSharedPreferences("chat_model", Context.MODE_PRIVATE) }
+    var models by remember { mutableStateOf(listOf<String>()) }
+    var model by remember { mutableStateOf(Backend.OLLAMA.model) }
+    var modelsError by remember { mutableStateOf<String?>(null) }
+
     var prompt by remember { mutableStateOf("") }
+
+    LaunchedEffect(localPort, backend) {
+        val saved = modelPrefs.getString(backend.service, null)
+        model = saved ?: backend.model
+        val port = localPort
+        if (port == null) {
+            models = emptyList()
+            modelsError = null
+            return@LaunchedEffect
+        }
+        val listed = runCatching { withContext(Dispatchers.IO) { listModels(port, backend) } }
+        models = listed.getOrDefault(emptyList())
+        modelsError = listed.exceptionOrNull()?.let { "Could not list models: ${it.message}" }
+        // Keep the saved choice if the server still has it, else the default
+        // if it has that, else the first one it lists. An empty or failed list
+        // leaves `model` alone: Send then says what the server answered.
+        if (models.isNotEmpty() && model !in models) {
+            model = if (backend.model in models) backend.model else models.first()
+        }
+    }
     var chatLog by remember { mutableStateOf(listOf<Pair<String, String>>()) } // (who, text)
 
     // Sent as Ollama's "system" field on every request -- see
@@ -796,6 +833,37 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             }
         }
 
+        if (localPort != null) {
+            var expanded by remember { mutableStateOf(false) }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Model", style = MaterialTheme.typography.bodyMedium)
+                Box {
+                    OutlinedButton(
+                        onClick = { expanded = true },
+                        enabled = models.isNotEmpty() && !busy,
+                    ) { Text(model) }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        for (m in models) {
+                            DropdownMenuItem(
+                                text = { Text(m) },
+                                onClick = {
+                                    model = m
+                                    modelPrefs.edit().putString(backend.service, m).apply()
+                                    expanded = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            modelsError?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
+
         for ((who, text) in chatLog) {
             Text(
                 "$who: $text",
@@ -831,14 +899,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     // whole time, rather than sitting quiet for a minute-plus.
                     val who = backend.service
                     val target = backend
+                    val targetModel = model
                     chatLog = chatLog + ("you" to userPrompt) + (who to "")
                     prompt = ""
                     busy = true
                     scope.launch {
                         try {
                             val stream = when (target) {
-                                Backend.OLLAMA -> askOllamaChatStream(port, target.model, history, userPrompt, systemPrompt)
-                                Backend.LEMONADE -> askLemonadeChatStream(port, target.model, history, userPrompt, systemPrompt)
+                                Backend.OLLAMA -> askOllamaChatStream(port, targetModel, history, userPrompt, systemPrompt)
+                                Backend.LEMONADE -> askLemonadeChatStream(port, targetModel, history, userPrompt, systemPrompt)
                             }
                             stream.collect { delta ->
                                 val last = chatLog.last()
@@ -1087,6 +1156,50 @@ private fun LabeledField(
  * replies: real bytes keep crossing the tunnel the whole time generation
  * runs, rather than sitting quiet for a minute-plus.
  */
+/**
+ * The chat models the server behind [port] has, by the name its chat API takes.
+ *
+ * Ollama: `/api/tags`, every pulled model. Lemonade: `/api/v1/models`, only
+ * downloaded ones labelled `chat`, so embedding and speech models stay out of
+ * a chat picker. Blocking; call it off the main thread.
+ */
+private fun listModels(port: Int, backend: Backend): List<String> {
+    val path = when (backend) {
+        Backend.OLLAMA -> "/api/tags"
+        Backend.LEMONADE -> "/api/v1/models"
+    }
+    val conn = URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection
+    conn.connectTimeout = 10_000
+    conn.readTimeout = 20_000
+    try {
+        val code = conn.responseCode
+        if (code !in 200..299) throw RuntimeException("HTTP $code")
+        val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        val names = mutableListOf<String>()
+        when (backend) {
+            Backend.OLLAMA -> {
+                val arr = json.optJSONArray("models") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.optString("name")?.takeIf { it.isNotEmpty() }?.let(names::add)
+                }
+            }
+            Backend.LEMONADE -> {
+                val arr = json.optJSONArray("data") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    if (!m.optBoolean("downloaded", true)) continue
+                    val labels = m.optJSONArray("labels")
+                    val isChat = labels == null || (0 until labels.length()).any { labels.optString(it) == "chat" }
+                    if (isChat) m.optString("id").takeIf { it.isNotEmpty() }?.let(names::add)
+                }
+            }
+        }
+        return names.sorted()
+    } finally {
+        conn.disconnect()
+    }
+}
+
 private fun askOllamaChatStream(
     port: Int,
     model: String,
