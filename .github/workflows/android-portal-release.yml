@@ -86,6 +86,12 @@ jobs:
           targets: aarch64-linux-android
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
+      # Same check as android.yml's portal-app job (#420): the Gradle build runs
+      # `cargo ndk` without `--locked`, so a stale portal-client-ffi Cargo.lock
+      # would be rewritten silently during a release build instead of failing.
+      - name: Check the FFI lockfile is current
+        run: cargo metadata --locked --format-version 1 > /dev/null
+        working-directory: rust/portal-client-ffi
 
       # Written to the runner's temp directory, outside the checkout, so no
       # later step can pick it up as a source file or upload it by accident.
@@ -94,12 +100,17 @@ jobs:
         env:
           KEYSTORE_B64: ${{ secrets.PORTAL_SIGNING_KEYSTORE_B64 }}
         run: |
+          set -euo pipefail
           if [ -z "$KEYSTORE_B64" ]; then
             echo "::warning::no signing secrets; building unsigned and publishing nothing"
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # pipefail + the size check make a truncated or mis-pasted secret
+          # fail here, by name, rather than later as a Gradle keystore error:
+          # this is the one input nobody can reproduce locally.
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/portal.jks"
+          test -s "$RUNNER_TEMP/portal.jks" || { echo "::error::PORTAL_SIGNING_KEYSTORE_B64 decodes to an empty file"; exit 1; }
           echo "PORTAL_SIGNING_KEYSTORE=$RUNNER_TEMP/portal.jks" >> "$GITHUB_ENV"
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
@@ -170,17 +181,22 @@ jobs:
         with:
           name: portal-android
           path: dist
-      # Attach if the release exists, create it if not, with `--repo` on every
-      # call because there is no checkout: `portal.yml`'s publish step explains
-      # all three.
+      # Create the release, or attach to it if another workflow got there
+      # first, with `--repo` on every call because there is no checkout:
+      # `portal.yml`'s publish step explains both.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*
-          else
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-              --title "$GITHUB_REF_NAME" --generate-notes dist/*
-          fi
+          # Create first and attach if that fails, not "view, then create or
+          # upload": portal.yml, camera-apps.yml and android-portal-release.yml
+          # all publish to the same tag, and two of them asking "is there a
+          # release?" at the same moment both hear no, so the slower create
+          # fails and its files are never attached. Here the slower one just
+          # lands in the upload. A release cut from the GitHub UI (which makes
+          # it before any job runs) takes the same path. Both failing still
+          # fails the job.
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" --generate-notes dist/* \
+            || gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber dist/*
