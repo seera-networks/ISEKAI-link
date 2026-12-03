@@ -79,8 +79,7 @@ private const val PROTOCOL = "isekai-portal-v1"
  * Lemonade on the Jetson currently fronts the same Ollama as a "cloud"
  * provider, hence the `ollama.` prefix on its model id -- same weights, but
  * reached through Lemonade's OpenAI-style API instead of Ollama's own.
- */
-/**
+ *
  * `model` is only the first choice: once connected, the app lists the models
  * the server actually has (`listModels`) and the person picks one. It is kept
  * as the default because the demo and the guides name it, and a server that
@@ -1136,27 +1135,6 @@ private fun LabeledField(
 }
 
 /**
- * Streams Ollama's `/api/chat` (`stream: true`, the default) through the
- * local port the portal tunnel bound, emitting each response fragment as it
- * arrives rather than blocking for the whole reply. Ollama's streaming wire
- * format is newline-delimited JSON objects, one per fragment, the last one
- * carrying `"done": true`.
- *
- * `/api/chat` rather than `/api/generate`: Ollama itself keeps no state
- * between requests either way, so multi-turn memory only exists if the
- * client resends the conversation -- `history` (everything in `chatLog`
- * before this turn) is what makes that happen, translated into `/api/chat`'s
- * `messages` array (`"you"` -> `role: "user"`, `"ollama"` -> `role:
- * "assistant"`; `"error"` entries are skipped, they're not real conversation
- * content). Before this, every request sent only the current turn's text --
- * qwen had nothing to remember because nothing prior was ever sent to it.
- *
- * Streaming itself (vs. the one-shot `stream: false` this replaced first)
- * is what avoids the long-silent-wait issue that killed non-streamed
- * replies: real bytes keep crossing the tunnel the whole time generation
- * runs, rather than sitting quiet for a minute-plus.
- */
-/**
  * The chat models the server behind [port] has, by the name its chat API takes.
  *
  * Ollama: `/api/tags`, every pulled model. Lemonade: `/api/v1/models`, only
@@ -1200,6 +1178,27 @@ private fun listModels(port: Int, backend: Backend): List<String> {
     }
 }
 
+/**
+ * Streams Ollama's `/api/chat` (`stream: true`, the default) through the
+ * local port the portal tunnel bound, emitting each response fragment as it
+ * arrives rather than blocking for the whole reply. Ollama's streaming wire
+ * format is newline-delimited JSON objects, one per fragment, the last one
+ * carrying `"done": true`.
+ *
+ * `/api/chat` rather than `/api/generate`: Ollama itself keeps no state
+ * between requests either way, so multi-turn memory only exists if the
+ * client resends the conversation -- `history` (everything in `chatLog`
+ * before this turn) is what makes that happen, translated into `/api/chat`'s
+ * `messages` array (`"you"` -> `role: "user"`, `"ollama"` -> `role:
+ * "assistant"`; `"error"` entries are skipped, they're not real conversation
+ * content). Before this, every request sent only the current turn's text --
+ * qwen had nothing to remember because nothing prior was ever sent to it.
+ *
+ * Streaming itself (vs. the one-shot `stream: false` this replaced first)
+ * is what avoids the long-silent-wait issue that killed non-streamed
+ * replies: real bytes keep crossing the tunnel the whole time generation
+ * runs, rather than sitting quiet for a minute-plus.
+ */
 private fun askOllamaChatStream(
     port: Int,
     model: String,
