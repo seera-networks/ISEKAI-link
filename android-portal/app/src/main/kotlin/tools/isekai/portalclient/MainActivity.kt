@@ -1135,6 +1135,15 @@ private fun LabeledField(
 }
 
 /**
+ * `content` as text, or "" when it is missing or JSON `null`. org.json's
+ * `optString` turns a JSON `null` into the four letters "null", and
+ * llama.cpp-backed Lemonade models open every stream with
+ * `"delta":{"role":"assistant","content":null}`, which showed up as
+ * "nullHello!" in the chat.
+ */
+private fun JSONObject.contentText(): String = if (isNull("content")) "" else optString("content", "")
+
+/**
  * The chat models the server behind [port] has, by the name its chat API takes.
  *
  * Ollama: `/api/tags`, every pulled model. Lemonade: `/api/v1/models`, only
@@ -1244,7 +1253,7 @@ private fun askOllamaChatStream(
         for (line in lines) {
             if (line.isBlank()) continue
             val obj = JSONObject(line)
-            val fragment = obj.optJSONObject("message")?.optString("content", "") ?: ""
+            val fragment = obj.optJSONObject("message")?.contentText() ?: ""
             if (fragment.isNotEmpty()) emit(fragment)
             if (obj.optBoolean("done", false)) break
         }
@@ -1326,7 +1335,7 @@ private fun askLemonadeChatStream(
             val obj = JSONObject(data)
             obj.optJSONObject("error")?.let { throw RuntimeException(it.optString("message", it.toString())) }
             val fragment = obj.optJSONArray("choices")?.optJSONObject(0)
-                ?.optJSONObject("delta")?.optString("content", "") ?: ""
+                ?.optJSONObject("delta")?.contentText() ?: ""
             if (fragment.isNotEmpty()) emit(fragment)
         }
     }
