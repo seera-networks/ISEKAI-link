@@ -7,6 +7,14 @@ name = "portal-client-ffi"
 # and it *is* shipped: the Android portal app links it as a cdylib.
 version = "0.10.5"
 edition = "2021"
+# MIT, like the rest of the repository -- spelled out because this crate's
+# workspace is its own, so `license.workspace` has nothing to inherit from.
+license = "MIT"
+# **Not for crates.io, and now it says so.** It is linked into the Android app
+# as a cdylib and depends on the submodule forks by path, which crates.io does
+# not allow at all -- so publishing it could never work, and `cargo deny` reads
+# the absence of this line as "public" and refuses those paths.
+publish = false
 
 # Standalone workspace root, same reasoning as portal-server/portal-client:
 # not added to the parent rust/Cargo.toml's members, per the user's

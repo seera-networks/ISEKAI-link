@@ -1,6 +1,8 @@
 [package]
 name = "camera-client"
 version.workspace = true
+# The repository is MIT; inherited so there is one copy of the name.
+license.workspace = true
 edition = "2024"
 
 [dependencies]

@@ -1,0 +1,91 @@
+# What `cargo deny` is allowed to find, and why.
+#
+# Four checks run: `advisories` against the RUSTSEC database, `licenses`
+# against the list below, `bans` for duplicate and forbidden crates, and
+# `sources` for where code is allowed to come from. CI runs all four on every
+# push; `.github/workflows/cargo-deny.yml` says why it carries no path filter.
+
+[advisories]
+# **Each entry is a decision with a reason, not a silence.** An advisory listed
+# here has been read and found either unreachable or unfixable from this
+# repository; anything else is a build failure, which is the point.
+ignore = [
+    # `rsa 0.9` reaches us only through `jsonwebtoken` inside our own
+    # `seera-tower-jwt` fork, and the fix is `rsa 0.10` -- a change in that
+    # fork, not here. The attack needs an attacker who can time our RSA
+    # private-key operations, and this stack performs none: the Endpoint
+    # keypair is ECDSA P-256 (`p256`), and `jsonwebtoken` carries RSA because
+    # it supports the algorithm, not because anything here selects it.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 arrives with jsonwebtoken; no RSA private key exists in this stack. Fix belongs in seera-tower-jwt." },
+
+    # `crypto-bigint 0.5` comes with the P-256 stack (`elliptic-curve`,
+    # `rfc6979`), which *is* on the signing path, so this one is real: the
+    # advisory is about operations meant to be constant-time that may branch on
+    # secrets depending on compiler and CPU. It cannot be fixed by updating --
+    # `elliptic-curve 0.13`/`0.14` both want `crypto-bigint 0.5`, and 0.7 is
+    # where the fix is. Tracked rather than dismissed; the dependants have to
+    # move first.
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 is what elliptic-curve 0.13/0.14 depend on; no release of theirs takes a fixed one yet." },
+
+    # AVX-512 only, and nothing here selects that backend: `curve25519-dalek`
+    # picks `simd` (AVX2) or `serial`, and the advisory says both are
+    # unaffected. It arrives through `ed25519-dalek` under the same
+    # `jsonwebtoken`, for an algorithm this stack does not use either.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only, which is not selected; arrives with jsonwebtoken's ed25519 support." },
+
+    # Unmaintained, not a vulnerability, and a **dev-dependency of
+    # `channel-masque` alone** -- so it is in our tests and in nothing we
+    # publish or ship. The migration is to `rustls-pki-types`' `PemObject`.
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained; dev-dependency of channel-masque only, so it ships nowhere." },
+]
+
+[licenses]
+# Every licence the tree actually carries, and nothing else -- so a new one
+# arriving is a failure somebody has to look at rather than a silent addition.
+allow = [
+    # The two that cover almost everything.
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    # Permissive, and all present today.
+    "0BSD",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    # **The one worth knowing about.** All eight MPL-2.0 crates are `uniffi*`,
+    # Mozilla's binding generator, which is how the Android and iOS FFI exists.
+    # MPL-2.0 is file-level copyleft: it reaches files from those crates, not
+    # ours, and we use them unmodified.
+    "MPL-2.0",
+    # Fonts, AND-ed onto a permissive licence rather than offered as a choice:
+    # `epaint_default_fonts` carries OFL-1.1 and Ubuntu-font-1.0 on top of
+    # `MIT OR Apache-2.0`, so both have to be allowed for egui to resolve.
+    # (`jpeg-encoder`'s IJG is deliberately absent: it is behind a feature
+    # nothing enables today, so allowing it would be allowing something
+    # unexamined.)
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+[bans]
+# **A warning, not a failure.** Three hundred dependencies have duplicate
+# versions in the ordinary course of things, and a hard failure here would
+# block on somebody else's release schedule. Worth reading in the log.
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Everything comes from crates.io or from a path inside this repository (the
+# submodule forks). A git dependency appearing would be a change of policy --
+# #416 moved every fork to the registry on purpose.
+unknown-registry = "deny"
+unknown-git = "deny"

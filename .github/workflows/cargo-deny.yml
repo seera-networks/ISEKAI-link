@@ -1,0 +1,53 @@
+name: Dependencies
+
+# **What the lockfiles let in.** Four questions, asked of the resolved graph
+# rather than of the manifests: is anything in it under a RUSTSEC advisory, is
+# every licence one we have agreed to, is anything duplicated or wildcarded,
+# and did it all come from somewhere we allow. `rust/deny.toml` holds the
+# policy, with a reason beside every exception.
+#
+# **No path filter**, for the reason `secrets.yml` and `workflow-paths.yml`
+# give about theirs: a rule a pull request can be shaped to skip is worth
+# nothing. This one has a second reason -- an advisory lands in the database
+# without anything in this repository changing, so "watch the files that
+# matter" is not a question with an answer here.
+#
+# Both lockfiles, because `portal-client-ffi` resolves its own and the Android
+# app ships what that one chose. One policy file for the pair: a dependency is
+# acceptable or it is not, whichever workspace reached it.
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: Nothing the lockfiles should not carry
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      # The forks are path dependencies, so the graph does not resolve without
+      # their manifests -- the same reason `workflow-paths.yml` fetches them.
+      - uses: ./.github/actions/submodules
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: rust
+      # `@v2` is the action's major series, so it does move under us -- and a
+      # stricter default arriving on its own would fail a pull request that
+      # changed nothing. That is the trade for not pinning a SHA that nobody
+      # would remember to bump; the policy lives in `deny.toml` either way, and
+      # `arguments` goes before the command because `--config` is a global flag
+      # of `cargo deny`, not of `check`.
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rust/Cargo.toml
+          # `check` with no arguments runs all four.
+          command: check
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          manifest-path: rust/portal-client-ffi/Cargo.toml
+          arguments: --config rust/deny.toml
+          command: check

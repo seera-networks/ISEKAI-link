@@ -1,6 +1,8 @@
 [package]
 name = "isekai-examples"
 version.workspace = true
+# The repository is MIT; inherited so there is one copy of the name.
+license.workspace = true
 edition = "2021"
 # Nothing here is a library and nothing is published; the crate exists so the
 # two binaries have somewhere to live that is **outside** `isekai-sdk`.
