@@ -20,10 +20,11 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use isekai_p2p::agent::{pairing_code_from_input, EndpointKey};
-use isekai_p2p::auth::Auth0TokenSource;
-use isekai_p2p::auth0::{Auth0Config, Auth0Tokens, RefreshingAuth0Token};
-use isekai_p2p::{P2pConfig, PeerDirectory};
+use isekai_sdk::{
+    redeems_as, Auth0Config, Auth0TokenSource, Auth0Tokens, Credential, Deadlines, EndpointKey,
+    Narrowing, P2pConfig, Redeemed, RefreshingAuth0Token, Sdk, ENROLLMENT_KEY_PREFIX,
+    PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
+};
 use portal_core::session::{connect as session_connect, Reach};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -71,8 +72,37 @@ pub struct PortalConfig {
     pub service: String,
     pub expected_endpoint: String,
     pub register: bool,
+    /// What this Endpoint is called in the owner's own listing.
+    ///
+    /// **The app's decision, not the SDK's default** (D6 = A). It was fixed
+    /// here as `portal-client-android`, which is a reasonable thing for *this*
+    /// app to say and not something a library should decide for every caller:
+    /// a person with two phones cannot tell their registrations apart. Empty
+    /// keeps the old string, so a caller that does not care need not choose.
+    ///
+    /// **Read when the Endpoint is created, and never again.** It reaches the
+    /// wire only through `register`/`enroll` (`isekai-p2p`'s `config.rs`), and
+    /// a second registration of the same keypair answers `409`, which that
+    /// module logs as "already registered; issuing instead" and carries on
+    /// from. So this names *new* Endpoints: an install that has already paired
+    /// keeps the name it registered under until its keypair is replaced.
+    /// Changing it is not a rename.
+    pub device_name: String,
+    /// The protocols to narrow the Endpoint Token to, if any.
+    ///
+    /// **Empty is the ceiling**, which is what this app had: a token carrying
+    /// every protocol its user is entitled to. Naming one — the service this
+    /// app actually forwards — keeps a stolen token from reaching the rest
+    /// (§3.1 of the identity spec, and `portal-client --agent` does the same
+    /// for the same reason).
+    ///
+    /// The other two axes of a narrowing, `permissions` and `gateways`, are not
+    /// here: nothing in this app has a use for them yet, and a record field
+    /// cannot be added later without a change that reaches Kotlin and Swift —
+    /// which is the trade this chose deliberately (`p2p_sdk_design.md` D6).
+    pub protocols: Vec<String>,
 }
-isekai_p2p::redacted_debug!(
+isekai_sdk::redacted_debug!(
     PortalConfig {
         identity_url,
         proxy_url,
@@ -80,6 +110,8 @@ isekai_p2p::redacted_debug!(
         service,
         expected_endpoint,
         register,
+        device_name,
+        protocols,
     } redacting { auth0_token }
 );
 
@@ -97,6 +129,41 @@ pub fn endpoint_id_of(pem: String) -> Result<String, PortalError> {
         .map_err(|e| PortalError::InvalidKey(e.to_string()))
 }
 
+/// The privacy policy this build carries, for the screen shown before anything
+/// else.
+///
+/// Comes from the core rather than a copy in the app bundle so this app, the
+/// camera apps and the CLIs cannot end up asking agreement to slightly
+/// different documents. Same shape as `isekai-client-ffi`'s, read straight
+/// from `isekai-privacy` rather than through `camera-core`, which this crate
+/// does not depend on.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PrivacyPolicy {
+    /// What was agreed to. Store it with the answer: agreement to one text is
+    /// not agreement to the next, and comparing this is how a revised policy
+    /// gets asked again.
+    pub version: String,
+    /// The canonical, always-current copy of each rendering. The text below is
+    /// what is shown and what works with no network; these stay current, and
+    /// are per language so the link matches what is on screen.
+    pub url_ja: String,
+    pub url_en: String,
+    pub text_ja: String,
+    pub text_en: String,
+}
+
+/// The policy to show, and the version to record alongside the answer.
+#[uniffi::export]
+pub fn privacy_policy() -> PrivacyPolicy {
+    PrivacyPolicy {
+        version: isekai_privacy::VERSION.to_owned(),
+        url_ja: isekai_privacy::URL_JA.to_owned(),
+        url_en: isekai_privacy::URL_EN.to_owned(),
+        text_ja: isekai_privacy::TEXT_JA.to_owned(),
+        text_en: isekai_privacy::TEXT_EN.to_owned(),
+    }
+}
+
 fn build_p2p_config(
     config: &PortalConfig,
     key: EndpointKey,
@@ -107,23 +174,241 @@ fn build_p2p_config(
         identity_url: config.identity_url.clone(),
         identity_http3: false,
         proxy_url: config.proxy_url.clone(),
-        credential: isekai_p2p::Credential::auth0(config.auth0_token.clone(), auth0, register),
+        credential: Credential::auth0(config.auth0_token.clone(), auth0, register),
         protocol: config.protocol.clone(),
-        device_name: Some("portal-client-android".to_owned()),
+        device_name: Some(match config.device_name.trim() {
+            "" => DEFAULT_DEVICE_NAME.to_owned(),
+            named => named.to_owned(),
+        }),
         token_ttl: None,
         key,
-        narrowing: Default::default(),
+        narrowing: Narrowing {
+            // **Empty means the ceiling, not "no protocols".** `None` is what
+            // asks for everything the user is entitled to, which is what this
+            // app had before it could say otherwise.
+            protocols: {
+                let protocols = protocols_of(config);
+                (!protocols.is_empty()).then_some(protocols)
+            },
+            ..Default::default()
+        },
     }
 }
+
+/// The protocols this config asks for, as the wire and the check should both
+/// read them.
+///
+/// **Trimmed, and blanks dropped**, the same as `device_name` beside it.
+/// Kotlin trims every string it puts in this record, so padding here is a
+/// paste rather than a request -- and an untrimmed entry makes
+/// [`check_narrowing`] refuse with a message whose two halves look identical
+/// on screen. A list of nothing but blanks asks for the ceiling: the other
+/// reading is a token carrying a protocol named `""`, which is the "issued
+/// `200` and can never connect" case `Narrowing` documents.
+fn protocols_of(config: &PortalConfig) -> Vec<String> {
+    config
+        .protocols
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Where a session is in its life.
+///
+/// **Four states, not the camera's five.** `isekai-client-ffi`'s
+/// `ConnectionState` has `Streaming` between `Connected` and the end, because
+/// its connection being up and *video arriving* are different moments. A
+/// forward has no such gap: the port is bound or it is not. What it has
+/// instead is a distinction the camera's `Closed`/`Failed` pair does not
+/// draw — **who ended it** — because that is the question the app's reconnect
+/// logic asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum SessionState {
+    /// Opening the proxy connection and reaching the peer. Reported before
+    /// [`connect`] returns, so a caller that wants to show a wait which can
+    /// last `APP_CONNECT_DEADLINE` has something to show it from -- the
+    /// Android app does not, because the call site it blocks in already
+    /// knows.
+    Connecting,
+    /// The local port is bound and traffic can flow. The detail is the port,
+    /// which is also [`PortalSession::local_port`].
+    Forwarding,
+    /// The app asked for it to end — [`PortalSession::disconnect`], or the
+    /// handle going away.
+    Closed,
+    /// It ended on its own, and the detail says which way: a Grant that was
+    /// revoked, or the peer connection going (an idle timeout, a relay leg
+    /// the proxy moved elsewhere, a direct path that stalled with no relay
+    /// left behind it).
+    ///
+    /// **This is the one worth having a callback for.** Everything else the
+    /// app already knows, because it asked for it.
+    Ended,
+}
+
+/// One end of one path, as text because an address is for showing.
+///
+/// The same record `isekai-client-ffi` has, and for the same reason: a phone
+/// has no other way to see which route it is on.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PathInfo {
+    pub local: String,
+    pub remote: String,
+}
+
+impl PathInfo {
+    fn new((local, remote): (SocketAddr, SocketAddr)) -> Self {
+        Self {
+            local: local.to_string(),
+            remote: remote.to_string(),
+        }
+    }
+}
+
+/// Which route the forward is on, and which ones it could move to.
+///
+/// **`on_relay` says where the traffic is, not what exists.** A direct path
+/// that has validated is held open and kept warm whether or not it is
+/// carrying anything, which is what makes moving onto it instant.
+///
+/// `relay` is `None` for a connection whose relay leg has gone with nothing in
+/// its place -- **not the same as being on a direct path**, and the difference
+/// is the one `portal_core::path` exists to keep: there is nothing left to
+/// fall back to.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PathStatus {
+    /// The relay path, while it can still be fallen back to.
+    pub relay: Option<PathInfo>,
+    /// The direct paths this connection has, **including the one carrying
+    /// traffic**. More than one is possible, which is why this is a list
+    /// where the camera's equivalent is an `Option`.
+    ///
+    /// Against a peer with no multipath there are no path ids to table, so
+    /// the only entry is the one in use -- see `Paths::snapshot`, which is
+    /// what keeps this from saying "on a direct path" beside an empty list.
+    pub direct: Vec<PathInfo>,
+    /// Whether the relay is carrying traffic right now.
+    pub on_relay: bool,
+}
+
+impl From<portal_core::path::PathSnapshot> for PathStatus {
+    fn from(snapshot: portal_core::path::PathSnapshot) -> Self {
+        Self {
+            relay: snapshot.relay.map(PathInfo::new),
+            direct: snapshot.direct.into_iter().map(PathInfo::new).collect(),
+            on_relay: snapshot.carrying.is_none(),
+        }
+    }
+}
+
+/// What a session tells the app without being asked.
+///
+/// **The precedent is `isekai-client-ffi`'s `FrameSink`**, which has passed
+/// state, paths, round trips and log lines across this boundary since before
+/// this crate had any callback at all (`docs/p2p_sdk_design.md` §4.2). This is
+/// the half of it a forward has: `on_frame` is the camera's own, and the rest
+/// is here.
+///
+/// **A terminal state follows `Forwarding`, not `Connecting`.** A [`connect`]
+/// that fails before the port is bound — the dial timing out, the proxy
+/// refusing, the forward not binding — answers the *caller* with `Err` and
+/// reports nothing further: the task that would report an end does not exist
+/// until there is something to end. So an observer left in `Connecting` means
+/// the call it belongs to returned an error, which its caller has in hand.
+///
+/// **Called from whichever thread the event happened on.** `Connecting` and
+/// `Forwarding` arrive on the thread that called [`connect`], before it
+/// returns; the terminal state, the routes and the round trips arrive on
+/// workers of the session's own runtime. Do not block in here, and do not
+/// assume a main thread.
+///
+/// **A route can arrive before `connect` returns, too.** The loop that
+/// publishes it starts as soon as the forward is bound, which is inside that
+/// call -- so a caller that files these against a session it has not been
+/// handed yet has to hold the route rather than drop it. There may never be
+/// a second one: `on_path` is only called on a change.
+#[uniffi::export(callback_interface)]
+pub trait SessionObserver: Send + Sync {
+    /// A state transition, with the detail that state documents.
+    fn on_state(&self, state: SessionState, detail: String);
+    /// The route changed: a direct path validated, the traffic moved, or the
+    /// relay leg did.
+    ///
+    /// **Only on a change.** The loop that knows this republishes nothing, so
+    /// a session that sits on one path reports once.
+    fn on_path(&self, status: PathStatus);
+    /// A round trip of the path **carrying traffic**, in milliseconds, about
+    /// once every few seconds.
+    ///
+    /// Not the best path's: a direct path held as backup has a round trip
+    /// too, and reporting that would say the forward is faster than it is.
+    /// A sample the loop cannot attribute to a path is not reported at all,
+    /// so the last number can outlive the certainty behind it — the same
+    /// property `isekai-client-ffi`'s `on_rtt` has.
+    fn on_rtt(&self, rtt_ms: f64);
+}
+
+/// Report to an observer that may not be there.
+///
+/// `None` is the shape this crate had before the callback existed, and the
+/// polling it was built on (`PortalSession::is_closed`) still works — so a
+/// caller that has not been updated loses nothing by passing it.
+fn tell(observer: &Option<Arc<dyn SessionObserver>>, state: SessionState, detail: String) {
+    tracing::info!(?state, %detail, "session state");
+    if let Some(observer) = observer {
+        observer.on_state(state, detail);
+    }
+}
+
+/// Whether the narrowing this config asks for can include the protocol it
+/// connects on.
+///
+/// **A list that intersects to nothing is answered `200`.** `Narrowing`'s own
+/// documentation says so, and that it "surfaces much later as 'the grant never
+/// arrived'" — so a config naming protocols without the one this session uses
+/// pairs happily and then fails to connect with nothing pointing back here.
+/// Empty is not that case: it asks for the ceiling, which is what this app had.
+fn check_narrowing(config: &PortalConfig) -> Result<(), String> {
+    let protocols = protocols_of(config);
+    let protocol = config.protocol.trim();
+    if protocols.is_empty() || protocols.iter().any(|p| p == protocol) {
+        return Ok(());
+    }
+    Err(format!(
+        "this config narrows the token to {protocols:?}, which does not include \
+         {protocol} -- the protocol this app connects on. Nothing was sent: a narrowing \
+         that cannot include the session's own protocol is accepted by the server and \
+         then fails later with nothing pointing back at the narrowing.",
+    ))
+}
+
+/// What the owner's own listing calls the Grant this app redeems.
+///
+/// **Not `device_name`, which names the *Endpoint*.** The two were the same
+/// string before and answer different questions: one is what the person who
+/// let this app in sees beside the Grant, the other is how this Endpoint is
+/// registered. Only the second is D6's, so this one stays fixed — an app label
+/// is this app's to choose, and it has chosen.
+const PAIRING_LABEL: &str = "portal-client-android";
+
+/// What this Endpoint is called when the app does not say.
+///
+/// Kept so that an app that passes an empty `device_name` registers under the
+/// name it always did, rather than under none.
+const DEFAULT_DEVICE_NAME: &str = "portal-client-android";
 
 /// How long [`pair_with_code`] waits for the whole redemption (an optional
 /// Endpoint registration, opening the proxy connection, then the pairing
 /// call itself) before giving up.
 ///
-/// **No layer under this call has ever had a timeout** — confirmed by
-/// reading `issue_endpoint_token`, `PeerDirectory::open`/`pair`, and
-/// `isekai-p2p-core`'s `ProxyClient::request_json`/`send` all the way down;
-/// none of them race their network I/O against anything. A code that is
+/// **This is the only timeout on the path.** The facade's `Deadlines::redeem`
+/// is where it now lives — the number came from here (D7 = C) — and nothing
+/// below that races its network I/O against anything: confirmed by reading
+/// `issue_endpoint_token`, `PeerDirectory::open`/`pair`, and
+/// `isekai-p2p-core`'s `ProxyClient::request_json`/`send` all the way down.
+/// So removing it removes the bound, not a redundant one. A code that is
 /// merely expired fails fast with a clear rejection over a healthy proxy
 /// connection — the actual trigger is the *phone's* own connection to the
 /// proxy having gone stale (screen off, backgrounded, a network handoff)
@@ -136,12 +421,12 @@ fn build_p2p_config(
 const APP_PAIR_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Redeem a pairing code and return `config` updated with the resulting
-/// `expected_endpoint` (the server's Endpoint ID). Registers the Endpoint
-/// first if `config.register` is set, same ordering as before: registration
-/// happens at most once per key, explicitly, before anything else touches
-/// this config, since a second attempt is a 409. The returned config always
-/// has `register: false`, since after this call the key is registered either
-/// way.
+/// `expected_endpoint` (the server's Endpoint ID). Registers the Endpoint if
+/// `config.register` is set — no longer as a step of its own: the credential
+/// carries `register`, and the token this redemption needs is issued once
+/// with it, so the facade's own cell is what keeps a second attempt (a 409)
+/// from happening. The returned config always has `register: false`, since
+/// after this call the key is registered either way.
 ///
 /// No `auth0` source here, unlike `connect()` — this is a single call, not a
 /// long-lived session with token renewals to keep current, so the fresh
@@ -156,44 +441,70 @@ pub fn pair_with_code(
         .map_err(|e| PortalError::InvalidKey(e.to_string()))?;
     let runtime = Runtime::new().map_err(|e| PortalError::Runtime(e.to_string()))?;
     let register = config.register;
+    check_narrowing(&config).map_err(PortalError::Pair)?;
+    // **Refused here, before anything is sent.** `Sdk::redeem` is one door for
+    // three kinds of secret, and this field is a pairing code: a `tkt1_` or
+    // `pvk1_` pasted into it would be *redeemed* — a single-use Ticket spent
+    // and a Grant created, which `Grant`'s own documentation calls out as the
+    // cost of getting this wrong — and then thrown away here, because this
+    // call can only answer with a pairing. Before the SDK took over the
+    // dispatch, such a string was sent as a code and refused with nothing
+    // spent; this keeps that.
+    //
+    // `redeems_as` and not a prefix check of its own: it reads the string the
+    // way `redeem` will, `#` and all, so a scanned link carrying a ticket is
+    // refused here too rather than slipping past a check that only trimmed.
+    if let Some(prefix) = redeems_as(&code) {
+        return Err(PortalError::Pair(format!(
+            "that is {}, not a pairing code. Nothing was sent.",
+            match prefix {
+                TICKET_PREFIX | TICKET_TRANSFER_PREFIX => "a ticket",
+                PROVISIONING_KEY_PREFIX => "a Provisioning Key",
+                ENROLLMENT_KEY_PREFIX => "an Enrollment Key",
+                _ => "a secret of another kind",
+            }
+        )));
+    }
 
     runtime.block_on(async {
-        tokio::time::timeout(APP_PAIR_DEADLINE, async {
-            let cfg = build_p2p_config(&config, key, register, None);
-            if register {
-                isekai_p2p::issue_endpoint_token(&cfg)
-                    .await
-                    .map_err(|e| PortalError::Pair(format!("{e:#}")))?;
+        // **One call, and the deadline is the handle's.** `Deadlines::redeem`
+        // is this constant -- the facade took the number from here (D7 = C) --
+        // so the wait, the elapse and the message for it are the SDK's now
+        // instead of a `timeout` wrapped around three calls.
+        //
+        // The registration is not a separate step either: the credential says
+        // `register`, and the token the redemption needs is issued once with
+        // it. What the two calls here used to arrange -- register, then build a
+        // second config so the pairing would not register again -- is what the
+        // credential's own cell does.
+        let sdk = Sdk::open(build_p2p_config(&config, key, register, None))
+            .with_deadlines(Deadlines::default().with_redeem(APP_PAIR_DEADLINE));
+        // Whatever the user scanned, pasted or typed: a pairing URI, or the
+        // eight characters with or without their dash. `redeem` normalises it.
+        let grant = match sdk.redeem(&code, Some(PAIRING_LABEL)).await {
+            Ok(Redeemed::Paired(grant)) => grant,
+            // Nothing else can come back from a pairing code, and saying so
+            // beats a silent `_`: if the facade ever answers something new
+            // here, this is where it should stop.
+            Ok(other) => {
+                return Err(PortalError::Pair(format!(
+                    "that redeemed as something other than a pairing: {other:?}"
+                )))
             }
-            let cfg = P2pConfig {
-                credential: isekai_p2p::Credential::auth0(config.auth0_token.clone(), None, false),
-                ..cfg
-            };
+            Err(e) => {
+                // **Through `anyhow`, because `SdkError` is typed.** `{:#}` is
+                // `anyhow::Error`'s flag; on the typed error it prints only the
+                // sentence that layer adds, so the status, the problem document
+                // and the reason behind a refusal -- the whole of what the phone
+                // can show a person -- arrive only this way.
+                return Err(PortalError::Pair(format!("{:#}", anyhow::Error::from(e))));
+            }
+        };
 
-            // Accepts whatever the user scanned, pasted or typed: a pairing
-            // URI, or the eight characters with or without their dash —
-            // same normalization `portal-client --pair` applies.
-            let code = pairing_code_from_input(&code);
-
-            let pd = PeerDirectory::open(&cfg)
-                .await
-                .map_err(|e| PortalError::Pair(format!("{e:#}")))?;
-            let grant = pd
-                .pair(&code, Some("portal-client-android"))
-                .await
-                .map_err(|e| PortalError::Pair(format!("{e:#}")))?;
-
-            Ok(PortalConfig {
-                expected_endpoint: grant.owner_endpoint,
-                register: false,
-                ..config
-            })
-        })
-        .await
-        .unwrap_or_else(|_| {
-            Err(PortalError::Pair(format!(
-                "no response from the proxy within {APP_PAIR_DEADLINE:?}"
-            )))
+        Ok(PortalConfig {
+            expected_endpoint: grant.owner_endpoint,
+            register: false,
+            ..config
         })
     })
 }
@@ -325,10 +636,12 @@ impl PortalSession {
     /// right up until then, including for a session an explicit
     /// [`Self::disconnect`] is in the middle of tearing down.
     ///
-    /// A plain poll rather than something the app awaits: this crate has no
-    /// event-callback story to Kotlin yet, and a session dying is not urgent
-    /// enough to build one for when Android already has to poll the network
-    /// state through `ConnectivityManager` for the same "reconnect" decision.
+    /// **Nothing in this repository calls this any more**, and it stays
+    /// anyway: `observer` is optional, and for a caller that passes `None`
+    /// this is the only way to notice an end. The Android app has stopped —
+    /// its 4-second tick is a callback now — so the honest status of this
+    /// method is "the answer for a caller that is not listening", not
+    /// "deprecated".
     pub fn is_closed(&self) -> bool {
         *self.closed.borrow()
     }
@@ -381,6 +694,13 @@ impl Drop for PortalSession {
 /// taken port fails with [`PortalError::PortInUse`] before anything goes on the
 /// network, rather than after a whole session has been set up for nothing.
 ///
+/// `observer`: told `Connecting` before this call blocks, `Forwarding` once
+/// the port is bound, and then exactly one terminal state — **but only if it
+/// got as far as `Forwarding`**, since a failure before that is this call's
+/// own `Err`. See [`SessionObserver`] for that and for which thread each
+/// arrives on. `None` keeps the behaviour this function had, where
+/// [`PortalSession::is_closed`] is the only way to notice an end.
+///
 /// `refresh_token`/`access_token_expires_at_unix`: when present, wired into a
 /// `RefreshingAuth0Token` so the session's periodic Endpoint Token renewals
 /// (every few minutes, for as long as the session runs) keep working past
@@ -396,10 +716,12 @@ pub fn connect(
     endpoint_key_pem: String,
     refresh_token: Option<String>,
     access_token_expires_at_unix: u64,
+    observer: Option<Box<dyn SessionObserver>>,
     listen_port: u16,
 ) -> Result<Arc<PortalSession>, PortalError> {
     let key = EndpointKey::from_pkcs8_pem(&endpoint_key_pem)
         .map_err(|e| PortalError::InvalidKey(e.to_string()))?;
+    check_narrowing(&config).map_err(PortalError::Connect)?;
     let local = SocketAddr::from(([127, 0, 0, 1], listen_port));
     check_port_free(local)?;
 
@@ -431,15 +753,38 @@ pub fn connect(
     let peer = (!config.expected_endpoint.is_empty()).then_some(config.expected_endpoint.clone());
 
     let (closed_tx, closed_rx) = watch::channel(false);
+    let observer: Option<Arc<dyn SessionObserver>> = observer.map(Arc::from);
+    // **Built only when somebody is listening.** `PathReports::default()` is
+    // what the CLIs pass, and it makes the loop publish nothing at all rather
+    // than into a channel nobody reads.
+    let (reports, routes) = match &observer {
+        None => (portal_core::path::PathReports::default(), None),
+        Some(_) => {
+            let (paths_tx, paths_rx) = watch::channel(Default::default());
+            let (rtt_tx, rtt_rx) = watch::channel(None);
+            (
+                portal_core::path::PathReports {
+                    paths: Some(paths_tx),
+                    rtt: Some(rtt_tx),
+                },
+                Some((paths_rx, rtt_rx)),
+            )
+        }
+    };
 
     let local_port = runtime.block_on({
         let shutdown = shutdown.clone();
+        let observer = observer.clone();
         async move {
+            tell(&observer, SessionState::Connecting, String::new());
             let connected = tokio::time::timeout(
                 APP_CONNECT_DEADLINE,
                 session_connect(
                     &cfg,
-                    Reach::Grant { peer: peer.as_deref(), wait: None },
+                    Reach::Grant {
+                        peer: peer.as_deref(),
+                        wait: None,
+                    },
                     portal_core::session::Routing::PreferDirect,
                     &shutdown,
                 ),
@@ -464,6 +809,12 @@ pub fn connect(
                     _ => PortalError::Connect(format!("{e:#}")),
                 })?;
 
+            tell(
+                &observer,
+                SessionState::Forwarding,
+                bound.port().to_string(),
+            );
+
             // Both ways this can end without us: the proxy withdrawing the
             // session (a revoked Grant), or the peer connection going away —
             // watching only one is the mistake `portal-client/src/main.rs`
@@ -476,17 +827,71 @@ pub fn connect(
             // falls back to a relay that has gone nor misses its replacement.
             let relay_leg = connected.session.relay_leg();
             let peer_conn = connected.peer.connection().clone();
+            // **Forwarded from tasks of their own**, because the loop that
+            // publishes them is the same one that notices the session ending
+            // -- calling across the FFI boundary from inside it would put the
+            // app's code on the path that is deciding which path to use.
+            if let (Some((mut paths_rx, mut rtt_rx)), Some(observer)) = (routes, observer.clone()) {
+                let telling = observer.clone();
+                tokio::spawn(async move {
+                    // `changed` errors once the loop's sender is dropped,
+                    // which is the session ending -- no shutdown arm needed.
+                    while paths_rx.changed().await.is_ok() {
+                        let status = paths_rx.borrow_and_update().clone();
+                        telling.on_path(status.into());
+                    }
+                });
+                tokio::spawn(async move {
+                    while rtt_rx.changed().await.is_ok() {
+                        let sample = *rtt_rx.borrow_and_update();
+                        // Unattributable samples are not reported; see
+                        // `on_rtt`.
+                        if let Some(rtt) = sample {
+                            observer.on_rtt(rtt.as_secs_f64() * 1_000.0);
+                        }
+                    }
+                });
+            }
+
             let watch_shutdown = shutdown.clone();
             tokio::spawn(async move {
-                tokio::select! {
-                    _ = watch_shutdown.cancelled() => {}
+                // **Told here, not after `close()`.** The whole point of the
+                // callback is that the app stops waiting out a poll interval
+                // to learn this, and the teardown below takes its own time
+                // (the proxy report, msquic's drain). `closed` still flips
+                // after the real close, because `close_and_wait` is waiting
+                // for the teardown rather than for the news.
+                //
+                // **So the handle is still mid-teardown when the app hears
+                // this**, and a caller that drops it on the news leaves
+                // `Drop` to run `close_and_wait` -- a wait that is now real,
+                // on whichever thread the bindings free the object from.
+                // `disconnect()` on a thread of the caller's choosing is the
+                // answer, which is what `close_and_wait`'s own documentation
+                // says it is for.
+                let ending = tokio::select! {
+                    _ = watch_shutdown.cancelled() => (SessionState::Closed, String::new()),
                     _ = ended.cancelled() => {
                         tracing::warn!("the session ended; the forward is going with it");
+                        (
+                            SessionState::Ended,
+                            "the session was withdrawn -- the Grant behind it is gone".to_owned(),
+                        )
                     }
-                    _ = portal_core::path::keep_on_the_best_path(peer_conn, watch_shutdown.clone(), relay_leg) => {
+                    _ = portal_core::path::keep_on_the_best_path(
+                        peer_conn,
+                        watch_shutdown.clone(),
+                        relay_leg,
+                        reports,
+                    ) => {
                         tracing::warn!("the peer connection closed; the forward is going with it");
+                        (
+                            SessionState::Ended,
+                            "the connection to the peer closed".to_owned(),
+                        )
                     }
-                }
+                };
+                tell(&observer, ending.0, ending.1);
                 watch_shutdown.cancel();
                 connected.close().await;
                 // Told *after* close() returns, not before -- close_and_wait
@@ -530,16 +935,182 @@ fn check_port_free(local: SocketAddr) -> Result<(), PortalError> {
 mod tests {
     use super::*;
 
-    fn config() -> PortalConfig {
-        // Never dialled: every test here fails before the network.
+    /// The app records `version` with the answer and asks again when it
+    /// changes, so it has to be the one the CLIs and camera apps compare
+    /// against, and the text has to be the real documents.
+    #[test]
+    fn privacy_policy_is_the_shared_one() {
+        let policy = privacy_policy();
+        assert_eq!(policy.version, isekai_privacy::VERSION);
+        assert_eq!(policy.text_ja, isekai_privacy::TEXT_JA);
+        assert_eq!(policy.text_en, isekai_privacy::TEXT_EN);
+        assert!(policy.url_ja.ends_with("privacy-policy.ja.md"));
+        assert!(policy.url_en.ends_with("privacy-policy.en.md"));
+        assert!(!policy.text_en.is_empty() && !policy.text_ja.is_empty());
+    }
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn a_config() -> PortalConfig {
         PortalConfig {
             identity_url: "https://identity.invalid".into(),
-            proxy_url: "https://proxy.invalid:6443".into(),
-            protocol: "isekai-portal".into(),
-            auth0_token: String::new(),
-            service: "lemonade".into(),
+            proxy_url: "https://proxy.invalid".into(),
+            protocol: "portal".into(),
+            auth0_token: "not-a-token".into(),
+            service: "portal".into(),
             expected_endpoint: String::new(),
             register: false,
+            device_name: String::new(),
+            protocols: Vec::new(),
+        }
+    }
+
+    /// Empty asks for the ceiling, and the protocol this app uses is in a
+    /// list that names it -- the two shapes the app itself sends.
+    #[test]
+    fn a_narrowing_that_can_include_the_session_protocol_passes() {
+        assert!(check_narrowing(&a_config()).is_ok());
+        let named = PortalConfig {
+            protocols: vec!["ssh".into(), "portal".into()],
+            ..a_config()
+        };
+        assert!(check_narrowing(&named).is_ok());
+    }
+
+    /// **Padding is a paste, not a request.** Kotlin trims every other string
+    /// in this record, and an untrimmed entry would make the refusal read
+    /// "`[\"portal \"]` does not include portal" -- two halves that look the
+    /// same. A list of nothing but blanks asks for the ceiling.
+    #[test]
+    fn padding_does_not_make_a_protocol_a_different_one() {
+        let padded = PortalConfig {
+            protocols: vec!["  portal  ".into(), "   ".into()],
+            protocol: " portal ".into(),
+            ..a_config()
+        };
+        assert_eq!(protocols_of(&padded), vec!["portal".to_owned()]);
+        assert!(check_narrowing(&padded).is_ok());
+
+        let blanks = PortalConfig {
+            protocols: vec![String::new(), "  ".into()],
+            ..a_config()
+        };
+        assert!(check_narrowing(&blanks).is_ok());
+    }
+
+    /// The server answers `200` to a narrowing that intersects to nothing, so
+    /// nothing downstream can report this; refusing here is the only place it
+    /// is visible as itself.
+    #[test]
+    fn a_narrowing_that_excludes_the_session_protocol_is_refused() {
+        let config = PortalConfig {
+            protocols: vec!["ssh".into()],
+            ..a_config()
+        };
+        let said = check_narrowing(&config).expect_err("cannot include \"portal\"");
+        assert!(said.contains("ssh"), "{said}");
+        assert!(said.contains("portal"), "{said}");
+        assert!(said.contains("Nothing was sent"), "{said}");
+    }
+
+    /// **`carrying: None` is the relay**, which is the one thing a reader of
+    /// `PathSnapshot` can get backwards -- and getting it backwards would put
+    /// "direct" on screen for a session on the relay.
+    #[test]
+    fn nothing_preferred_is_the_relay_carrying() {
+        let relay = (addr(1), addr(2));
+        let direct = (addr(3), addr(4));
+        let on_relay: PathStatus = portal_core::path::PathSnapshot {
+            relay: Some(relay),
+            direct: vec![direct],
+            carrying: None,
+        }
+        .into();
+        assert!(on_relay.on_relay);
+        assert_eq!(on_relay.relay, Some(PathInfo::new(relay)));
+        assert_eq!(on_relay.direct, vec![PathInfo::new(direct)]);
+
+        let moved: PathStatus = portal_core::path::PathSnapshot {
+            relay: Some(relay),
+            direct: vec![direct],
+            carrying: Some(direct),
+        }
+        .into();
+        assert!(!moved.on_relay);
+    }
+
+    /// **A relay that has gone is absent, and still "carrying".** There is
+    /// nothing left to fall back to, and the pair of answers is what says so
+    /// -- a reader that only looked at `on_relay` would report a healthy
+    /// relay for a connection that has no route at all.
+    #[test]
+    fn a_relay_that_has_gone_is_absent_rather_than_present() {
+        let status: PathStatus = portal_core::path::PathSnapshot {
+            relay: None,
+            direct: vec![],
+            carrying: None,
+        }
+        .into();
+        assert_eq!(status.relay, None);
+        assert!(status.direct.is_empty());
+        assert!(status.on_relay);
+    }
+
+    /// An observer is optional, and the two cases have to behave the same
+    /// apart from the telling: a caller that passes `None` keeps the old
+    /// `is_closed`-only shape, and one that passes an observer gets the state
+    /// *and* its detail -- which is the half a poll cannot carry.
+    #[test]
+    fn an_observer_is_told_what_happened_and_none_is_not_an_error() {
+        #[derive(Default)]
+        struct Recording(Mutex<Vec<(SessionState, String)>>);
+        impl SessionObserver for Recording {
+            fn on_state(&self, state: SessionState, detail: String) {
+                self.0.lock().expect("not poisoned").push((state, detail));
+            }
+            // The route and the numbers are not what this test is about; the
+            // mapping they go through has tests of its own above.
+            fn on_path(&self, _status: PathStatus) {}
+            fn on_rtt(&self, _rtt_ms: f64) {}
+        }
+
+        tell(&None, SessionState::Ended, "nobody hears this".to_owned());
+
+        let recording = Arc::new(Recording::default());
+        let observer: Option<Arc<dyn SessionObserver>> = Some(recording.clone());
+        tell(&observer, SessionState::Connecting, String::new());
+        tell(&observer, SessionState::Forwarding, "8080".to_owned());
+        tell(&observer, SessionState::Ended, "the peer went".to_owned());
+        assert_eq!(
+            *recording.0.lock().expect("not poisoned"),
+            vec![
+                (SessionState::Connecting, String::new()),
+                (SessionState::Forwarding, "8080".to_owned()),
+                (SessionState::Ended, "the peer went".to_owned()),
+            ],
+        );
+    }
+
+    /// A Ticket pasted into the code field used to be refused with nothing
+    /// spent; `Sdk::redeem` would *redeem* it. The urls here are unroutable,
+    /// so reaching the network at all would be a hang or a transport error
+    /// instead of this message -- which is the other half of what this pins.
+    #[test]
+    fn a_ticket_in_the_code_field_is_refused_before_anything_is_sent() {
+        for code in [
+            format!("  {TICKET_PREFIX}abcdefghijklmnop  "),
+            // The link form, which is what `redeems_as` is for: a check that
+            // only trimmed would read this as a pairing code.
+            format!("https://link.example/t#{TICKET_TRANSFER_PREFIX}abcdefghijklmnop"),
+        ] {
+            let pem = generate_endpoint_key_pem().expect("a key");
+            let said = pair_with_code(a_config(), pem, code.clone())
+                .expect_err("a ticket is not a pairing code")
+                .to_string();
+            assert!(said.contains("ticket"), "{code}: {said}");
+            assert!(said.contains("Nothing was sent"), "{code}: {said}");
         }
     }
 
@@ -549,7 +1120,7 @@ mod tests {
         let port = taken.local_addr().unwrap().port();
         let key = generate_endpoint_key_pem().unwrap();
         let started = std::time::Instant::now();
-        let err = connect(config(), key, None, 0, port)
+        let err = connect(a_config(), key, None, 0, None, port)
             .err()
             .expect("port is taken");
         assert!(

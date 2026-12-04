@@ -9,9 +9,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Context as _;
 use isekai_p2p_core::bind::{open_connect_relay, ConnectRelay, RelayOptions};
-use isekai_p2p_core::observed::ObservedAddressWatch;
+use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
 use isekai_p2p_core::proxy::{
     Candidate, Grant, PeerConnection, ProxyClient, ProxyError, ReachableListener,
     RedeemedProvisioningKey, RedeemedTicket,
@@ -24,6 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{issue_endpoint_token, spawn_token_renewal, P2pConfig, TokenRenewal};
 use crate::relay_lease::RelayLegLease;
+use crate::session::SessionError;
 
 /// An initiator-side P2P session. Holds a relay connect leg open until dropped
 /// or [`close`](InitiatorSession::close)d.
@@ -618,7 +618,7 @@ impl PeerDirectory {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<InitiatorSession> {
+    ) -> Result<InitiatorSession, SessionError> {
         InitiatorSession::connect_over(
             cfg,
             &self.proxy,
@@ -645,7 +645,7 @@ impl InitiatorSession {
         listener_id: &str,
         candidates: &[Candidate],
         local_bind: SocketAddr,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
         Self::connect_with_token(
             cfg,
@@ -672,7 +672,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
         Self::connect_with_token_and_options(
             cfg,
@@ -697,7 +697,7 @@ impl InitiatorSession {
         listener_id: &str,
         candidates: &[Candidate],
         local_bind: SocketAddr,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         Self::connect_with_token_and_options(
             cfg,
             endpoint_token,
@@ -720,7 +720,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         Self::connect_inner(
             cfg,
             endpoint_token,
@@ -746,7 +746,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         let token = issue_endpoint_token(cfg).await?;
         Self::connect_with_grant_and_token(
             cfg,
@@ -769,10 +769,42 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         Self::connect_inner(
             cfg,
             endpoint_token,
+            Authorization::Grant,
+            listener_id,
+            candidates,
+            local_bind,
+            opts,
+        )
+        .await
+    }
+
+    /// Connect on a Grant over a control-plane client the caller already has.
+    ///
+    /// **So that a second QUIC connection to the proxy is not opened.** Every
+    /// other entry here builds its own `MasqueH3Transport`; a caller holding
+    /// one — `isekai-sdk`'s handle caches exactly one, and `PeerDirectory`
+    /// holds one for the same reason — would otherwise pay a second handshake
+    /// per connect, which is the cost `camera-client`'s own comment names.
+    ///
+    /// The token is the one already set on `proxy`. Nothing renews it here: a
+    /// client that came from somewhere else may already have a renewal behind
+    /// it, and two would race over the same slot.
+    pub async fn connect_with_grant_over(
+        cfg: &P2pConfig,
+        proxy: &ProxyClient<MasqueH3Transport>,
+        listener_id: &str,
+        candidates: &[Candidate],
+        local_bind: SocketAddr,
+        opts: RelayOptions,
+    ) -> Result<Self, SessionError> {
+        Self::connect_over(
+            cfg,
+            proxy,
+            None,
             Authorization::Grant,
             listener_id,
             candidates,
@@ -792,9 +824,11 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         let proxy = ProxyClient::new(
-            MasqueH3Transport::connect(&cfg.proxy_url)?,
+            MasqueH3Transport::connect(&cfg.proxy_url).map_err(|e| {
+                SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT)
+            })?,
             cfg.key.clone(),
             endpoint_token,
         );
@@ -828,7 +862,7 @@ impl InitiatorSession {
         candidates: &[Candidate],
         local_bind: SocketAddr,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         // Read before `auth` is spent on the first attach. What survives it is
         // only the *kind*: a capability cannot be used twice, so keeping the
         // string would make this look like something it is not.
@@ -939,6 +973,65 @@ impl InitiatorSession {
         self.facts.borrow().connection.connection_id.clone()
     }
 
+    /// Wait up to `within` for the relay leg to report where the proxy sees it,
+    /// for [`crate::transport::connect`]'s candidates.
+    ///
+    /// **An empty set means carry on relay-only.** A missing report costs a
+    /// direct path, not the session, so this gives up rather than blocking: the
+    /// traffic works over the relay either way, and a dial that waits for ever
+    /// on a leg that will never report is the worse failure. The report normally
+    /// lands within a round trip of the leg coming up, so this is for the race
+    /// and not for the usual case.
+    ///
+    /// **Why there is a wait at all, rather than a read.** A connection has to
+    /// be configured for a direct path *before* it starts, and the leg's
+    /// address arrives when the proxy answers it -- which may be after the
+    /// session is up and the application wants to dial. Reading
+    /// [`observed_address`](Self::observed_address) once and dialling with
+    /// whatever is there loses the candidate on a timing that nothing reports;
+    /// `portal-core` had this function privately for exactly that reason.
+    ///
+    /// `shutdown` ends the wait early: a session being torn down should not hold
+    /// a dial open for `within`.
+    pub async fn wait_for_observed(
+        &self,
+        within: Duration,
+        shutdown: &CancellationToken,
+    ) -> ObservedAddresses {
+        let mut watch = self.observed_address();
+        let held = watch.borrow_and_update().clone();
+        if !held.is_empty() {
+            return held;
+        }
+        let waited = tokio::time::timeout(within, async {
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => return ObservedAddresses::default(),
+                    changed = watch.changed() => {
+                        if changed.is_err() {
+                            return ObservedAddresses::default();
+                        }
+                        let held = watch.borrow_and_update().clone();
+                        if !held.is_empty() {
+                            return held;
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        match waited {
+            Ok(addresses) => addresses,
+            Err(_) => {
+                tracing::warn!(
+                    "no observed address from the relay leg within {within:?}; \
+                     carrying on without a direct-path candidate",
+                );
+                ObservedAddresses::default()
+            }
+        }
+    }
+
     /// How the proxy sees this session's relay connect leg — `None` until the
     /// first report arrives.
     ///
@@ -955,10 +1048,22 @@ impl InitiatorSession {
         self.facts.borrow().observed.clone()
     }
 
-    /// The loopback FQDN to dial for the video QUIC so its per-endpoint
-    /// certificate can be validated, or `None` when the proxy has relay
-    /// certificates disabled (dial `127.0.0.1` unvalidated instead).
-    pub fn video_host(&self) -> Option<String> {
+    /// The name to dial the peer by, so the per-Endpoint certificate it
+    /// presents can be validated — or `None` when the proxy has relay
+    /// certificates disabled, and then there is nothing to validate against
+    /// (dial `127.0.0.1` with `verify` off, and pin instead).
+    ///
+    /// **A name, and never an address to resolve.** It resolves to loopback:
+    /// the traffic goes to the local relay bridge either way, and this is only
+    /// ever what the certificate is held against. [`crate::peer::dial`] says
+    /// the same at length.
+    ///
+    /// **Was `video_host` until the SDK had a reader outside the camera.** The
+    /// protocol's field is still called that ([`PeerConnection::video_host`]),
+    /// because renaming a wire name is not this crate's to do; what the name
+    /// described — "the FQDN to dial for the video QUIC" — stopped being true
+    /// the moment anything else dialed a peer.
+    pub fn peer_hostname(&self) -> Option<String> {
         self.facts.borrow().connection.video_host.clone()
     }
 
@@ -1036,7 +1141,7 @@ async fn attach(
     local_bind: SocketAddr,
     opts: RelayOptions,
     ended: &CancellationToken,
-) -> anyhow::Result<Attachment> {
+) -> Result<Attachment, SessionError> {
     // **Measured here, in front of the request that decides**
     // (the relay proximity plan §4). The relay is chosen once, during
     // this `connect`, and the target is not present for it — so an
@@ -1053,34 +1158,33 @@ async fn attach(
     )
     .await;
     let connection = match auth {
-        Authorization::Capability(capability) => {
-            proxy
-                .peer_connect_measured(
-                    capability,
-                    listener_id,
-                    &cfg.protocol,
-                    candidates,
-                    &relay_rtt,
-                    &relay_reach,
-                )
-                .await?
-        }
-        Authorization::Grant => {
-            proxy
-                .peer_connect_with_grant_measured(
-                    listener_id,
-                    &cfg.protocol,
-                    candidates,
-                    &relay_rtt,
-                    &relay_reach,
-                )
-                .await?
-        }
+        Authorization::Capability(capability) => proxy
+            .peer_connect_measured(
+                capability,
+                listener_id,
+                &cfg.protocol,
+                candidates,
+                &relay_rtt,
+                &relay_reach,
+            )
+            .await
+            .map_err(|e| SessionError::proxy(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT))?,
+        Authorization::Grant => proxy
+            .peer_connect_with_grant_measured(
+                listener_id,
+                &cfg.protocol,
+                candidates,
+                &relay_rtt,
+                &relay_reach,
+            )
+            .await
+            .map_err(|e| SessionError::proxy(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT))?,
     };
-    let relay = connection
-        .relay
-        .as_ref()
-        .context("connect response has no relay info; the proxy did not allocate a relay edge")?;
+    let relay = connection.relay.as_ref().ok_or_else(|| {
+        SessionError::malformed(
+            "connect response has no relay info; the proxy did not allocate a relay edge",
+        )
+    })?;
     // **The ticket is what brings the leg into existence** (spec §8.14).
     // It rides along in the `connect` response, so no extra round trip.
     //
@@ -1110,7 +1214,8 @@ async fn attach(
         // the right answer when the two have nothing in common (plan Q5).
         family,
     )
-    .await?;
+    .await
+    .map_err(|e| SessionError::relay("open the connect relay leg", e))?;
     let lease = ConnectionLease::spawn(
         proxy.clone(),
         &connection,
@@ -1411,6 +1516,11 @@ async fn stand_up_again(
         match made {
             Ok(attachment) => return Some(attachment),
             Err(e) => {
+                // **Through `anyhow`, because `SessionError` is typed.**
+                // `{:#}` is `anyhow::Error`'s flag: on the typed error it
+                // prints only the sentence that layer adds, and what a reader
+                // of this line needs is the cause under it.
+                let e = anyhow::Error::from(e);
                 tracing::debug!(
                     attempt = attempt + 1,
                     of = REATTACH_ATTEMPTS,

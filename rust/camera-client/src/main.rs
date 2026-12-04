@@ -326,11 +326,16 @@ impl MyApp {
                 // QUIC connection to the proxy. The lock is held only for as
                 // long as the connect takes to set up.
                 let mut slot = plane.lock().await;
+                // **Both arms answer in `anyhow`**, because the two halves
+                // fail differently now: opening the control plane is still
+                // `anyhow`, and the connect itself answers `SessionError`
+                // (§7 stage 4). The status line below prints the chain either
+                // way, which is all this caller does with it.
                 match control_plane(&mut slot, &cfg).await {
-                    Ok(dir) => {
-                        dir.connect(&cfg, &listener_id, &[], local_bind, relay_options)
-                            .await
-                    }
+                    Ok(dir) => dir
+                        .connect(&cfg, &listener_id, &[], local_bind, relay_options)
+                        .await
+                        .map_err(anyhow::Error::from),
                     Err(e) => Err(e),
                 }
             } else {
@@ -343,6 +348,7 @@ impl MyApp {
                     relay_options,
                 )
                 .await
+                .map_err(anyhow::Error::from)
             };
             let session = match connect {
                 Ok(session) => session,
@@ -382,7 +388,7 @@ impl MyApp {
             // Dial the peer's loopback FQDN (which resolves to 127.0.0.1) so the
             // per-endpoint relay certificate can be validated. When the proxy has
             // relay certificates disabled, fall back to 127.0.0.1 unvalidated.
-            let (video_host, verify) = match session.video_host() {
+            let (hostname, verify) = match session.peer_hostname() {
                 Some(host) => (host.to_string(), true),
                 None => ("127.0.0.1".to_string(), false),
             };
@@ -402,6 +408,15 @@ impl MyApp {
                     None
                 }
             };
+            if let Err(e) = camera_core::require_something_to_check(verify, pin.is_some()) {
+                shared.lock().unwrap().status = format!("refused: {e}");
+                tracing::error!("{e}");
+                // Closed for the same reason as a wrong peer above: otherwise
+                // the camera goes on holding a relay leg for a viewer that
+                // has refused it.
+                session.close().await;
+                return;
+            }
             {
                 let mut s = shared.lock().unwrap();
                 s.connection_id = Some(session.connection_id().to_string());
@@ -423,7 +438,7 @@ impl MyApp {
             let ended = session.ended();
             tokio::select! {
                 received = camera_core::receive_frames_with(
-                    &video_host,
+                    &hostname,
                     local_port,
                     tx,
                     shutdown,

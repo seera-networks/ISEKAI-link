@@ -1,6 +1,8 @@
 [workspace]
-members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "privacy", "utils", "webrtc-app",
+members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "isekai-sdk", "privacy", "utils", "webrtc-app",
     "portal-core", "portal-server", "portal-client",
+    # Applications written against `isekai-sdk` alone -- see its own manifest.
+    "examples",
 ]
 resolver = "3"
 package.edition = "2021"
@@ -16,40 +18,61 @@ package.edition = "2021"
 # `cargo build --locked` in that directory fails on the tag. Both were missed
 # at 0.7.0 and caught in review; it is written down here so the next bump does
 # not rediscover it.
-package.version = "0.10.0"
+# **`isekai-sdk` is the other exception, and the only one inside this
+# workspace.** It promises semver for the surface it offers while the crates
+# behind it do not, so it carries its own version rather than inheriting
+# (`docs/p2p_sdk_design.md` §4.3). A release tag moves everything below it; the
+# facade's number moves when its surface does.
+package.version = "0.10.2"
+
+# **Inherited, because a licence is the repository's and not each crate's.** The
+# file is the one at the top of the tree; a path inherited from here is resolved
+# against *this* manifest, not against the member's, which is why it is
+# `../LICENSE` and not `../../LICENSE`. `cargo package --list` is what settles
+# that -- it shows `LICENSE` inside the packaged crate, copied in from outside
+# the package directory.
+#
+# `license-file` rather than `license = "MIT"`: the text that governs is the one
+# in the repository, and a crate carrying the file carries exactly it. The SPDX
+# name is in that file's first line either way.
+package.license-file = "../LICENSE"
+# What puts the source link on a crate's page, and what cargo warns about when
+# no `documentation`, `homepage` or `repository` is set.
+package.repository = "https://github.com/seera-networks/ISEKAI-link"
 
 [workspace.dependencies]
+channel-masque = { version = "0.10.2", path = "channel-masque" }
+camera-core = { version = "0.10.2", path = "camera-core" }
+camera-ui = { version = "0.10.2", path = "camera-ui" }
+isekai-link-utils = { version = "0.10.2", path = "utils" }
+isekai-p2p = { version = "0.10.2", path = "isekai-p2p" }
+isekai-p2p-core = { version = "0.10.2", path = "isekai-p2p-core" }
+isekai-privacy = { version = "0.10.2", path = "privacy" }
+portal-core = { version = "0.10.2", path = "portal-core" }
+
 anyhow = "1"
 argh = "0.1.10"
 axum = { version = "0.8", default-features = false }
-axum-h3 = { path = "../submodules/tonic-h3/axum-h3" }
+axum-h3 = { package = "seera-axum-h3", version = "0.0.7-p1", path = "../submodules/tonic-h3/axum-h3" }
 base64 = "0.22.1"
-channel-masque = { path = "channel-masque" }
-camera-core = { path = "camera-core" }
-camera-ui = { path = "camera-ui" }
-isekai-p2p = { path = "isekai-p2p" }
-isekai-privacy = { path = "privacy" }
-isekai-p2p-core = { path = "isekai-p2p-core" }
 bytes = "1"
 eframe = "0.34.3"
 egui = "0.34.3"
 egui_plot = "0.35.0"
 futures = "0.3"
 futures-concurrency = "7.6.3"
-h3 = { git = "https://github.com/hyperium/h3", rev = "c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1" }
-h3-datagram = { git = "https://github.com/hyperium/h3", rev = "c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1" }
-h3-quinn = { git = "https://github.com/hyperium/h3", rev = "c916ed5af1c6818c74fb86cc05a18e51ecc1fcb1" }
-h3-util = { path = "../submodules/tonic-h3/h3-util", default-features = false }
+h3 = { package = "seera-h3", version = "0.0.9-p1" }
+h3-datagram = { package = "seera-h3-datagram", version = "0.0.3-p1" }
+h3-quinn = { package = "seera-h3-quinn", version = "0.0.11-p1" }
+h3-util = { package = "seera-h3-util", version = "0.0.7-p1", path = "../submodules/tonic-h3/h3-util", default-features = false }
 http = "1"
 http-body = "1"
 http-body-util = "0.1.3"
 hyper = { version = "1" , default-features = false}
-isekai-link-utils = { path = "utils" }
-portal-core = { path = "portal-core" }
 # Pure-Rust JPEG encoder for the synthetic_server example, so generating test
 # frames does not drag in OpenCV.
 jpeg-encoder = "0.6"
-msquic-async = { path = "../submodules/msquic-async-rs/msquic-async", default-features = false, features = ["tokio", "msquic-seera"] }
+msquic-async = { version = "0.6.0", path = "../submodules/msquic-async-rs/msquic-async", default-features = false, features = ["tokio", "msquic-seera"] }
 opencv = { version = "0.99", default-features = false, features = ["videoio", "imgproc", "imgcodecs"] }
 # ECDSA P-256 / JWK for the P2P Connect Endpoint keypair, PoP and endpoint id.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "jwk", "pem", "pkcs8", "std"] }
@@ -89,7 +112,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.6.8", features = ["full"] }
-tower-jwt = { git = "https://github.com/masa-koz/tower-jwt.git", branch = "masa-koz/use-latest" }
+tower-jwt = { package = "seera-tower-jwt", version = "0.3.0-p1" }
 tracing = "0.1.40"
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "time", "tracing-log"] }

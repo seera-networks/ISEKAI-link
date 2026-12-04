@@ -275,10 +275,16 @@ class ShareService : Service() {
                     service = service,
                     expectedEndpoint = pairedEndpoint,
                     register = false,
+                    // Same as the chat screen: keep the old registration name
+                    // and the token's ceiling (see MainActivity).
+                    deviceName = "",
+                    protocols = emptyList(),
                 ),
                 endpointKeyPem = keyFile.readText(),
                 refreshToken = stored?.refreshToken,
                 accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
+                // The foreground notification already polls isClosed().
+                observer = null,
                 listenPort = port.toUShort(),
             ).also { session = it }
         }

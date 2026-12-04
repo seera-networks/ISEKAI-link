@@ -41,6 +41,11 @@ final class ViewerConnectTests: XCTestCase {
             listenerId: try XCTUnwrap(peer["listener"], "hello: \(hello)"),
             expectedEndpoint: "",
             register: true,
+            // The defaults, which is what this test is about: the live path,
+            // not a narrowed one. A list naming a protocol other than the
+            // peer's would now be refused before the call.
+            deviceName: "",
+            protocols: [],
             // Follow whatever the peer is talking to: a local stack needs this,
             // the live deployment must not have it.
             insecureSkipVerify: peer["insecure"] == "1",

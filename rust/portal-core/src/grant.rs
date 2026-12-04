@@ -22,11 +22,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 
-/// The audience the **proxy** checks a binding assertion against (§8.13.4).
-///
-/// Not Identity's. The two defaults differ deliberately so that a token minted
-/// for one is refused by the other, and this is the half that goes to the proxy.
-const PROXY_AUDIENCE: &str = "isekai-proxy";
+use isekai_p2p::agent::PROXY_AUDIENCE;
 
 /// How long before a grant lapses to redeem again.
 ///

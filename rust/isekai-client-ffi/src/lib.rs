@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use camera_core::{
-    new_registration, receive_frames_with, InitiatorSession, P2pConfig, PathEvent, RelayOptions,
-    VideoRecvOptions,
+    new_registration, receive_frames_with, InitiatorSession, Narrowing, P2pConfig, PathEvent,
+    RelayOptions, VideoRecvOptions,
 };
 use isekai_p2p_core::endpoint::EndpointKey;
 use tokio::runtime::Runtime;
@@ -81,6 +81,34 @@ pub struct ClientConfig {
     pub expected_endpoint: String,
     /// Register the Endpoint with the Identity API before issuing a token.
     pub register: bool,
+    /// What this device registers itself as, and what its owner's listing
+    /// shows. Empty keeps the built-in default.
+    ///
+    /// **Read when the Endpoint is created, and never again.** It reaches the
+    /// wire only through `register`/`enroll` (`isekai-p2p`'s `config.rs`), and
+    /// a second registration of the same keypair answers `409`, which that
+    /// module logs as "already registered; issuing instead" and carries on
+    /// from. So this names *new* Endpoints: an install that has already
+    /// registered keeps whatever it registered under until its keypair is
+    /// replaced. Changing it is not a rename.
+    ///
+    /// **The default says `ios` on an Android phone**, because one string was
+    /// hardcoded for a crate both apps call. Kept as the fallback because the
+    /// name a registration already carries is not this field's to revisit --
+    /// an app that wants its own name passes it, and gets it on the next
+    /// Endpoint it creates.
+    pub device_name: String,
+    /// The protocols to narrow the Endpoint Token to, if any.
+    ///
+    /// **Empty means the ceiling, not "no protocols".** `Narrowing`'s own
+    /// documentation is blunt about the difference: an empty *list* is taken
+    /// literally, issued `200`, and can never connect. So empty here maps to
+    /// `None`, which is the behaviour this app had.
+    ///
+    /// The other two axes, `permissions` and `gateways`, are not exposed:
+    /// nothing in this app has a use for them, and a uniffi record cannot
+    /// gain a field without a change that reaches Swift and Kotlin.
+    pub protocols: Vec<String>,
     /// **Dev only** — accept self-signed proxy/Identity certificates. Never true
     /// in production; leave the proxy's real certificate validation on.
     pub insecure_skip_verify: bool,
@@ -114,6 +142,8 @@ isekai_p2p_core::redacted_debug!(
         insecure_skip_verify,
         enable_migration,
         log_filter,
+        device_name,
+        protocols,
     } redacting { capability }
 );
 
@@ -573,6 +603,81 @@ fn apply_insecure_skip_verify(enabled: bool) {
     }
 }
 
+/// What this device registered itself as before [`ClientConfig::device_name`]
+/// existed.
+///
+/// **It names the wrong platform on one of the two apps that send it.** This
+/// crate is called from iOS *and* Android, and the string was fixed inside it,
+/// so every Android camera client registered so far is called
+/// `ios-camera-client`. Those keep that name whatever this constant says --
+/// see [`ClientConfig::device_name`] for why -- so this is the fallback for a
+/// caller that names nothing, not a value that could put the record straight.
+const DEFAULT_DEVICE_NAME: &str = "ios-camera-client";
+
+/// What this device calls itself, for whichever of the two configs is being
+/// built.
+fn device_name_of(config: &ClientConfig) -> Option<String> {
+    Some(match config.device_name.trim() {
+        "" => DEFAULT_DEVICE_NAME.to_owned(),
+        named => named.to_owned(),
+    })
+}
+
+/// The protocols this config asks for, as the wire and the check should both
+/// read them.
+///
+/// **Trimmed, and blanks dropped.** Every other string in this record arrives
+/// trimmed from both bindings, so padding here is a paste, not a request --
+/// and an untrimmed entry makes [`check_narrowing`] refuse with a message
+/// whose two halves look identical on screen. A list of nothing but blanks
+/// becomes empty, which asks for the ceiling: the alternative reading is a
+/// token carrying a protocol named `""`, which is the "can never connect"
+/// case `Narrowing`'s documentation warns about.
+fn protocols_of(config: &ClientConfig) -> Vec<String> {
+    config
+        .protocols
+        .iter()
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What the token is asked to carry.
+///
+/// **Empty maps to `None`, not to an empty list.** `Narrowing`'s own
+/// documentation says the server takes `Some(vec![])` literally and issues a
+/// token that can never connect, so the two have to be told apart here.
+fn narrowing_of(config: &ClientConfig) -> Narrowing {
+    let protocols = protocols_of(config);
+    Narrowing {
+        protocols: (!protocols.is_empty()).then_some(protocols),
+        ..Default::default()
+    }
+}
+
+/// Whether the narrowing this config asks for can include the protocol it
+/// connects on.
+///
+/// **A list that intersects to nothing is answered `200`**, and
+/// `Narrowing`'s documentation says it "surfaces much later as 'the grant
+/// never arrived'" — so a config naming protocols without this session's own
+/// would pair and list happily and then fail to connect with nothing pointing
+/// back at the cause. Empty is not that case: it asks for the ceiling.
+fn check_narrowing(config: &ClientConfig) -> Result<(), ClientError> {
+    let protocols = protocols_of(config);
+    let protocol = config.protocol.trim();
+    if protocols.is_empty() || protocols.iter().any(|p| p == protocol) {
+        return Ok(());
+    }
+    Err(ClientError::InvalidArgument(format!(
+        "this config narrows the token to {protocols:?}, which does not include \
+         {protocol} -- the protocol this app connects on. Nothing was sent: a narrowing \
+         that cannot include the session's own protocol is accepted by the server and \
+         then fails later with nothing pointing back at the narrowing.",
+    )))
+}
+
 /// The control-plane settings shared by the calls that do not stream.
 /// **The token is a parameter rather than something set afterwards.** It was
 /// assigned into the config after building it, which the credential enum no
@@ -584,17 +689,18 @@ fn directory_config(
     auth0_token: String,
 ) -> Result<P2pConfig, ClientError> {
     apply_insecure_skip_verify(config.insecure_skip_verify);
+    check_narrowing(config)?;
     Ok(P2pConfig {
         identity_url: config.identity_url.clone(),
         identity_http3: false,
         proxy_url: config.proxy_url.clone(),
         credential: camera_core::Credential::auth0(auth0_token, None, config.register),
         protocol: config.protocol.clone(),
-        device_name: Some("ios-camera-client".to_owned()),
+        device_name: device_name_of(config),
         token_ttl: None,
         key: EndpointKey::from_pkcs8_pem(endpoint_key_pem)
             .map_err(|e| ClientError::InvalidKey(e.to_string()))?,
-        narrowing: Default::default(),
+        narrowing: narrowing_of(config),
     })
 }
 
@@ -778,6 +884,7 @@ pub fn connect(
 
     let key = EndpointKey::from_pkcs8_pem(&endpoint_key_pem)
         .map_err(|e| ClientError::InvalidKey(e.to_string()))?;
+    check_narrowing(&config)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -794,7 +901,8 @@ pub fn connect(
     sink.on_state(ConnectionState::Connecting, String::new());
 
     let cfg = P2pConfig {
-        narrowing: Default::default(),
+        narrowing: narrowing_of(&config),
+        device_name: device_name_of(&config),
         identity_url: config.identity_url,
         identity_http3: false,
         proxy_url: config.proxy_url,
@@ -807,7 +915,6 @@ pub fn connect(
             config.register,
         ),
         protocol: config.protocol,
-        device_name: Some("ios-camera-client".to_owned()),
         token_ttl: None,
         key,
     };
@@ -856,7 +963,12 @@ pub fn connect(
                 .await
             }
         })
-        .map_err(|e| ClientError::Connect(format!("{e:#}")))?;
+        // **Through `anyhow`, because the connect is typed now** (§7 stage 4).
+        // `{:#}` is `anyhow::Error`'s flag: on `SessionError` it prints only
+        // the sentence that layer adds, so the Identity or dial reason under it
+        // — which is what the phone shows a person whose connect failed —
+        // arrives only this way.
+        .map_err(|e| ClientError::Connect(format!("{:#}", anyhow::Error::from(e))))?;
 
     // Who answered, against who was meant. The pin below proves the peer holds
     // the key its Endpoint signed for; this is what says that Endpoint is the
@@ -902,10 +1014,17 @@ pub fn connect(
             None
         }
     };
-    let (video_host, verify) = match session.video_host() {
+    let (hostname, verify) = match session.peer_hostname() {
         Some(host) => (host.to_string(), true),
         None => ("127.0.0.1".to_string(), false),
     };
+    if let Err(e) = camera_core::require_something_to_check(verify, pin.is_some()) {
+        // Closed before returning, for the same reason as a wrong peer above.
+        // `Connect` rather than `WrongPeer`: it is the proxy's answer that is
+        // missing something, not the camera that is someone else.
+        runtime.block_on(session.close());
+        return Err(ClientError::Connect(format!("{e:#}")));
+    }
 
     sink.on_state(ConnectionState::Connected, connection_id.clone());
 
@@ -930,7 +1049,7 @@ pub fn connect(
     runtime.spawn(async move {
         tokio::select! {
             received = receive_frames_with(
-                &video_host,
+                &hostname,
                 video_port,
                 frame_tx,
                 recv_shutdown,
@@ -1029,6 +1148,101 @@ mod tests {
 
     fn loopback(port: u16) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn a_config() -> ClientConfig {
+        ClientConfig {
+            identity_url: "https://identity.invalid".into(),
+            proxy_url: "https://proxy.invalid".into(),
+            protocol: "camera".into(),
+            capability: String::new(),
+            listener_id: String::new(),
+            expected_endpoint: String::new(),
+            register: false,
+            device_name: String::new(),
+            protocols: Vec::new(),
+            insecure_skip_verify: false,
+            enable_migration: true,
+            log_filter: String::new(),
+        }
+    }
+
+    /// Empty is the old hardcoded string, so nothing a person already paired
+    /// is renamed; a name given is taken as given, padding and all removed.
+    #[test]
+    fn an_empty_device_name_is_the_one_this_crate_had() {
+        assert_eq!(
+            device_name_of(&a_config()).as_deref(),
+            Some(DEFAULT_DEVICE_NAME),
+        );
+        let named = ClientConfig {
+            device_name: "  Pixel 8  ".into(),
+            ..a_config()
+        };
+        assert_eq!(device_name_of(&named).as_deref(), Some("Pixel 8"));
+    }
+
+    /// **Empty and `Some(vec![])` are not the same request.** The server takes
+    /// the empty list literally and issues a token that can never connect, so
+    /// a config asking for nothing in particular has to arrive as `None`.
+    #[test]
+    fn an_empty_protocol_list_asks_for_the_ceiling() {
+        assert_eq!(narrowing_of(&a_config()).protocols, None);
+        let named = ClientConfig {
+            protocols: vec!["camera".into()],
+            ..a_config()
+        };
+        assert_eq!(narrowing_of(&named).protocols, Some(vec!["camera".into()]));
+    }
+
+    /// **Padding is a paste, not a request.** Both bindings trim every other
+    /// string in this record, and an untrimmed entry would make the refusal
+    /// below read "`[\"camera \"]` does not include camera" -- two halves that
+    /// look the same. A list of nothing but blanks asks for the ceiling, which
+    /// is the only reading that is not a token that can never connect.
+    #[test]
+    fn padding_does_not_make_a_protocol_a_different_one() {
+        let padded = ClientConfig {
+            protocols: vec!["  camera  ".into(), "   ".into()],
+            protocol: " camera ".into(),
+            ..a_config()
+        };
+        assert_eq!(protocols_of(&padded), vec!["camera".to_owned()]);
+        assert!(check_narrowing(&padded).is_ok());
+        assert_eq!(
+            narrowing_of(&padded).protocols,
+            Some(vec!["camera".to_owned()]),
+        );
+
+        let blanks = ClientConfig {
+            protocols: vec![String::new(), "  ".into()],
+            ..a_config()
+        };
+        assert_eq!(narrowing_of(&blanks).protocols, None);
+        assert!(check_narrowing(&blanks).is_ok());
+    }
+
+    /// A list that cannot include this session's protocol is answered `200`
+    /// and fails much later, so it is refused here instead.
+    #[test]
+    fn a_narrowing_that_excludes_the_session_protocol_is_refused() {
+        assert!(check_narrowing(&a_config()).is_ok());
+        let both = ClientConfig {
+            protocols: vec!["ssh".into(), "camera".into()],
+            ..a_config()
+        };
+        assert!(check_narrowing(&both).is_ok());
+
+        let neither = ClientConfig {
+            protocols: vec!["ssh".into()],
+            ..a_config()
+        };
+        let said = check_narrowing(&neither)
+            .expect_err("cannot include \"camera\"")
+            .to_string();
+        assert!(said.contains("ssh"), "{said}");
+        assert!(said.contains("camera"), "{said}");
+        assert!(said.contains("Nothing was sent"), "{said}");
     }
 
     /// The example filter in the field's own documentation hides this crate,

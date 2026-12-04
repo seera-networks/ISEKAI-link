@@ -737,6 +737,29 @@ where
     }
 }
 
+/// The proxy answered a CONNECT, and the answer was not a session.
+///
+/// **A type rather than a sentence, because the status is the only part a
+/// caller can act on.** Both `start` and `start_connect_udp` used to format it
+/// into an `anyhow!` string, which meant everything above them read "the relay
+/// refused this leg" and "the relay never answered" as the same thing -- and a
+/// caller driving retries cannot tell a `403 relay-ticket-required` from a
+/// network that is down. `h3_util::Error` is a boxed `dyn Error`, so this
+/// travels inside it and a caller asks with `downcast_ref`.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("the proxy refused the {leg} with status {status}")]
+pub struct Refused {
+    /// What it answered with.
+    pub status: http::StatusCode,
+    /// Which leg was refused.
+    ///
+    /// **Not the method.** Both requests are a `CONNECT` carrying
+    /// `Protocol::CONNECT_UDP`, so naming the method said nothing and named
+    /// one of the two wrongly; what a reader needs is which leg this was,
+    /// since the two fail for different reasons.
+    pub leg: &'static str,
+}
+
 pub struct MasqueClient<S, RespBody, ReqBodyErr = Infallible>
 where
     S: Service<
@@ -965,9 +988,13 @@ where
 
         futures::future::poll_fn(|cx| self.channel.poll_ready(cx)).await?;
         let mut resp = self.channel.call(req).await?;
-        resp.status().is_success().then_some(()).ok_or_else(|| {
-            anyhow::anyhow!("CONNECT-UDP request failed with status: {}", resp.status())
-        })?;
+        resp.status()
+            .is_success()
+            .then_some(())
+            .ok_or_else(|| Refused {
+                status: resp.status(),
+                leg: "connect leg",
+            })?;
 
         let Some(proxy_state) = resp
             .extensions_mut()
@@ -1059,9 +1086,13 @@ where
         futures::future::poll_fn(|cx| self.channel.poll_ready(cx)).await?;
         let mut resp = self.channel.call(req).await?;
 
-        resp.status().is_success().then(|| ()).ok_or_else(|| {
-            anyhow::anyhow!("CONNECT request failed with status: {}", resp.status())
-        })?;
+        resp.status()
+            .is_success()
+            .then_some(())
+            .ok_or_else(|| Refused {
+                status: resp.status(),
+                leg: "bound-UDP leg",
+            })?;
 
         let Some(proxy_state) = resp
             .extensions_mut()

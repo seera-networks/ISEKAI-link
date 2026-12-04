@@ -35,7 +35,18 @@ on:
       # `isekai-p2p-core` is here by name because that is where the digest and
       # the hostname check live -- the parts a certificate is asked about.
       - 'rust/isekai-p2p/**'
+      # The binaries written against the facade, built by the step below.
+      # Without this, a change to them runs nothing.
+      - 'rust/examples/**'
+      # **And what the QUIC pair reaches below the facade for** (§3.25): the
+      # transport and the path loop. The guard asked for this by name the
+      # moment that dependency existed -- the same edge `android.yml` was
+      # missing in #398.
+      - 'rust/portal-core/**'
       - 'rust/isekai-p2p-core/**'
+      # The facade is tested by the step below, and its closure is a subset of
+      # `isekai-p2p`'s, which is already watched above.
+      - 'rust/isekai-sdk/**'
       - 'rust/utils/**'
       - 'submodules/msquic-async-rs'
       # The bottom of that same stack, which the list above stopped one edge
@@ -80,7 +91,18 @@ on:
       # `isekai-p2p-core` is here by name because that is where the digest and
       # the hostname check live -- the parts a certificate is asked about.
       - 'rust/isekai-p2p/**'
+      # The binaries written against the facade, built by the step below.
+      # Without this, a change to them runs nothing.
+      - 'rust/examples/**'
+      # **And what the QUIC pair reaches below the facade for** (§3.25): the
+      # transport and the path loop. The guard asked for this by name the
+      # moment that dependency existed -- the same edge `android.yml` was
+      # missing in #398.
+      - 'rust/portal-core/**'
       - 'rust/isekai-p2p-core/**'
+      # The facade is tested by the step below, and its closure is a subset of
+      # `isekai-p2p`'s, which is already watched above.
+      - 'rust/isekai-sdk/**'
       - 'rust/utils/**'
       - 'submodules/msquic-async-rs'
       # The bottom of that same stack, which the list above stopped one edge
@@ -171,7 +193,27 @@ jobs:
         # `--features isekai-p2p-core/msquic` because the transport tests are behind
         # it, and those are the ones about the QUIC stack this job exists to
         # exercise across platforms.
-        run: cargo test -p camera-core -p isekai-p2p -p isekai-p2p-core --features isekai-p2p-core/msquic
+        run: cargo test -p camera-core -p isekai-p2p -p isekai-p2p-core -p isekai-sdk --features isekai-p2p-core/msquic
+
+      - name: Build the examples written against the facade
+        # **Nothing else in CI compiled these.** Every cargo invocation in these
+        # workflows is `-p`-scoped, and `check-workflow-paths.py` only checks
+        # that a filter covers what it already watches -- it cannot ask for a
+        # crate to be watched at all. Those two binaries exist to pin
+        # `isekai-sdk`'s surface from outside, which is worth nothing if a
+        # change to that surface can break them with every job still green.
+        #
+        # **A step of its own, not another `-p` above.** Adding
+        # `-p isekai-examples` to that command fails outright: the datagram
+        # pair in this crate depends on `isekai-sdk` alone -- the property it
+        # demonstrates -- so `isekai-p2p-core/msquic` is not a feature it can
+        # address, and `--features` has to name a package the selection can
+        # reach. (The QUIC pair beside it does reach lower, §3.25, which is why
+        # `rust/portal-core/**` is watched above; it still does not make that
+        # feature spelling work.) No feature is needed either way: the msquic
+        # transport arrives through `isekai-p2p`, which has no msquic-free
+        # build.
+        run: cargo build -p isekai-examples
 
       - name: Run the spike
         id: spike
@@ -211,7 +253,31 @@ jobs:
               out="<no client output; server tail: $(tail -1 "$srv"); client tail: $(tail -3 "$cli" | tr '\n' ' ')>"
             fi
             echo "$label -> $out"
-            case "$out" in PASS*) ;; *) fail=1 ;; esac
+            case "$out" in
+              PASS*) ;;
+              *)
+                fail=1
+                # **What the server saw, which was being thrown away** (#380).
+                # The client's own `FAIL` line says the connection was lost and
+                # nothing about why; the server's log is written for every case
+                # and was printed only when the client produced no output at
+                # all -- so the ordinary failure, the one that has flaked five
+                # times, reported one line from the client and none from the
+                # other process. Nothing uploads these either (the artifact
+                # step carries `spike-report.md` alone), so they go with the
+                # runner: printing is the only way they are ever seen.
+                #
+                # `|| true` on each, because GitHub runs this step under
+                # `bash -e` whatever `set -uo pipefail` says, and a `tail` of a
+                # log the server never got as far as writing would otherwise
+                # kill the step before the rest of the diagnostics.
+                echo "--- $label: server log tail ($srv) ---"
+                tail -60 "$srv" || true
+                echo "--- $label: client stderr tail ($cli) ---"
+                tail -20 "$cli" || true
+                echo "--- $label: end of diagnostics ---"
+                ;;
+            esac
           }
           run_case 'two-process baseline            ' 57701 DUMMY=1
           # The two DestCidUpdate cases are gone with `SPIKE_PIN_DCID`: no

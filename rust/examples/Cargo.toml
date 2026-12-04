@@ -1,0 +1,42 @@
+[package]
+name = "isekai-examples"
+version.workspace = true
+edition = "2021"
+# Nothing here is a library and nothing is published; the crate exists so the
+# two binaries have somewhere to live that is **outside** `isekai-sdk`.
+publish = false
+
+# **The dependency list is part of what these examples show.** `isekai-sdk`
+# promises that an application needs one dependency on this stack (D2 = B), and
+# an example living in `isekai-sdk/examples/` could not demonstrate that: it
+# would be built with that crate's dev-dependencies on hand. From out here the
+# claim is checkable -- if either binary needed `isekai-p2p`, or
+# `isekai-p2p-core`, or `channel-masque`, it would have to say so below.
+#
+# `tokio` is the runtime the facade's `async fn`s need, and `argh` parses
+# arguments. Neither is part of this stack.
+[dependencies]
+isekai-sdk = { path = "../isekai-sdk" }
+argh = { workspace = true }
+tokio = { workspace = true }
+# **Because the stack explains itself through `tracing`.** Without a subscriber
+# every reason it gives is thrown away: `direct_path::leg_of` says "no relay leg
+# claims this connection", `keep_on_the_best_path` says which path it moved
+# to and why, and a run with neither looks like "it just stays on the relay".
+# Measured the hard way -- the first version of these four had no subscriber,
+# and a report of "it does not migrate" could not be answered from its output.
+#
+# Not part of this stack, like `tokio` and `argh`: an application's choice of
+# where its logs go.
+tracing-subscriber = { workspace = true }
+
+# **Both pairs, on one dependency.** The QUIC pair needed four more until the
+# §3.25 lift: `isekai-p2p` for the token and proxy client the certificate was
+# issued through and for `direct_path`'s two halves, `portal-core` for the QUIC
+# transport and `keep_on_the_best_path`, and `msquic-async` for the registration
+# and the streams. All five pieces are `isekai_sdk::quic` now, the certificate
+# is `Sdk::certificate`, and `portal-core` -- an application of this stack, not
+# a layer of it -- is out of the line entirely.
+#
+# What is left above is what an application brings anyway: a runtime, an
+# argument parser, somewhere for its logs to go.

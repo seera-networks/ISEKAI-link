@@ -599,6 +599,367 @@ impl Made {
     }
 }
 
+pub mod reading {
+    //! How each issuer route's answers are read.
+    //!
+    //! **Beside the routes, not beside the callers.** A [`Reading`] is the call
+    //! site saying what a status means *on this route*, and when every caller
+    //! writes its own, the same `409` ends up read three ways — which is exactly
+    //! what `docs/p2p_sdk_surface_from_portal.md` §4.3 counted on the three revoke
+    //! routes. These are stated once, where the route is, so a facade grouping them
+    //! adds no semantics of its own (`p2p_sdk_design.md` D15).
+    //!
+    //! **Every one of them has `token_self_replacing: false`.** That flag says a
+    //! `401`/`403` is a wait because some other loop is about to hand this caller a
+    //! different token; on these routes nothing is — whoever asks mints its own
+    //! Endpoint Token and a refusal here is settled.
+    //!
+    //! **Most agree, and the ones that do not are named rather than counted.**
+    //! This said "nine of the ten" and was written when there were ten; the
+    //! count was wrong for a long time and nothing could notice, so the
+    //! exceptions are listed instead -- a stale name is a broken link, where a
+    //! stale number is just prose:
+    //!
+    //! - [`GRANT_REVOKE`] names the two slugs a missing grant arrives as.
+    //! - [`CERTIFICATE_ISSUE`] names the one kind that is an order still
+    //!   running rather than a refusal.
+    //! - [`TICKET_REDEEM`] and [`KEY_REDEEM`] say which refusals leave the
+    //!   secret unspent.
+    //!
+    //! The rest are collections, plain creates, or routes whose absence cannot
+    //! be read by status anyway (see [`KEY_REDEMPTIONS`] and
+    //! [`TICKET_REVOKE`]); they are written as one value named `PLAIN` so that
+    //! sharing it is visible, and still named one per route, so that the next
+    //! route whose answers stop agreeing moves on its own.
+    //!
+    //! **Do not compare these by address.** Equal `const` values may share one
+    //! static — measured: `std::ptr::eq(&reading::GRANT_CREATE,
+    //! &reading::TICKET_REVOKE)` is `true` — so a pointer says nothing about which
+    //! route an answer came from. What a reading is for is reading an answer; the
+    //! route is what the caller asked.
+    //!
+    //! **The revokes are where D5 looked**, and what each of the three knows
+    //! turned out to be different — which is why only one of them ended up
+    //! saying anything:
+    //!
+    //! - the grant delete names its absence (`grant-not-found`), so it is read by
+    //!   slug — the reading `portal-server` arrived at independently and that this
+    //!   module now holds for both of them;
+    //! - the Ticket revoke **cannot report absence at all**: an unknown id answers
+    //!   `204` ([`super::ProxyClient::revoke_ticket`] says so), so there is nothing
+    //!   on that route for a reading to say;
+    //! - the Provisioning Key revoke has nothing recorded either way, so it says
+    //!   nothing, which leaves an id that was never there a failure.
+    //!
+    //! That last one is the direction this errs in on purpose: reading absence into
+    //! an answer that did not state it would report a revocation that may not have
+    //! happened, and `isekai_p2p::grants` exists to avoid removing too much.
+    use crate::outcome::{Missing, Reading};
+
+    /// The reading a route with nothing to say takes: no status carries a
+    /// meaning this route assigns, and no kind asks to be read against its own.
+    ///
+    /// Named so that the routes which share it say so, and so that the one
+    /// which does not — [`GRANT_REVOKE`] — is visibly the exception.
+    const PLAIN: Reading = Reading {
+        not_found: Missing::Unremarkable,
+        conflict: Missing::Unremarkable,
+        token_self_replacing: false,
+        retryable_kinds: &[],
+        fixable_kinds: &[],
+        gone_kinds: &[],
+    };
+
+    /// [`super::ProxyClient::create_grant`] — `POST /v1/peer/grants`.
+    ///
+    /// **The upsert answers in the status, not with a conflict**: a pair that
+    /// already has a grant for this protocol comes back `200` and becomes
+    /// [`super::Made::Existing`], so a `409` carries no meaning this route
+    /// assigns.
+    pub const GRANT_CREATE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::list_grants`] — `GET /v1/peer/grants`.
+    ///
+    /// A collection: it answers with however many there are, including none, so
+    /// neither `404` nor `409` arises.
+    pub const GRANT_LIST: Reading = PLAIN;
+
+    /// [`super::ProxyClient::create_ticket`] — `POST /v1/peer/tickets`.
+    ///
+    /// **Several Tickets may be live for one protocol** (§8.12.2), unlike a
+    /// pairing code, so there is nothing for a `409` to collide with.
+    pub const TICKET_CREATE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::list_tickets`] — `GET /v1/peer/tickets`.
+    pub const TICKET_LIST: Reading = PLAIN;
+
+    /// [`super::ProxyClient::create_provisioning_key`] —
+    /// `POST /v1/peer/provisioning-keys`.
+    pub const KEY_CREATE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::list_provisioning_keys`] —
+    /// `GET /v1/peer/provisioning-keys`.
+    pub const KEY_LIST: Reading = PLAIN;
+
+    /// [`super::ProxyClient::revoke_grant`] —
+    /// `DELETE /v1/peer/grants/{grant_id}`.
+    ///
+    /// **By slug, and that is the whole point.** A grant that lapsed on its own
+    /// TTL is not there to delete, which is an ending the caller asked for; but
+    /// a `404` whose body is not problem+json — an intermediary's page, a wrong
+    /// base path, a proxy without this route — arrives with `problem: None`,
+    /// and reading *that* as "already gone" would drop a grant from a ledger
+    /// while it still stands at the proxy. So both statuses stay
+    /// `Unremarkable` and the two slugs carry the meaning.
+    ///
+    /// **One slug, and not the generic one.** `portal-server`'s copy of this
+    /// reading matched a bare `not-found` as well, from its first version
+    /// (#221) and defensively — nothing records this route answering it. That
+    /// is too wide for a reading the whole surface shares: `read` consults
+    /// `gone_kinds` *before* the status, so any answer whose problem `type`
+    /// ends in `not-found` — a gateway's own RFC 7807 for a route it does not
+    /// have, on any status — would read as "already gone", and
+    /// `settle_grants` would call `Ledger::removed` on grants that all still
+    /// stand. That is the silent half of the mistake the bodiless-`404`
+    /// reasoning above guards against.
+    ///
+    /// So the specific slug only. If this route is ever observed answering the
+    /// bare one, it can be added **with that observation recorded** — and the
+    /// cost of being wrong this way round is loud: a lapsed grant's delete
+    /// fails and says so, which is the direction `isekai_p2p::grants` exists
+    /// to err in.
+    ///
+    /// **`portal-server` had reached the rest of this reading on its own**,
+    /// which is what `p2p_sdk_surface_from_portal.md` §4.3 counted as the
+    /// three revokes disagreeing; both of its call sites read this constant
+    /// now instead of its own copy.
+    pub const GRANT_REVOKE: Reading = Reading {
+        not_found: Missing::Unremarkable,
+        conflict: Missing::Unremarkable,
+        token_self_replacing: false,
+        retryable_kinds: &[],
+        fixable_kinds: &[],
+        gone_kinds: &["grant-not-found"],
+    };
+
+    /// [`super::ProxyClient::revoke_ticket`] —
+    /// `DELETE /v1/peer/tickets/{ticket_id}`.
+    ///
+    /// **Nothing to read: absence does not arrive here.** An unknown id answers
+    /// `204`, "since the state the caller wanted is the state there is"
+    /// (§8.12.6, and that method's own documentation). So the `404` and `409`
+    /// branches of this reading describe answers this route does not send —
+    /// which is also the answer to one of the three disagreements §4.3
+    /// counted: `--revoke-ticket` dropping a `404` through `?` could never
+    /// have cost anybody anything, because there is no `404` to drop.
+    pub const TICKET_REVOKE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::revoke_provisioning_key`] —
+    /// `DELETE /v1/peer/provisioning-keys/{key_id}`.
+    ///
+    /// **Silent on absence, deliberately.** Unlike the Ticket revoke above,
+    /// nothing records whether this route answers `204` or `404` for an id that
+    /// was never there, and unlike the grant delete, no slug for it has been
+    /// observed. Reading absence into an answer that did not state it would
+    /// report a revocation that may not have happened — and this revoke is the
+    /// one that also deletes the Grants the key made, so a caller believing it
+    /// had happened is the expensive mistake. An id that was never there
+    /// arrives as an ordinary failure until the route is observed saying
+    /// otherwise.
+    pub const KEY_REVOKE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::peer_connect_measured`] and
+    /// [`super::ProxyClient::peer_connect_with_grant_measured`] —
+    /// `POST /v1/peer/connect`.
+    ///
+    /// **`token_self_replacing` stays false, and the first draft had it true.**
+    /// The flag covers `401` *and* `403` (see `outcome::read`), so turning it on
+    /// to excuse a token about to be renewed would also read a refused Grant as
+    /// "come back later" — and a caller would retry a settled refusal for as
+    /// long as it cared to. The renewal task starts only once a session exists;
+    /// the token this call presents was minted moments earlier, so nothing is
+    /// replacing it mid-call.
+    ///
+    /// The `404` is left plain. The slug for a listener that is not there has
+    /// not been observed on *this* route, and it is not invented here: the one
+    /// this codebase knows, `listener-not-found`, belongs to the
+    /// public-listener route, and assuming the connect route reuses it is the
+    /// guess [`Reading::gone_kinds`] warns against.
+    pub const PEER_CONNECT: Reading = PLAIN;
+
+    /// [`super::ProxyClient::issue_capability`] —
+    /// `POST /v1/peer-listeners/{listener_id}/capability`.
+    ///
+    /// **`PLAIN`, and the `404` is deliberately not read as the listener being
+    /// gone.** The listener id is in the path, so a `404` plausibly means its
+    /// lease lapsed -- but the slug for that has not been observed on this
+    /// route, and [`PEER_CONNECT`] already says what inventing one costs: the
+    /// `listener-not-found` this codebase knows "belongs to the public-listener
+    /// route, and assuming the connect route reuses it is the guess
+    /// [`Reading::gone_kinds`] warns against". Same guess, same answer.
+    pub const CAPABILITY_ISSUE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::create_pairing_code`] —
+    /// `POST /v1/peer/pairing-codes`.
+    ///
+    /// Nothing here can be already gone: it mints a code, and issuing one
+    /// replaces whatever this Endpoint had for the protocol rather than
+    /// conflicting with it.
+    pub const PAIRING_CREATE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::get_connection`] —
+    /// `GET /v1/peer/connections/{connection_id}`.
+    ///
+    /// **`PLAIN`, and a `404` is deliberately *not* read as the connection
+    /// having gone.** It is tempting: `ListenerCommand::Bind` reads the
+    /// connection before binding, under `Manual` the id crossed from somewhere
+    /// else, and by the time it arrives the initiator may well have given up --
+    /// so `Outcome::Vanished`, whose own documentation names this route's
+    /// `404 connection-not-found`, looks like the right answer.
+    ///
+    /// It is the wrong one by status, for the reason [`GRANT_REVOKE`] gives
+    /// about a path that carries a grant id: "a `404` whose body is not
+    /// problem+json -- an intermediary's page, a wrong base path, a proxy
+    /// without this route -- arrives with `problem: None`". A listener behind a
+    /// misconfigured `proxy_url` would report every bind as "the connection is
+    /// no longer there", and a caller following that arm's contract would
+    /// forget each one while the proxy works fine and nothing points at the
+    /// configuration.
+    ///
+    /// Reading it from the slug instead is what [`GRANT_REVOKE`] does, and
+    /// `Reading` cannot express it here: `gone_kinds` answers `AlreadyGone`,
+    /// which is "what was to be removed was already not there" and not this.
+    /// A `vanished_kinds` beside it would say exactly this, and is not added
+    /// for one route nothing branches on yet.
+    pub const CONNECTION_READ: Reading = PLAIN;
+
+    /// [`super::ProxyClient::certificate_parameters`] —
+    /// `GET /v1/peer/certificate/parameters`.
+    ///
+    /// `PLAIN`, and the `404` is not even reached: the method answers `Ok(None)`
+    /// for `404` and `405` alike, because a proxy that does not know the route
+    /// is one that issues no certificates rather than one that lost something.
+    /// Nothing on this route can be *already gone* -- it asks what the
+    /// deployment is configured for.
+    pub const CERTIFICATE_PARAMETERS: Reading = PLAIN;
+
+    /// [`super::ProxyClient::issue_certificate`] — `POST /v1/peer/certificate`.
+    ///
+    /// **`certificate-unavailable` is a wait, and it is the only one.** The ACME
+    /// order behind it may still be running, so the same CSR asked again is the
+    /// right request. `certificate-rate-limited` is deliberately not here: it is
+    /// the Endpoint's issuance quota and "clears in days, not seconds" -- the
+    /// words [`Reading::retryable_kinds`] uses about this very route when it
+    /// explains why that field is an allowlist.
+    ///
+    /// `endpoint_cert::issue_with_retries` already spends three short waits on
+    /// `certificate-unavailable` before anything escapes, so a caller reading
+    /// `Busy` here is being told the order is still running after those.
+    pub const CERTIFICATE_ISSUE: Reading = Reading {
+        retryable_kinds: &["certificate-unavailable"],
+        ..PLAIN
+    };
+
+    /// [`super::ProxyClient::create_peer_listener`] —
+    /// `POST /v1/peer-listeners` (spec §8.3.1).
+    ///
+    /// Nothing to add to the statuses: a `403` is the ceiling or the
+    /// entitlement refusing the protocol asked for, which asking again asks
+    /// again; `429` and `503` are waits by status. Standing a listener up names
+    /// nothing that could already be gone.
+    pub const LISTENER_CREATE: Reading = PLAIN;
+
+    /// [`super::ProxyClient::list_reachable_listeners`] and
+    /// [`super::ProxyClient::list_enrollable_listeners`] —
+    /// `GET /v1/peer/listeners` (spec §8.10).
+    ///
+    /// **One reading for the two**, because they are one route and a query
+    /// parameter: the statuses are the same, and the answers differ in what
+    /// they list rather than in how a failure reads.
+    ///
+    /// Nothing here can be *already gone*. A listing of what this Endpoint may
+    /// reach answers an empty list when the answer is "nothing", so a `404`
+    /// would be the route missing rather than a listener — which is why
+    /// `not_found` stays a failure.
+    pub const LISTENER_LIST: Reading = PLAIN;
+
+    /// [`super::ProxyClient::list_relays`] — `GET /v1/peer/relays`.
+    ///
+    /// **Its `None` is a success, not an absence.** A proxy that does not
+    /// choose relays by proximity answers so on this route, and
+    /// `list_relays` reports that as `Ok(None)` rather than as an error — so
+    /// there is nothing here for a `404` or a `409` to mean.
+    pub const RELAY_LIST: Reading = PLAIN;
+
+    /// [`super::ProxyClient::pair_with_code`] — `POST /v1/peer/pair`.
+    ///
+    /// Nothing to add to the statuses: a code that is wrong, spent or expired
+    /// is a refusal, and asking again with the same string asks the same rule.
+    pub const PAIRING_REDEEM: Reading = PLAIN;
+
+    /// [`super::ProxyClient::redeem_ticket`] —
+    /// `POST /v1/peer/tickets/redeem`.
+    ///
+    /// **Its refusals are uniform on purpose** (§8.12.4): unknown, expired,
+    /// revoked and already-spent arrive as one `403 ticket-invalid`, so that
+    /// holding a ticket tells an attacker nothing about which. By status that
+    /// is `Refused`, which is right — none of the four becomes true by asking
+    /// again.
+    ///
+    /// **But two answers on this route leave the Ticket unspent**, and they are
+    /// the reason [`Reading::fixable_kinds`] exists at all — its documentation
+    /// and `outcome.rs`'s `a_fixable_kind_is_rejected_not_refused` both use this
+    /// route as the example. `protocol-not-allowed` means the protocol asked
+    /// for is outside the Ticket's ceiling, and `grant-quota-exceeded` means
+    /// the owner is at their limit: read as refusals a caller throws a
+    /// spendable Ticket away, and read as waits it resends the same doomed
+    /// request on a timer. Named here, they are `Rejected` — fix it and send it
+    /// again. (`400` is the third such answer and already `Rejected` by
+    /// status.)
+    pub const TICKET_REDEEM: Reading = Reading {
+        fixable_kinds: &["protocol-not-allowed", "grant-quota-exceeded"],
+        ..PLAIN
+    };
+
+    /// [`super::ProxyClient::redeem_provisioning_key`] —
+    /// `POST /v1/peer/provisioning-keys/redeem`.
+    ///
+    /// `403 provisioning-key-invalid` folds unknown, expired, revoked and
+    /// malformed into one answer (§8.13.6), which by status is `Refused` — and
+    /// that is right, because none of the four changes by asking again. The two
+    /// waits say so by status too: `429 provisioning-slots-exhausted` carries
+    /// its `Retry-After`, and `503 provisioning-unavailable` is the issuer's
+    /// JWKS coming back.
+    ///
+    /// **`provisioning-binding-invalid` is the one that must not be folded in**,
+    /// and the route says so itself: presenting a 256-bit secret is not
+    /// guesswork, so that answer means the key is real and the CI is
+    /// misconfigured — wrong branch, wrong repository, missing audience.
+    /// Read as `Refused` an operator cannot tell a leak from a typo, which is
+    /// the distinction the proxy spent a separate slug on. Named here, it is
+    /// `Rejected`: fix the job's identity and redeem again.
+    pub const KEY_REDEEM: Reading = Reading {
+        fixable_kinds: &["provisioning-binding-invalid"],
+        ..PLAIN
+    };
+
+    /// [`super::ProxyClient::provisioning_redemptions`] —
+    /// `GET /v1/peer/provisioning-keys/{key_id}/redemptions`.
+    ///
+    /// **The one of the ten that names a thing**, and still not a `404` that
+    /// can be read by status. [`Reading::gone_kinds`] spells out why: *any*
+    /// `404` whose body is not problem+json — an intermediary's page, a wrong
+    /// base path, a proxy built without the route — arrives as `Problem {
+    /// status: 404, problem: None }`, and §8.13.7 is new enough that the last
+    /// of those is a live possibility. Reading it as
+    /// [`Missing::Vanished`](crate::outcome::Missing::Vanished) would tell a
+    /// caller "that key is not here" for a deployment that cannot answer at
+    /// all. The slug that *would* carry it is not named here because this route
+    /// has not been observed answering one, and a guess in a constant reads
+    /// like a fact.
+    pub const KEY_REDEMPTIONS: Reading = PLAIN;
+}
+
 /// A standing authorization for one Endpoint to reach one listener (spec §8.8).
 ///
 /// Where a [`Capability`] is a one-shot token the owner has to carry to the
@@ -1146,6 +1507,19 @@ pub fn pairing_code_from_input(input: &str) -> String {
     }
 }
 
+/// The audience a `binding` assertion is minted for when it is the **proxy**
+/// that checks it (spec §8.13.5).
+///
+/// **Not Identity's.** The two servers take their audience from operator
+/// configuration and refuse to let a caller name one, and the defaults differ
+/// on purpose: a token minted for one is refused by the other. `isekai-p2p`'s
+/// `IDENTITY_AUDIENCE` is the other half of the same rule.
+///
+/// Stated here because the route that checks it is here, and because it was
+/// written out twice in `portal-*` before this — a constant that has to agree
+/// with a server is the worst kind to keep two copies of.
+pub const PROXY_AUDIENCE: &str = "isekai-proxy";
+
 /// The fixed prefix on a Ticket secret (spec §8.12.2).
 ///
 /// **Not a secret and not decoration.** It is there so that secret scanners and
@@ -1189,6 +1563,31 @@ pub fn proxy_authority(proxy_url: &str) -> &str {
         .map(|(_, rest)| rest)
         .unwrap_or(proxy_url);
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
+}
+
+/// Whether a transfer may be redeemed at the proxy a caller is configured for.
+///
+/// **The address is compared, never followed.** Redeeming sends the caller's
+/// Endpoint Token to whichever proxy is used, so a link naming another
+/// deployment has to be refused rather than obeyed — whoever trusts it points
+/// their own configuration there, which is also where the Grant it makes will
+/// live.
+///
+/// **Case-insensitively, because host names are.** A Ticket issued against
+/// `Link.example…` must not be refused by a caller on the lowercase URL over
+/// two addresses that read the same; what it still has to be is the host the
+/// operator passed. A transfer naming no proxy — which is what a bare `tkt1_`
+/// becomes — is for whichever proxy the caller is already using.
+///
+/// `configured` is an authority, as [`proxy_authority`] returns: comparing a
+/// URL against it would never match.
+///
+/// Stated here because two callers need the same answer and each writes its own
+/// sentence about it (`portal-client`'s `--redeem` and `isekai-sdk`'s
+/// `redeem`); a rule that must agree across callers is the kind this module
+/// keeps (`p2p_sdk_design.md` D15).
+pub fn ticket_is_for(transfer: &TicketTransfer, configured: &str) -> bool {
+    transfer.proxy.is_empty() || transfer.proxy.eq_ignore_ascii_case(configured)
 }
 
 /// A Ticket together with where to redeem it (spec §8.12.8).
@@ -1568,10 +1967,16 @@ pub struct PeerConnection {
     /// on (plan Q4).
     #[serde(default)]
     pub relay_family: Option<String>,
-    /// The loopback FQDN the initiator should dial for the video QUIC over the
-    /// relay, so it can validate the per-endpoint certificate the listener
-    /// downloaded. `None` when the proxy has relay certificates disabled — in
-    /// that case the initiator falls back to dialing `127.0.0.1` unvalidated.
+    /// **The listener Endpoint's** name — the loopback FQDN the proxy assigned
+    /// it — which the initiator dials its own QUIC at, so it can validate the
+    /// per-Endpoint certificate the listener downloaded. `None` when the proxy
+    /// has relay certificates disabled: the initiator then falls back to
+    /// dialing `127.0.0.1` unvalidated, with nothing to hold a name against.
+    ///
+    /// **The name is the protocol's, and dates from when the only initiator was
+    /// a camera viewer.** It is on the wire, so it stays here;
+    /// `InitiatorSession::peer_hostname` is what callers above read it through,
+    /// and nothing in this stack says "video" about it any more.
     #[serde(default)]
     pub video_host: Option<String>,
     /// The target's own statement about the key its certificate is for
@@ -1943,7 +2348,8 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
         .await
     }
 
-    /// `POST /v1/peer/grants` (spec §8.8.1).
+    /// `POST /v1/peer/grants` (spec §8.8.1). Read with
+    /// [`reading::GRANT_CREATE`].
     ///
     /// The caller is the owner, and no listener is named: a grant authorizes
     /// reaching **this Endpoint** over one protocol, through whichever listener
@@ -1982,6 +2388,8 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
     }
 
     /// `GET /v1/peer/grants` (spec §8.8.2) — everyone this Endpoint has let in.
+    ///
+    /// Read with [`reading::GRANT_LIST`].
     pub async fn list_grants(&self) -> Result<Vec<Grant>, ProxyError> {
         let list: GrantList = self
             .request_json("GET", "/v1/peer/grants", Vec::new())
@@ -1993,6 +2401,9 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
     ///
     /// Takes effect on the peer's next connect; anything already established
     /// stays up.
+    ///
+    /// Read with [`reading::GRANT_REVOKE`], whose two slugs are what "it was
+    /// already gone" arrives as.
     pub async fn revoke_grant(&self, grant_id: &str) -> Result<(), ProxyError> {
         self.request_empty("DELETE", &format!("/v1/peer/grants/{grant_id}"), Vec::new())
             .await
@@ -2014,7 +2425,8 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
             .await
     }
 
-    /// `POST /v1/peer/tickets` (spec §8.12.2).
+    /// `POST /v1/peer/tickets` (spec §8.12.2). Read with
+    /// [`reading::TICKET_CREATE`].
     ///
     /// **Several of these can be live for the same protocol**, which is what a
     /// pairing code cannot do — there is one of those per (Endpoint, protocol)
@@ -2052,6 +2464,8 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
     ///
     /// Redeemed Tickets stay here until the sweep removes them, which is the
     /// point: a record that vanished the moment it was used would not be one.
+    ///
+    /// Read with [`reading::TICKET_LIST`].
     pub async fn list_tickets(&self) -> Result<Vec<TicketRecord>, ProxyError> {
         let list: TicketList = self
             .request_json("GET", "/v1/peer/tickets", Vec::new())
@@ -2065,6 +2479,9 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
     /// does not remove whoever already walked in; use
     /// [`revoke_grant`](Self::revoke_grant) for that. An unknown id also
     /// answers `204`, since the state the caller wanted is the state there is.
+    ///
+    /// Read with [`reading::TICKET_REVOKE`] — which, for that reason, has
+    /// nothing to say about absence.
     pub async fn revoke_ticket(&self, ticket_id: &str) -> Result<(), ProxyError> {
         self.request_empty(
             "DELETE",
@@ -2115,6 +2532,8 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
     /// down to its derived Grants, whereas an Enrollment Key creates *subjects*
     /// that stand on their own keys afterwards. **`none` is still the wrong
     /// choice for a public repository's CI.**
+    ///
+    /// Read with [`reading::KEY_CREATE`].
     pub async fn create_provisioning_key(
         &self,
         protocol: &str,
@@ -2149,6 +2568,8 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
     ///
     /// `live_grants` against `max_live_grants` is the number that says whether
     /// a key is turning jobs away; the ceiling alone does not.
+    ///
+    /// Read with [`reading::KEY_LIST`].
     pub async fn list_provisioning_keys(&self) -> Result<Vec<ProvisioningKeyRecord>, ProxyError> {
         let list: ProvisioningKeyList = self
             .request_json("GET", "/v1/peer/provisioning-keys", Vec::new())
@@ -2161,6 +2582,8 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
     /// **Outlives the key.** Revoking or expiring one does not erase this:
     /// a key is stopped because of a leak, a compromise or somebody leaving,
     /// and that is the moment "who came in on it" matters most.
+    ///
+    /// Read with [`reading::KEY_REDEMPTIONS`].
     pub async fn provisioning_redemptions(
         &self,
         key_id: &str,
@@ -2186,6 +2609,9 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
     ///
     /// **Running jobs are cut off.** Established connections are not torn down,
     /// but nothing new is authorized.
+    ///
+    /// Read with [`reading::KEY_REVOKE`], which says nothing about absence
+    /// because nothing has been observed about it here.
     pub async fn revoke_provisioning_key(&self, key_id: &str) -> Result<(), ProxyError> {
         self.request_empty(
             "DELETE",
@@ -2689,6 +3115,137 @@ fn problem_error(resp: &HttpResponse) -> ProxyError {
         status: resp.status,
         problem: serde_json::from_slice(&resp.body).ok(),
         retry_after: resp.retry_after(),
+    }
+}
+
+#[cfg(test)]
+mod reading_tests {
+    use super::reading;
+    use super::{Problem, ProxyError};
+    use crate::outcome::Outcome;
+
+    fn refused(status: u16, kind: Option<&str>) -> ProxyError {
+        ProxyError::Problem {
+            status,
+            problem: kind.map(|kind| Problem {
+                type_uri: format!("https://link.example/problems/{kind}"),
+                title: String::new(),
+                status,
+                detail: None,
+            }),
+            retry_after: None,
+        }
+    }
+
+    fn gone(error: &ProxyError, reading: &'static crate::outcome::Reading) -> bool {
+        matches!(
+            Outcome::of_proxy(error, reading),
+            Outcome::AlreadyGone { .. }
+        )
+    }
+
+    /// **A bodiless `404` on the connection route is not "the connection is
+    /// gone".** It is also what an intermediary's page, a wrong base path and a
+    /// proxy without the route answer -- the hazard [`reading::GRANT_REVOKE`]
+    /// above exists to avoid, which a reading by *status* walks straight into.
+    ///
+    /// Pinned because the first version of this reading did: it answered
+    /// `Vanished` for every `404`, and a listener behind a misconfigured
+    /// `proxy_url` would have reported each bind as a connection that had gone.
+    #[test]
+    fn a_bodiless_404_is_not_a_connection_that_vanished() {
+        for kind in [None, Some("not-found")] {
+            let outcome = Outcome::of_proxy(&refused(404, kind), &reading::CONNECTION_READ);
+            assert!(
+                !matches!(
+                    outcome,
+                    Outcome::Vanished { .. } | Outcome::AlreadyGone { .. }
+                ),
+                "a 404 this route cannot account for stays a failure: {kind:?} -> {outcome:?}",
+            );
+        }
+    }
+
+    /// The two new mint routes answer nothing special, and that is a decision
+    /// rather than a default: a `404` where the listener id is in the path
+    /// *looks* like the listener having lapsed, and the slug for that has not
+    /// been observed here. [`reading::PEER_CONNECT`] says what inventing one
+    /// costs.
+    #[test]
+    fn the_mint_routes_read_a_404_as_the_failure_it_is() {
+        for reading in [&reading::CAPABILITY_ISSUE, &reading::PAIRING_CREATE] {
+            let outcome = Outcome::of_proxy(&refused(404, Some("listener-not-found")), reading);
+            assert!(
+                !matches!(
+                    outcome,
+                    Outcome::AlreadyGone { .. } | Outcome::Vanished { .. }
+                ),
+                "not guessed: {outcome:?}",
+            );
+        }
+    }
+
+    /// **D5's answer, pinned.** Of the three revokes, the grant delete is the
+    /// one that names its absence, and it is read from the slug and not from
+    /// the status: a `404` with no problem document is also what a wrong base
+    /// path or an intermediary answers, and reading *that* as "already gone"
+    /// would let a caller drop a grant from its ledger while it still stands at
+    /// the proxy.
+    #[test]
+    fn the_grant_revoke_reads_absence_by_slug_and_not_by_status() {
+        assert!(gone(
+            &refused(404, Some("grant-not-found")),
+            &reading::GRANT_REVOKE
+        ));
+        // **And not the generic slug beside it.** A gateway's own problem
+        // document for a route it does not have can carry `not-found`, and
+        // `gone_kinds` is consulted before the status — so matching it would
+        // read a misrouted request as "this grant is already gone", whatever
+        // status it came with.
+        assert!(!gone(
+            &refused(404, Some("not-found")),
+            &reading::GRANT_REVOKE
+        ));
+        assert!(!gone(&refused(404, None), &reading::GRANT_REVOKE));
+        assert!(!gone(
+            &refused(404, Some("something-else")),
+            &reading::GRANT_REVOKE
+        ));
+        assert!(!gone(&refused(409, None), &reading::GRANT_REVOKE));
+        // **A sanctioned kind wins over the status, deliberately.** `read`
+        // consults the kind lists before the status, because a call site that
+        // names a slug is saying this particular answer does not mean what its
+        // status usually does. So the slug on a `403` still reads as gone —
+        // an answer the proxy has no reason to send, and not one this reading
+        // has to second-guess.
+        assert!(gone(
+            &refused(403, Some("grant-not-found")),
+            &reading::GRANT_REVOKE
+        ));
+    }
+
+    /// **And the other two say nothing about absence, for two different
+    /// reasons.** The Ticket revoke answers `204` for an id that was never
+    /// there, so nothing arrives for a reading to interpret; the Provisioning
+    /// Key revoke has not been observed either way, and that one also deletes
+    /// the Grants the key made — so reporting a revocation that may not have
+    /// happened is the expensive mistake. Neither invents a slug.
+    #[test]
+    fn the_other_two_revokes_do_not_guess_at_a_slug() {
+        for kind in [
+            "ticket-not-found",
+            "not-found",
+            "provisioning-key-not-found",
+        ] {
+            assert!(
+                !gone(&refused(404, Some(kind)), &reading::TICKET_REVOKE),
+                "{kind}"
+            );
+            assert!(
+                !gone(&refused(404, Some(kind)), &reading::KEY_REVOKE),
+                "{kind}"
+            );
+        }
     }
 }
 

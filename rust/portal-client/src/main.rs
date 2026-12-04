@@ -366,8 +366,7 @@ const DEFAULT_KEY: &str = "portal-client.pem";
 /// that sat through that would be a task nobody could tell from a hung one.
 const GRANT_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The audience the **proxy** checks a binding assertion against (§8.13.4).
-const PROXY_AUDIENCE: &str = "isekai-proxy";
+use isekai_p2p::agent::PROXY_AUDIENCE;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -958,7 +957,14 @@ async fn run(
         // usable — which is what this arm is here for. They cannot be two
         // tasks: a connection's events are a single queue, so a second poller
         // would take events belonging to the first.
-        _ = portal_core::path::keep_on_the_best_path(peer, shutdown.clone(), relay_leg) => {
+        _ = portal_core::path::keep_on_the_best_path(
+            peer,
+            shutdown.clone(),
+            relay_leg,
+            // The CLI has the log, which says the route and the numbers and
+            // why they changed -- more than a channel could carry.
+            portal_core::path::PathReports::default(),
+        ) => {
             tracing::warn!("the peer connection closed; the forwards are going with it");
         }
     }
@@ -1095,7 +1101,16 @@ async fn this_role(args: &Args, tokens: &std::path::Path) -> String {
     .await
     {
         Ok(Ok(me)) => isekai_p2p::membership::describe(&me),
-        Ok(Err(e)) => format!("unknown -- could not ask Identity ({e:#})"),
+        // **Through anyhow, because `{:#}` means nothing to the typed error.**
+        // The alternate flag is what makes anyhow walk its chain;
+        // `IdentityError`'s `Display` formats its inner error plainly, so
+        // `{e:#}` would print "transport error: HTTPS request failed" and drop
+        // the `Connection refused` that says *why* the host did not answer —
+        // which is the whole point of naming the host in this message.
+        Ok(Err(e)) => format!(
+            "unknown -- could not ask Identity ({:#})",
+            anyhow::Error::from(e)
+        ),
         Err(_) => format!(
             "unknown -- {} had not answered in {WHOAMI_WAIT:?}",
             args.identity_url
@@ -1436,12 +1451,12 @@ fn check_ticket(args: &Args, ticket: &str) -> anyhow::Result<isekai_p2p::agent::
         );
     };
     let configured = isekai_p2p::agent::proxy_authority(&args.proxy_url);
-    // Case-insensitively, because host names are: a ticket issued against
-    // `Link.isekai.…` would otherwise be refused by a client on the default
-    // lowercase URL, with an error naming two addresses that read the same.
-    // The security property is unchanged -- this still has to be the host the
+    // **The rule is `ticket_is_for`'s**, beside the type it is about, because
+    // the SDK's `redeem` has to answer it the same way; what stays here is the
+    // sentence an operator gets. Case-insensitive because host names are, and
+    // the security property is unchanged -- it still has to be the host the
     // operator passed.
-    if !transfer.proxy.is_empty() && !transfer.proxy.eq_ignore_ascii_case(configured) {
+    if !isekai_p2p::agent::ticket_is_for(&transfer, configured) {
         anyhow::bail!(
             "this ticket is for {}, but --proxy-url is {configured}.\n\
              Redeeming sends this Endpoint's token to whichever proxy is used, so \
@@ -1630,6 +1645,12 @@ async fn enrollment_admin(args: &Args, tokens: &Path) -> anyhow::Result<()> {
     if let Some(request) = &request {
         let issued = isekai_p2p::enrollment::issue(&identity, token, request)
             .await
+            // **The advice belongs here, where it is printed.** A guest is
+            // refused this route by name and the server's answer is an ordinary
+            // `insufficient-permission`; attaching the sentence inside
+            // `enrollment::issue` instead would wrap the typed refusal in an
+            // `anyhow::Error` and take it back as a transport failure.
+            .map_err(isekai_p2p::config::explain_membership_refusal)
             .context("issue an enrollment key")?;
         // The secret first: everything else in the response is optional, and a
         // missing `created_at` must not cost the operator the one string they
@@ -1715,7 +1736,10 @@ async fn enrollment_admin(args: &Args, tokens: &Path) -> anyhow::Result<()> {
         if let Some(detail) = &revoked.proxy_notification_detail {
             println!("              ({detail})");
         }
-        match &before {
+        // Matched by value, not by reference: the error arm hands its failure
+        // to anyhow for the chain, and `anyhow::Error::from` needs to own it.
+        // `before` is not read after this.
+        match before {
             // **`duplicate_key` decides, and the list only names names.** A row
             // can be flagged with an empty list — the siblings are same-tenant
             // only — and gating on the list alone would print nothing in
@@ -1733,9 +1757,15 @@ async fn enrollment_admin(args: &Args, tokens: &Path) -> anyhow::Result<()> {
                 }
             }
             Ok(_) => {}
+            // Through anyhow for the reason `--whoami` gives above: this
+            // message is read after a revocation has already gone through, when
+            // the operator is deciding whether the credential is really
+            // stopped, and "connection refused" against a TLS failure is the
+            // part that answers it.
             Err(e) => println!(
-                "\ncould not check whether another Endpoint shares this key: {e:#}\n\
+                "\ncould not check whether another Endpoint shares this key: {:#}\n\
                  Look it up with --endpoints before trusting that the key is stopped.",
+                anyhow::Error::from(e)
             ),
         }
     }

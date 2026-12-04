@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
@@ -23,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -37,6 +39,7 @@ import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -50,7 +53,10 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import uniffi.portal_client_ffi.PortalConfig
+import uniffi.portal_client_ffi.PathStatus
 import uniffi.portal_client_ffi.PortalSession
+import uniffi.portal_client_ffi.SessionObserver
+import uniffi.portal_client_ffi.SessionState
 import uniffi.portal_client_ffi.connect as portalConnect
 import uniffi.portal_client_ffi.endpointIdOf
 import uniffi.portal_client_ffi.generateEndpointKeyPem
@@ -75,7 +81,7 @@ internal const val PROXY_URL = "https://link.isekai.tools:6443"
 // server's ceiling -- INDIVIDUAL_PROTOCOLS for accounts without an
 // organisation, DEFAULT_PROTOCOLS for organisation tenants, or a per-user row
 // (ISEKAI-identity's README) -- so this only works for accounts whose ceiling
-// carries isekai-portal-v1. Same change as the chat app on main (#422).
+// carries isekai-portal-v1.
 internal const val PROTOCOL = "isekai-portal-v1"
 
 /**
@@ -88,18 +94,71 @@ internal const val PROTOCOL = "isekai-portal-v1"
  * Lemonade on the Jetson currently fronts the same Ollama as a "cloud"
  * provider, hence the `ollama.` prefix on its model id -- same weights, but
  * reached through Lemonade's OpenAI-style API instead of Ollama's own.
+ *
+ * `model` is only the first choice: once connected, the app lists the models
+ * the server actually has (`listModels`) and the person picks one. It is kept
+ * as the default because the demo and the guides name it, and a server that
+ * has it gets it selected without anyone touching the picker.
  */
 private enum class Backend(val label: String, val service: String, val model: String) {
     OLLAMA("Ollama", "ollama", "qwen3.5:4b"),
     LEMONADE("Lemonade", "lemonade", "ollama.qwen3.5:4b"),
 }
 
-// How often the active session is asked whether it has closed on its own.
-// There is no push notification for this from the Rust side (PortalSession
-// exposes a plain poll, see its `isClosed` doc comment) -- short enough that
-// a dead session is noticed well inside a person's next "why isn't this
-// answering" moment, long enough not to matter next to an FFI call this cheap.
-private const val SESSION_HEALTH_POLL_MS = 4_000L
+/**
+ * Something a session said, and which connect attempt it came from.
+ *
+ * **The id is not decoration.** A callback belongs to the attempt that
+ * installed it, and attempts overlap: a redial can be in flight while the
+ * session it is replacing is still reporting. Without the id, an `ENDED` from
+ * the old one would clear the new one -- and a route from the old one would
+ * describe the new one's.
+ */
+private sealed interface SessionNews {
+    val attempt: Long
+
+    data class State(
+        override val attempt: Long,
+        val state: SessionState,
+        val detail: String,
+    ) : SessionNews
+
+    data class Route(override val attempt: Long, val status: PathStatus) : SessionNews
+
+    data class Rtt(override val attempt: Long, val millis: Double) : SessionNews
+}
+
+/** "relay" or "direct", and the round trip once there is one. */
+private fun routeLine(route: PathStatus?, rttMs: Double?): String? {
+    val where = when {
+        route == null -> return null
+        route.onRelay -> if (route.relay == null) "no route" else "relay"
+        else -> "direct"
+    }
+    // **Said even without a number.** The route is the part a person can act
+    // on (a direct path means the relay is out of the way); the round trip is
+    // sampled every few seconds, so it arrives after the route does.
+    return if (rttMs == null) where else "$where -- ${rttMs.toInt()} ms"
+}
+
+/**
+ * The least time to wait before redialing a session that barely lived.
+ *
+ * **The 4-second poll was doing this too.** A session that ends the moment it
+ * is adopted -- a Grant revoked just after the connect succeeded, a peer
+ * connection that fails validation immediately -- used to be noticed a poll
+ * interval later, which put a floor under the connect → end → redial cycle.
+ * A push notices it at once, and the redialer starts each relaunch at
+ * `attempt = 0`, so without this the cycle runs at connect latency against
+ * Identity and the proxy and never reaches `RECONNECT_BACKOFF_MS`, because
+ * every cycle counts as a success.
+ *
+ * It is the poll's own interval on purpose: this is the floor that was there
+ * before, not a new judgement about how fast is too fast. Only a session that
+ * ended *this* quickly waits -- a long one that ends is still redialed at
+ * once, which is the whole point of the callback.
+ */
+private const val REDIAL_FLOOR_MS = 4_000L
 
 /**
  * How long to wait before trying to reconnect again, by attempt.
@@ -158,10 +217,22 @@ class MainActivity : ComponentActivity() {
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
-                    PortalScreen(
-                        keyFile = File(filesDir, "endpoint_key.pem"),
-                        pairedFile = File(filesDir, "paired_endpoint"),
-                    )
+                    val context = LocalContext.current
+                    val consent = remember { PrivacyConsentStore(context) }
+                    // Over the top, and not dismissable -- using the service
+                    // means an account and personal information, so this is
+                    // what a new install sees first and the only thing it can
+                    // act on. Nothing behind it runs until then: no sign-in,
+                    // no Endpoint key, no connect. Same gate as the camera
+                    // app's MainActivity.
+                    if (consent.needsAgreement) {
+                        PrivacyConsentScreen(consent)
+                    } else {
+                        PortalScreen(
+                            keyFile = File(filesDir, "endpoint_key.pem"),
+                            pairedFile = File(filesDir, "paired_endpoint"),
+                        )
+                    }
                 }
             }
         }
@@ -272,11 +343,78 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 service = Backend.OLLAMA.service,
                 expectedEndpoint = pairedEndpoint,
                 register = register,
+                /*
+                 * Both of these were fixed inside the FFI and are this app's to
+                 * choose now (p2p_sdk_design.md D6). They are passed as "keep
+                 * what we did" rather than changed here: an empty name
+                 * registers under the same `portal-client-android` as before,
+                 * and no protocols means the token carries the ceiling it
+                 * always has.
+                 *
+                 * Worth revisiting on purpose rather than by accident:
+                 * `Build.MODEL` would let a person with two phones tell their
+                 * registrations apart, and naming `PROTOCOL` here would stop a
+                 * stolen token reaching anything else this user is entitled to.
+                 * Both change what people see, so they are product decisions.
+                 */
+                deviceName = "",
+                protocols = emptyList(),
             )
         )
     }
     var paired by remember { mutableStateOf(pairedEndpoint.isNotEmpty()) }
     var session by remember { mutableStateOf<PortalSession?>(null) }
+
+    /**
+     * Where the Rust side's `SessionObserver` puts what it has to say.
+     *
+     * Unlimited and `trySend`: the callback arrives on one of the session's
+     * own threads and must not block there, and the states are a handful over
+     * a session's life, not a stream. Replaces a 4-second
+     * `isClosed()` poll -- which could only say *that* a session ended,
+     * never which way.
+     */
+    val sessionEvents = remember { Channel<SessionNews>(Channel.UNLIMITED) }
+    /** Numbers the connect attempts, so an event can name the one it is from. */
+    val attempts = remember { java.util.concurrent.atomic.AtomicLong(0) }
+    /** The attempt whose session is the one on screen. */
+    var liveAttempt by remember { mutableStateOf(0L) }
+    /** When that session was adopted, to tell a flap from an ordinary end. */
+    var adoptedAt by remember { mutableStateOf(0L) }
+    /**
+     * Whether the last session ended inside [REDIAL_FLOOR_MS] of being
+     * adopted. Read and cleared by the redialer, which waits out the floor
+     * before trying again.
+     */
+    var flapped by remember { mutableStateOf(false) }
+    /** Which paths the live session has, and the round trip of the one in use. */
+    var route by remember { mutableStateOf<PathStatus?>(null) }
+    var rttMs by remember { mutableStateOf<Double?>(null) }
+    /**
+     * Which attempt `route`/`rttMs` describe.
+     *
+     * **Held rather than filtered, because the first route can arrive too
+     * early.** The loop that publishes it starts as soon as the forward is
+     * bound, which is *inside* the `portalConnect` call -- so the collector
+     * can see it before `connectSession` resumes and sets `liveAttempt`.
+     * Dropping it there would be permanent: `on_path` is only called on a
+     * change, so a session that connects over the relay and never gets a
+     * direct path has exactly one route to report in its whole life. Kept
+     * with its attempt id and shown once that attempt is the live one.
+     */
+    var newsAttempt by remember { mutableStateOf(0L) }
+    /**
+     * The last attempt reported ended, whether or not its session was adopted
+     * by then.
+     *
+     * **This is the race a push has and a poll does not.** The background task
+     * that reports `ENDED` is spawned just before `connect` returns, so a
+     * session that was already dead can report it before the line that adopts
+     * it has run -- and the collector, finding nothing adopted, would have
+     * dropped the only notice there was. `connectSession` checks this after
+     * adopting instead.
+     */
+    var endedAttempt by remember { mutableStateOf(0L) }
     var localPort by remember { mutableStateOf<Int?>(null) }
     // Says who the remembered pairing is with, at launch. Without it the only
     // visible difference a restored pairing makes is that Connect is enabled,
@@ -321,7 +459,36 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 
     var backend by remember { mutableStateOf(Backend.OLLAMA) }
 
+    // **The model is the tester's choice, not the app's.** A fixed model only
+    // worked on servers that happened to have it; anyone else got an HTTP 404
+    // from Ollama or Lemonade on the first Send. Listed from the server once
+    // the session is up, remembered per backend across launches.
+    val modelPrefs = remember { context.getSharedPreferences("chat_model", Context.MODE_PRIVATE) }
+    var models by remember { mutableStateOf(listOf<String>()) }
+    var model by remember { mutableStateOf(Backend.OLLAMA.model) }
+    var modelsError by remember { mutableStateOf<String?>(null) }
+
     var prompt by remember { mutableStateOf("") }
+
+    LaunchedEffect(localPort, backend) {
+        val saved = modelPrefs.getString(backend.service, null)
+        model = saved ?: backend.model
+        val port = localPort
+        if (port == null) {
+            models = emptyList()
+            modelsError = null
+            return@LaunchedEffect
+        }
+        val listed = runCatching { withContext(Dispatchers.IO) { listModels(port, backend) } }
+        models = listed.getOrDefault(emptyList())
+        modelsError = listed.exceptionOrNull()?.let { "Could not list models: ${it.message}" }
+        // Keep the saved choice if the server still has it, else the default
+        // if it has that, else the first one it lists. An empty or failed list
+        // leaves `model` alone: Send then says what the server answered.
+        if (models.isNotEmpty() && model !in models) {
+            model = if (backend.model in models) backend.model else models.first()
+        }
+    }
     var chatLog by remember { mutableStateOf(listOf<Pair<String, String>>()) } // (who, text)
 
     // Sent as Ollama's "system" field on every request -- see
@@ -365,6 +532,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         try {
             val token = currentAuth0Token()
             val stored = authStore.tokens.value
+            val attempt = attempts.incrementAndGet()
             val s = withContext(Dispatchers.IO) {
                 portalConnect(
                     config = config.copy(auth0Token = token, service = backend.service),
@@ -373,6 +541,23 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
                     // Any free port: this screen reads it back with localPort().
                     listenPort = 0u,
+                    // `CONNECTING` and `FORWARDING` arrive on this very thread,
+                    // before the call returns; the terminal one on a session
+                    // thread. Both only ever `trySend`, so neither blocks the
+                    // core.
+                    observer = object : SessionObserver {
+                        override fun onState(state: SessionState, detail: String) {
+                            sessionEvents.trySend(SessionNews.State(attempt, state, detail))
+                        }
+
+                        override fun onPath(status: PathStatus) {
+                            sessionEvents.trySend(SessionNews.Route(attempt, status))
+                        }
+
+                        override fun onRtt(rttMs: Double) {
+                            sessionEvents.trySend(SessionNews.Rtt(attempt, rttMs))
+                        }
+                    },
                 )
             }
             if (!wanted) {
@@ -386,7 +571,26 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 withContext(NonCancellable + Dispatchers.IO) { s.disconnect() }
                 return Attempt.Failed
             }
+            // **Asked before it is adopted** -- see `endedAttempt`. Both this
+            // and the collector run on the main dispatcher, so this reads a
+            // value the collector has finished writing, never a half-written
+            // one. Before the check sat below the adoption, which wrote
+            // "Connected -- forwarding to ..." over the collector's "Session
+            // ended (...)" and then returned without replacing it: the
+            // redialer's `val why = status` quoted "Connected" as the reason
+            // it was reconnecting.
+            if (endedAttempt == attempt) {
+                flapped = true
+                // Off the main thread and uncancellable, the same as the
+                // "stopped while in flight" path above and for the same
+                // reason: `disconnect()` waits, and a handle dropped without
+                // it leaves `Drop` to do that wait on a thread nobody chose.
+                withContext(NonCancellable + Dispatchers.IO) { s.disconnect() }
+                return Attempt.Failed
+            }
             session = s
+            liveAttempt = attempt
+            adoptedAt = SystemClock.elapsedRealtime()
             localPort = s.localPort().toInt()
             statusIsError = false
             status = "Connected -- forwarding to \"${backend.service}\" on 127.0.0.1:${localPort}"
@@ -434,6 +638,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         if (!wanted || session != null) return@LaunchedEffect
         var attempt = 0
         while (isActive && wanted && session == null) {
+            // **The floor the poll used to supply** -- see `REDIAL_FLOOR_MS`.
+            // Read and cleared here rather than in the collector so that a
+            // session which flapped is waited out once, by whoever is about
+            // to try again.
+            if (flapped) {
+                flapped = false
+                delay(REDIAL_FLOOR_MS)
+                if (!wanted || session != null) break
+            }
             // **Read before the attempt, not after.** A wake that lands while
             // the attempt is in flight is the important one: the attempt was
             // begun with no network and is doomed, and the network arriving
@@ -553,28 +766,75 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 
     // Notice a session that died for any *other* reason than a network change:
     // a relay leg the control plane moved elsewhere, or a direct path that
-    // stalls with no working relay behind it (#212). Keyed on `session` itself,
-    // so a new session restarts this for it and clearing one stops it.
-    LaunchedEffect(session) {
-        val watched = session ?: return@LaunchedEffect
-        while (isActive) {
-            delay(SESSION_HEALTH_POLL_MS)
-            if (!watched.isClosed()) continue
-            // Clearing it is the whole job here -- the redialer above owns
-            // trying again. `===` because by now `session` may already be a
-            // newer one, and clearing that would disconnect something live.
-            // `wanted` as well as the identity check: Disconnect sets `wanted`
-            // false and only clears `session` once `disconnect()` returns,
-            // which takes a few seconds, and a tick inside that window would
-            // announce "Session ended -- reconnecting..." about a session the
-            // person deliberately tore down.
-            if (wanted && session === watched) {
-                statusIsError = false
-                status = "Session ended -- reconnecting..."
+    // stalls with no working relay behind it (#212). Pushed from Rust now,
+    // not polled: `LaunchedEffect(Unit)` because the channel outlives any one
+    // session, and the attempt id is what tells them apart.
+    LaunchedEffect(Unit) {
+        for (news in sessionEvents) {
+            // The route and the numbers are only about the session on screen.
+            // An attempt that was never adopted, or one already replaced, has
+            // nothing to describe.
+            // **Kept against the attempt, not matched against the live one.**
+            // See `newsAttempt`: the first route can arrive before the session
+            // it describes has been adopted, and there may never be a second.
+            // Anything from an attempt already superseded is dropped.
+            if (news is SessionNews.Route) {
+                if (news.attempt >= newsAttempt) {
+                    if (news.attempt != newsAttempt) rttMs = null
+                    newsAttempt = news.attempt
+                    route = news.status
+                }
+                continue
+            }
+            if (news is SessionNews.Rtt) {
+                if (news.attempt >= newsAttempt) {
+                    if (news.attempt != newsAttempt) route = null
+                    newsAttempt = news.attempt
+                    rttMs = news.millis
+                }
+                continue
+            }
+            val event = news as SessionNews.State
+            // `ENDED` is the only state this app has nothing else to learn it
+            // from. `CONNECTING` and `FORWARDING` happen inside the
+            // `portalConnect` call it is blocked on, and `CLOSED` is the
+            // answer to Disconnect, which it asked for -- a UI that wanted a
+            // progress line would use them, and this one has its own.
+            if (event.state != SessionState.ENDED) continue
+            // Recorded before anything is decided, so `connectSession` can see
+            // it even for a session that ended before it was adopted.
+            endedAttempt = event.attempt
+            // Older news than the attempt now in flight. The redialer only
+            // starts one after this collector has cleared the session it
+            // replaces, so an `ENDED` from behind that point is about a
+            // session already gone, and letting it write the status would
+            // stomp the "Connecting..." of the one being built.
+            if (event.attempt < attempts.get()) continue
+            // `wanted` because Disconnect sets it false and only clears
+            // `session` once `disconnect()` returns, which takes a few
+            // seconds -- an `ENDED` inside that window would announce
+            // "reconnecting..." about a session the person tore down. (The
+            // Rust side reports `CLOSED` for that case, but a session can
+            // genuinely end of its own accord in the same window.)
+            if (!wanted) continue
+            statusIsError = false
+            status = "Session ended (${event.detail}) -- reconnecting..."
+            if (liveAttempt == event.attempt) {
+                val ending = session
                 session = null
                 localPort = null
+                flapped = SystemClock.elapsedRealtime() - adoptedAt < REDIAL_FLOOR_MS
+                // **Dropping it is not free any more.** `ENDED` is reported
+                // before the teardown, so this handle is still mid-close:
+                // releasing the last reference leaves `Drop` to run
+                // `close_and_wait`, whose wait is now a real one, on whichever
+                // thread the bindings free the object from. `launch` rather
+                // than awaited, because this loop has to stay on the channel
+                // and the main thread cannot hold still for it.
+                if (ending != null) {
+                    launch { withContext(NonCancellable + Dispatchers.IO) { ending.disconnect() } }
+                }
             }
-            break
         }
     }
 
@@ -629,6 +889,37 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             }
         }
 
+        if (localPort != null) {
+            var expanded by remember { mutableStateOf(false) }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("Model", style = MaterialTheme.typography.bodyMedium)
+                Box {
+                    OutlinedButton(
+                        onClick = { expanded = true },
+                        enabled = models.isNotEmpty() && !busy,
+                    ) { Text(model) }
+                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                        for (m in models) {
+                            DropdownMenuItem(
+                                text = { Text(m) },
+                                onClick = {
+                                    model = m
+                                    modelPrefs.edit().putString(backend.service, m).apply()
+                                    expanded = false
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+            modelsError?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
+
         for ((who, text) in chatLog) {
             Text(
                 "$who: $text",
@@ -664,14 +955,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     // whole time, rather than sitting quiet for a minute-plus.
                     val who = backend.service
                     val target = backend
+                    val targetModel = model
                     chatLog = chatLog + ("you" to userPrompt) + (who to "")
                     prompt = ""
                     busy = true
                     scope.launch {
                         try {
                             val stream = when (target) {
-                                Backend.OLLAMA -> askOllamaChatStream(port, target.model, history, userPrompt, systemPrompt)
-                                Backend.LEMONADE -> askLemonadeChatStream(port, target.model, history, userPrompt, systemPrompt)
+                                Backend.OLLAMA -> askOllamaChatStream(port, targetModel, history, userPrompt, systemPrompt)
+                                Backend.LEMONADE -> askLemonadeChatStream(port, targetModel, history, userPrompt, systemPrompt)
                             }
                             stream.collect { delta ->
                                 val last = chatLog.last()
@@ -873,6 +1165,22 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
+
+        // **Only while the session it describes is the live one.** A route
+        // with no session is either stale or about to be, and a line that
+        // lingers after the tunnel is gone is worse than no line -- while a
+        // route that arrived before its session was adopted is the only one
+        // there will be, so it is held until this is true rather than
+        // dropped.
+        routeLine(route, rttMs)
+            ?.takeIf { session != null && newsAttempt == liveAttempt }
+            ?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
     }
 }
 
@@ -1040,6 +1348,59 @@ private fun LabeledField(
 }
 
 /**
+ * `content` as text, or "" when it is missing or JSON `null`. org.json's
+ * `optString` turns a JSON `null` into the four letters "null", and
+ * llama.cpp-backed Lemonade models open every stream with
+ * `"delta":{"role":"assistant","content":null}`, which showed up as
+ * "nullHello!" in the chat.
+ */
+private fun JSONObject.contentText(): String = if (isNull("content")) "" else optString("content", "")
+
+/**
+ * The chat models the server behind [port] has, by the name its chat API takes.
+ *
+ * Ollama: `/api/tags`, every pulled model. Lemonade: `/api/v1/models`, only
+ * downloaded ones labelled `chat`, so embedding and speech models stay out of
+ * a chat picker. Blocking; call it off the main thread.
+ */
+private fun listModels(port: Int, backend: Backend): List<String> {
+    val path = when (backend) {
+        Backend.OLLAMA -> "/api/tags"
+        Backend.LEMONADE -> "/api/v1/models"
+    }
+    val conn = URL("http://127.0.0.1:$port$path").openConnection() as HttpURLConnection
+    conn.connectTimeout = 10_000
+    conn.readTimeout = 20_000
+    try {
+        val code = conn.responseCode
+        if (code !in 200..299) throw RuntimeException("HTTP $code")
+        val json = JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+        val names = mutableListOf<String>()
+        when (backend) {
+            Backend.OLLAMA -> {
+                val arr = json.optJSONArray("models") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.optString("name")?.takeIf { it.isNotEmpty() }?.let(names::add)
+                }
+            }
+            Backend.LEMONADE -> {
+                val arr = json.optJSONArray("data") ?: JSONArray()
+                for (i in 0 until arr.length()) {
+                    val m = arr.optJSONObject(i) ?: continue
+                    if (!m.optBoolean("downloaded", true)) continue
+                    val labels = m.optJSONArray("labels")
+                    val isChat = labels == null || (0 until labels.length()).any { labels.optString(it) == "chat" }
+                    if (isChat) m.optString("id").takeIf { it.isNotEmpty() }?.let(names::add)
+                }
+            }
+        }
+        return names.sorted()
+    } finally {
+        conn.disconnect()
+    }
+}
+
+/**
  * Streams Ollama's `/api/chat` (`stream: true`, the default) through the
  * local port the portal tunnel bound, emitting each response fragment as it
  * arrives rather than blocking for the whole reply. Ollama's streaming wire
@@ -1105,7 +1466,7 @@ private fun askOllamaChatStream(
         for (line in lines) {
             if (line.isBlank()) continue
             val obj = JSONObject(line)
-            val fragment = obj.optJSONObject("message")?.optString("content", "") ?: ""
+            val fragment = obj.optJSONObject("message")?.contentText() ?: ""
             if (fragment.isNotEmpty()) emit(fragment)
             if (obj.optBoolean("done", false)) break
         }
@@ -1187,7 +1548,7 @@ private fun askLemonadeChatStream(
             val obj = JSONObject(data)
             obj.optJSONObject("error")?.let { throw RuntimeException(it.optString("message", it.toString())) }
             val fragment = obj.optJSONArray("choices")?.optJSONObject(0)
-                ?.optJSONObject("delta")?.optString("content", "") ?: ""
+                ?.optJSONObject("delta")?.contentText() ?: ""
             if (fragment.isNotEmpty()) emit(fragment)
         }
     }

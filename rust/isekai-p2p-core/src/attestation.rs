@@ -106,7 +106,7 @@ pub enum AttestationError {
     UnreadableExpiry(String),
 }
 
-/// Check a statement about `spki_sha256`, for `video_host`, from
+/// Check a statement about `spki_sha256`, for `hostname`, from
 /// `peer_endpoint`.
 ///
 /// The order is the spec's (§8.6.5), and the order is the point: identity
@@ -122,7 +122,7 @@ pub enum AttestationError {
 pub fn verify(
     attestation: &Attestation,
     peer_endpoint: &str,
-    video_host: &str,
+    hostname: &str,
     spki_sha256: &str,
     now: OffsetDateTime,
 ) -> Result<(), AttestationError> {
@@ -134,7 +134,7 @@ pub fn verify(
         });
     }
 
-    let message = canonical_string(&signer, video_host, spki_sha256, &attestation.expires_at);
+    let message = canonical_string(&signer, hostname, spki_sha256, &attestation.expires_at);
     if !verify_b64url(&attestation.jwk, message.as_bytes(), &attestation.signature) {
         return Err(AttestationError::BadSignature);
     }

@@ -26,9 +26,9 @@ use isekai_p2p_core::bind::{
     open_bind_session, BindSession, InboundActivity, MasqueClientEvent, RelayOptions,
 };
 use isekai_p2p_core::endpoint::EndpointKey;
-use isekai_p2p_core::observed::{ObservedAddress, ObservedAddressWatch, ObservedAddresses};
+use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
 use isekai_p2p_core::proxy::{
-    Capability, ConnectionStateFilter, Grant, ListenerEvent, PairingCode, PeerConnection,
+    reading, Capability, ConnectionStateFilter, Grant, ListenerEvent, PairingCode, PeerConnection,
     ProxyClient,
 };
 use isekai_p2p_core::transport::MasqueH3Transport;
@@ -37,6 +37,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{issue_endpoint_token, spawn_token_renewal, P2pConfig, TokenRenewal};
 use crate::relay_lease::RelayLegLease;
+use crate::session::SessionError;
 
 /// How long [`ListenerSession::close`] waits for the proxy to take the listener
 /// down before giving up and letting the lease do it.
@@ -360,7 +361,7 @@ impl ListenerSession {
         cfg: &P2pConfig,
         forward_to: SocketAddr,
         ttl: Option<u64>,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
         Self::create_with_token(cfg, &endpoint_token, forward_to, ttl).await
     }
@@ -377,9 +378,22 @@ impl ListenerSession {
         forward_to: SocketAddr,
         ttl: Option<u64>,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
-        let endpoint_token = issue_endpoint_token(cfg).await?.endpoint_token;
-        Self::create_with_token_and_options(cfg, &endpoint_token, forward_to, ttl, opts).await
+    ) -> Result<Self, SessionError> {
+        // **The lifetime goes down with the token.** `issue_endpoint_token`
+        // answers with both and this used to keep only the string, so the
+        // renewal fell back to the interval for a lifetime nobody knows —
+        // 240 s, which is safe for a token of the length the spec recommends
+        // and not for a `token_ttl` a caller set low or a server clamped.
+        let token = issue_endpoint_token(cfg).await?;
+        Self::create_inner(
+            cfg,
+            &token.endpoint_token,
+            Some(token.expires_in),
+            forward_to,
+            ttl,
+            opts,
+        )
+        .await
     }
 
     /// Like [`create`](Self::create) but with an Endpoint Token the caller
@@ -393,7 +407,7 @@ impl ListenerSession {
         endpoint_token: &str,
         forward_to: SocketAddr,
         ttl: Option<u64>,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
         Self::create_with_token_and_options(
             cfg,
             endpoint_token,
@@ -412,18 +426,41 @@ impl ListenerSession {
         forward_to: SocketAddr,
         ttl: Option<u64>,
         opts: RelayOptions,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, SessionError> {
+        // **`None`: a token handed over has no stated lifetime here.** The
+        // renewal then takes the interval that is safe without knowing, which
+        // is right for a caller that just minted one and is a gamble for a
+        // caller passing on a token that has been in hand for a while — see
+        // `create_renewing`.
+        Self::create_inner(cfg, endpoint_token, None, forward_to, ttl, opts).await
+    }
+
+    /// The body the four entries share.
+    async fn create_inner(
+        cfg: &P2pConfig,
+        endpoint_token: &str,
+        expires_in: Option<i64>,
+        forward_to: SocketAddr,
+        ttl: Option<u64>,
+        opts: RelayOptions,
+    ) -> Result<Self, SessionError> {
         let proxy = ProxyClient::new(
-            MasqueH3Transport::connect(&cfg.proxy_url)?,
+            MasqueH3Transport::connect(&cfg.proxy_url).map_err(|e| {
+                SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::LISTENER_CREATE)
+            })?,
             cfg.key.clone(),
             endpoint_token,
         );
-        let listener = proxy.create_peer_listener(&cfg.protocol, ttl).await?;
+        let listener = proxy
+            .create_peer_listener(&cfg.protocol, ttl)
+            .await
+            .map_err(|e| {
+                SessionError::proxy(e, &isekai_p2p_core::proxy::reading::LISTENER_CREATE)
+            })?;
         // A listener outlives its Endpoint Token by hours. Without this the
         // token lapses after minutes and every proxy call fails — the signaling
         // poll first, and then the bind that would have admitted a new viewer.
-        // The caller's token has no stated lifetime here, hence `None`.
-        let renewal = spawn_token_renewal(cfg.clone(), proxy.clone(), None);
+        let renewal = spawn_token_renewal(cfg.clone(), proxy.clone(), expires_in);
         // Cloned rather than shared by reference: the token lives behind the
         // client's own handle, so this clone follows every renewal above.
         let relay_rtt = crate::relay_rtt::RelayRttReporter::spawn(
@@ -480,12 +517,11 @@ impl ListenerSession {
         &self,
         allowed_endpoint: &str,
         ttl: Option<u64>,
-    ) -> anyhow::Result<Capability> {
-        let cap = self
-            .proxy
+    ) -> Result<Capability, SessionError> {
+        self.proxy
             .issue_capability(&self.listener_id, allowed_endpoint, &self.protocol, ttl)
-            .await?;
-        Ok(cap)
+            .await
+            .map_err(|answer| SessionError::proxy(answer, &reading::CAPABILITY_ISSUE))
     }
 
     /// Attach a relay bind leg for `connection_id` (the id the initiator's
@@ -523,7 +559,7 @@ impl ListenerSession {
         relay_base_url: Option<&str>,
         relay_family: Option<&str>,
         info_family: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), crate::SessionError> {
         if self.binds.contains_key(connection_id) {
             return Ok(());
         }
@@ -548,12 +584,30 @@ impl ListenerSession {
         let (ticket, renewable) = match self.proxy.issue_relay_ticket(connection_id).await {
             Ok(ticket) => (Some(ticket), true),
             Err(e) => match crate::relay_lease::verdict(&e) {
-                crate::relay_lease::Verdict::Refused
+                // **Which refusal, carried rather than flattened.** The
+                // verdict above has already told them apart for the renewal
+                // loop; saying so in the type is what lets a caller stop on a
+                // withdrawn grant instead of re-binding every pass.
+                verdict @ (crate::relay_lease::Verdict::Refused
                 | crate::relay_lease::Verdict::LegGone
-                | crate::relay_lease::Verdict::Elsewhere => {
-                    return Err(anyhow::anyhow!(
-                        "the proxy will not authorize a relay leg for {connection_id}: {e}"
-                    ));
+                | crate::relay_lease::Verdict::Elsewhere) => {
+                    return Err(crate::SessionError::Unauthorized {
+                        refusal: match verdict {
+                            crate::relay_lease::Verdict::Refused => {
+                                crate::session::LegRefusal::PermissionGone
+                            }
+                            crate::relay_lease::Verdict::LegGone => {
+                                crate::session::LegRefusal::LegGone
+                            }
+                            // The arm above admits three, and the other two
+                            // are the opening-anyway cases below.
+                            _ => crate::session::LegRefusal::Elsewhere,
+                        },
+                        explain: format!(
+                            "the proxy will not authorize a relay leg for \
+                             {connection_id}: {e}"
+                        ),
+                    });
                 }
                 // No such route: this proxy does not lease legs at all.
                 crate::relay_lease::Verdict::NotLeased => {
@@ -591,7 +645,8 @@ impl ListenerSession {
             self.opts.clone(),
             family,
         )
-        .await?;
+        .await
+        .map_err(|e| crate::SessionError::relay("open the bind leg", e))?;
         let inbound = session.inbound_activity();
         // Taken before the session moves into the task below. **The leg's own
         // answer to "where did this go"**, which is where its lease has to be
@@ -670,19 +725,28 @@ impl ListenerSession {
     /// there is only ever one, because the owner is showing it on one screen.
     /// What it hands out is access to this Endpoint, not to this listener, so
     /// it keeps working across a restart that replaces the listener.
-    pub async fn show_pairing_code(&self, ttl: Option<u64>) -> anyhow::Result<PairingCode> {
-        Ok(self.proxy.create_pairing_code(&self.protocol, ttl).await?)
+    pub async fn show_pairing_code(&self, ttl: Option<u64>) -> Result<PairingCode, SessionError> {
+        self.proxy
+            .create_pairing_code(&self.protocol, ttl)
+            .await
+            .map_err(|answer| SessionError::proxy(answer, &reading::PAIRING_CREATE))
     }
 
     /// Who is currently allowed to connect to this Endpoint (spec §8.8.2).
-    pub async fn list_grants(&self) -> anyhow::Result<Vec<Grant>> {
-        Ok(self.proxy.list_grants().await?)
+    pub async fn list_grants(&self) -> Result<Vec<Grant>, SessionError> {
+        self.proxy
+            .list_grants()
+            .await
+            .map_err(|answer| SessionError::proxy(answer, &reading::GRANT_LIST))
     }
 
     /// Withdraw a grant (spec §8.8.3). Takes effect on that peer's next
     /// connect; anything already established stays up.
-    pub async fn revoke_grant(&self, grant_id: &str) -> anyhow::Result<()> {
-        Ok(self.proxy.revoke_grant(grant_id).await?)
+    pub async fn revoke_grant(&self, grant_id: &str) -> Result<(), SessionError> {
+        self.proxy
+            .revoke_grant(grant_id)
+            .await
+            .map_err(|answer| SessionError::proxy(answer, &reading::GRANT_REVOKE))
     }
 
     /// Look for connections waiting on this listener and bind one, once.
@@ -798,7 +862,13 @@ impl ListenerSession {
                     // again, which is what a transient proxy failure wants.
                     events.push(SignalingEvent::BindFailed {
                         connection_id: connection.connection_id.clone(),
-                        error: format!("{e:#}"),
+                        // **`{e}`, because `{e:#}` was a no-op here.** It said
+                        // "print the chain", which `anyhow` honours and
+                        // `thiserror` ignores -- and `SessionError::Relay`
+                        // names its field `answer` precisely so there is no
+                        // chain to walk. What the transport said is inside
+                        // the words now (`RelayError::from_start`).
+                        error: e.to_string(),
                     });
                 }
             }
@@ -1136,12 +1206,24 @@ const UNREACHABLE_AFTER: Duration = Duration::from_secs(300);
 /// Every one of these is a method on the session. The channel exists because
 /// [`run`] owns it exclusively -- `bind` takes `&mut` -- so anything else that
 /// wants to act on the session has to ask.
+///
+/// **The replies are [`SessionError`], as of §3.28.** They were
+/// `anyhow::Result` for every revision until then, which was the last place
+/// `isekai-sdk` named a type that is not from this stack -- its `listener`
+/// module's own documentation said so while re-exporting these. One type for
+/// all five, because every one of them is a control-plane call on a session and
+/// `SessionError::Proxy` carries the answer with the reading of the route it
+/// came from; `outcome()` then says what to do about it.
+///
+/// **A reply channel is still the one place a failure can be dropped.** `run`
+/// uses `let _ = reply.send(..)` throughout: a caller that stopped waiting is
+/// not an error, and nothing else can be done with the answer.
 pub enum ListenerCommand {
     /// Mint a capability for the initiator's Endpoint ID; replies with the token.
     IssueCapability {
         allowed_endpoint: String,
         ttl: Option<u64>,
-        reply: oneshot::Sender<anyhow::Result<String>>,
+        reply: oneshot::Sender<Result<String, SessionError>>,
     },
     /// Attach the relay bind leg for the initiator's connection id.
     ///
@@ -1149,21 +1231,21 @@ pub enum ListenerCommand {
     /// what the proxy says is waiting, without anyone carrying an id across.
     Bind {
         connection_id: String,
-        reply: oneshot::Sender<anyhow::Result<()>>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
     },
     /// Mint a pairing code to display. Replaces whatever code this listener had.
     ShowPairingCode {
         ttl: Option<u64>,
-        reply: oneshot::Sender<anyhow::Result<PairingCode>>,
+        reply: oneshot::Sender<Result<PairingCode, SessionError>>,
     },
     /// Who is currently allowed to connect.
     ListGrants {
-        reply: oneshot::Sender<anyhow::Result<Vec<Grant>>>,
+        reply: oneshot::Sender<Result<Vec<Grant>, SessionError>>,
     },
     /// Withdraw one. Takes effect on that peer's next connect.
     RevokeGrant {
         grant_id: String,
-        reply: oneshot::Sender<anyhow::Result<()>>,
+        reply: oneshot::Sender<Result<(), SessionError>>,
     },
 }
 /// Has the control plane been unreachable long enough to stop?
@@ -1392,6 +1474,15 @@ pub async fn run(
                     // the registered relay, which the data path then refuses
                     // for naming another relay — the exact confusion this
                     // change exists to remove, reintroduced by a `.ok()`.
+                    // **Both failures are the same shape now**, which is what
+                    // let the channel be typed (§3.28). The objection written
+                    // here before -- that widening it "would mean a type that
+                    // says one of two unrelated things" -- was about carrying a
+                    // `ProxyError` from one arm and a `SessionError` from the
+                    // other. They are both `SessionError::Proxy` with the
+                    // reading of the route they came from, and a `404` on the
+                    // read is `Vanished` rather than something to retry, which
+                    // the words alone never said.
                     let result = match session.proxy.get_connection(&connection_id).await {
                         Ok(c) => {
                             session
@@ -1403,9 +1494,22 @@ pub async fn run(
                                 )
                                 .await
                         }
-                        Err(e) => Err(anyhow::anyhow!(
-                            "could not read {connection_id} to find its relay: {e}"
-                        )),
+                        Err(answer) => {
+                            // **The id and the step, said here.** The typed
+                            // reply carries neither -- `SessionError::Proxy`
+                            // prints the proxy's answer and nothing else -- so
+                            // without this line an operator gets "bind failed:
+                            // proxy returned status 404" with no id and no
+                            // sign that the *read* failed rather than the leg.
+                            // Under `Manual`, where the id crossed from
+                            // somewhere else and several binds may be in
+                            // flight, that is the whole diagnosis.
+                            tracing::warn!(
+                                %connection_id,
+                                "could not read the connection to find its relay: {answer}",
+                            );
+                            Err(SessionError::proxy(answer, &reading::CONNECTION_READ))
+                        }
                     };
                     let _ = reply.send(result);
                 }
@@ -1427,6 +1531,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isekai_p2p_core::observed::ObservedAddress;
     use isekai_p2p_core::transport::Binding;
 
     /// Built from the JSON the proxy actually sends, not from the struct.

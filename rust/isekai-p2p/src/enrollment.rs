@@ -11,11 +11,49 @@
 
 use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::{
-    EnrollmentKeyRecord, EnrollmentRecord, IdentityClient, IssuedEnrollmentKey, NewEnrollmentKey,
-    RevokedEnrollmentKey,
+    EnrollmentKeyRecord, EnrollmentRecord, IdentityClient, IdentityError, IssuedEnrollmentKey,
+    NewEnrollmentKey, RevokedEnrollmentKey,
 };
 use isekai_p2p_core::proxy::ControlPlaneTransport;
 use isekai_p2p_core::transport::MasqueH3Transport;
+
+pub mod reading {
+    //! How this module's routes are read.
+    //!
+    //! **Beside the routes** (`p2p_sdk_design.md` D15), for the reason
+    //! [`isekai_p2p_core::proxy::reading`] gives at length, and beside the typed
+    //! wrappers rather than `IdentityClient`'s raw methods — the wrappers are what
+    //! a caller reaches and what D12 gave a type to.
+    //!
+    //! **None of the four says anything about absence**, including [`REVOKE`]:
+    //! [`Reading::gone_kinds`] spells out why a `404` cannot be read by status, and
+    //! Identity has not been observed naming a slug for absence here. A guest
+    //! refused [`ISSUE`] by name arrives as an ordinary `insufficient-permission`
+    //! instead, which `crate::config::membership_advice` is what says so.
+    use isekai_p2p_core::outcome::{Missing, Reading};
+
+    /// The reading every route in this module shares today.
+    const PLAIN: Reading = Reading {
+        not_found: Missing::Unremarkable,
+        conflict: Missing::Unremarkable,
+        token_self_replacing: false,
+        retryable_kinds: &[],
+        fixable_kinds: &[],
+        gone_kinds: &[],
+    };
+
+    /// [`super::issue`] — `POST /v1/enrollment-keys`.
+    pub const ISSUE: Reading = PLAIN;
+
+    /// [`super::list`] — `GET /v1/enrollment-keys`.
+    pub const LIST: Reading = PLAIN;
+
+    /// [`super::enrollments`] — `GET /v1/enrollment-keys/{id}/enrollments`.
+    pub const ENROLLMENTS: Reading = PLAIN;
+
+    /// [`super::revoke`] — `DELETE /v1/enrollment-keys/{id}`.
+    pub const REVOKE: Reading = PLAIN;
+}
 
 /// How to reach the Identity API for these calls.
 #[derive(Debug, Clone)]
@@ -55,17 +93,22 @@ pub async fn issue(
     identity: &Identity,
     auth0_token: &str,
     request: &NewEnrollmentKey,
-) -> anyhow::Result<IssuedEnrollmentKey> {
+) -> Result<IssuedEnrollmentKey, IdentityError> {
     Ok(on_transport!(identity, |client| {
         // **The one door a permission cannot close.** Issuing a key is
         // authenticated as the person and carries no Endpoint Token, so there
         // is nothing on it to narrow -- Identity refuses a guest here by name
         // instead (`guest_membership.md` §3 D7), and that refusal arrives as an
         // ordinary `insufficient-permission` unless somebody says what it was.
-        client
-            .create_enrollment_key(auth0_token, request)
-            .await
-            .map_err(crate::config::explain_membership_refusal)?
+        //
+        // **Which is said where it is reported, not here.** This used to attach
+        // the sentence with `map_err(explain_membership_refusal)`, and once this
+        // route returned `IdentityError` (D12) that silently became
+        // `IdentityError::Transport` holding an `anyhow::Error` -- a `403` read
+        // as a network failure. `portal-client` calls
+        // [`crate::config::explain_membership_refusal`] on the way to the
+        // screen, where an `anyhow::Error` is what is wanted.
+        client.create_enrollment_key(auth0_token, request).await?
     }))
 }
 
@@ -73,7 +116,7 @@ pub async fn issue(
 pub async fn list(
     identity: &Identity,
     auth0_token: &str,
-) -> anyhow::Result<Vec<EnrollmentKeyRecord>> {
+) -> Result<Vec<EnrollmentKeyRecord>, IdentityError> {
     Ok(on_transport!(identity, |client| {
         client.list_enrollment_keys(auth0_token).await?
     }))
@@ -90,7 +133,7 @@ pub async fn enrollments(
     identity: &Identity,
     auth0_token: &str,
     key_id: &str,
-) -> anyhow::Result<Vec<EnrollmentRecord>> {
+) -> Result<Vec<EnrollmentRecord>, IdentityError> {
     Ok(on_transport!(identity, |client| {
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
@@ -116,7 +159,7 @@ pub async fn revoke(
     identity: &Identity,
     auth0_token: &str,
     key_id: &str,
-) -> anyhow::Result<RevokedEnrollmentKey> {
+) -> Result<RevokedEnrollmentKey, IdentityError> {
     Ok(on_transport!(identity, |client| {
         client
             .revoke_enrollment_key(auth0_token, key_id, None, None)

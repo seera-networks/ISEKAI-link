@@ -1492,6 +1492,9 @@ async fn the_path_watcher_returns_when_the_connection_ends() {
         // teardown — the cancel arm would pass this test for the wrong reason.
         CancellationToken::new(),
         leg,
+        // Nothing here reads the route out of a channel -- this test watches
+        // the connection itself.
+        portal_core::path::PathReports::default(),
     ));
     assert!(
         tokio::time::timeout(Duration::from_millis(500), &mut watching)

@@ -62,6 +62,8 @@ use crate::agent::{
     attest, Attestation, EndpointKey, IssuedCertificate, MasqueH3Transport, ProxyClient, ProxyError,
 };
 use crate::secret::write_secret;
+use isekai_p2p_core::outcome::{Outcome, Reading};
+use isekai_p2p_core::proxy::reading;
 use rcgen::KeyPair;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -83,6 +85,114 @@ pub struct EndpointCert {
     pub pkcs12: Option<String>,
 }
 
+/// Why a relay certificate could not be issued (D15 = B, as everywhere else).
+///
+/// **Three arms, cut by what the caller can do**, which is [`Outcome`]'s own
+/// rule and not a count of the ways this can fail. There are eight of those --
+/// two routes, a CSR, an expiry format, a missing issuing route, two
+/// disagreements about what came back, and assembling the bundle -- and a
+/// caller that branched on them would be reading a list of implementation
+/// steps.
+///
+/// **What this replaced.** `anyhow` for 108 lines, which the facade could not
+/// wrap: `isekai_sdk::Sdk::certificate` had to name
+/// `Box<dyn Error + Send + Sync>` because an `SdkError` arm carrying those
+/// words would promise a [`Reading`] it could not supply, and it had to find
+/// the proxy's answer by downcasting through the chain to apply the retry
+/// `Sdk::call` gives every other route. Both of those go away with this.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum CertificateError {
+    /// The proxy refused the call, or could not be reached.
+    ///
+    /// **Two routes end up here**, and each carries its own reading: asking for
+    /// the parameters is a `GET` with nothing to retry, and asking for a
+    /// certificate is a `POST` whose `certificate-unavailable` is an ACME order
+    /// still running. Reading one under the other's `Reading` would turn a wait
+    /// into a refusal, or the reverse.
+    #[error("{answer}")]
+    Proxy {
+        /// What the proxy said.
+        ///
+        /// **Not called `source`**, for the reason
+        /// [`crate::SessionError::Proxy`] gives at length: `thiserror` would
+        /// link it as this arm's cause whatever the `#[error]` string says, and
+        /// an arm that adds no words of its own then prints the same sentence
+        /// twice.
+        answer: ProxyError,
+        /// How the route it came from reads its answers.
+        reading: &'static Reading,
+    },
+
+    /// The proxy answered, and the answer cannot be used.
+    ///
+    /// **A disagreement between the two sides**, which is what
+    /// [`Outcome::Malformed`] names. Three ways to get here, and they are one
+    /// arm because a caller does the same thing with all three: a proxy that
+    /// answers the parameters route and not the issuing one, a certificate
+    /// issued for another name, and one issued for another key.
+    ///
+    /// **Retrying costs an issuance**, which is why these are not reported as
+    /// anything a caller is invited to repeat. The quota is per Endpoint and
+    /// `certificate-rate-limited` "clears in days, not seconds".
+    #[error("{explain}")]
+    Malformed {
+        /// What did not line up, with both sides' values where there are two.
+        explain: String,
+    },
+
+    /// Something this host had to do first failed, so **nothing was sent**.
+    ///
+    /// Reading or generating the key, building the CSR, formatting the
+    /// statement's expiry, assembling the bundle that comes back.
+    #[error("{step}: {explain}")]
+    Local {
+        /// Which step, in the words of what it was trying to do.
+        step: &'static str,
+        /// What failed, with its causes flattened in -- `anyhow`'s `{:#}`,
+        /// because the layers below here report with it and a `#[source]` on a
+        /// field would print the top line twice.
+        explain: String,
+    },
+}
+
+impl CertificateError {
+    /// What the caller can do about it.
+    ///
+    /// **`Local` is [`Outcome::Rejected`], and that is a deliberate departure
+    /// from [`crate::RelayError`]**, whose own `Local` is reported as a
+    /// transport failure "because `Outcome` has no arm for 'this host could not
+    /// set itself up'". The reasoning there turns on a bound port coming free,
+    /// so "retrying is not always wrong". Nothing here is like that: a key file
+    /// that will not parse parses no better on the second read, and rcgen
+    /// refusing a CSR refuses it again. What *is* true of all of them is
+    /// `Rejected`'s own definition -- "the request did not stand up. **The
+    /// state did not move**, so it can be fixed and sent again" -- and the fix
+    /// is this host's, which `Unreachable` would point away from.
+    pub fn outcome(&self) -> Outcome {
+        match self {
+            CertificateError::Proxy { answer, reading } => Outcome::of_proxy(answer, reading),
+            CertificateError::Malformed { explain } => Outcome::Malformed {
+                explain: explain.clone(),
+            },
+            CertificateError::Local { step, explain } => Outcome::Rejected {
+                explain: format!("{step}: {explain}"),
+            },
+        }
+    }
+
+    /// An `anyhow` failure from the layers below, named by the step it was in.
+    ///
+    /// `{:#}` rather than `{}`: the context those functions add is the useful
+    /// half, and without the flag only the outermost line survives.
+    fn local(step: &'static str, failed: anyhow::Error) -> Self {
+        CertificateError::Local {
+            step,
+            explain: format!("{failed:#}"),
+        }
+    }
+}
+
 /// Obtain the video listener's certificate, with the key never leaving here.
 ///
 /// Three outcomes, and the caller treats the last two the same way:
@@ -91,7 +201,7 @@ pub struct EndpointCert {
 /// | --- | --- |
 /// | issued | a chain for a key this device generated (spec §8.6.2) |
 /// | `None` | the proxy issues no certificates, or is older than the CSR route |
-/// | error | the proxy refused in a way worth reporting |
+/// | error | [`CertificateError`], whose `outcome()` says what to do |
 ///
 /// `None` is not a failure. A proxy without `--p2p-cert-domain` never issued
 /// anything, and one older than the CSR route still answers the old
@@ -103,8 +213,16 @@ pub async fn issue(
     proxy: &ProxyClient<MasqueH3Transport>,
     endpoint_key: &EndpointKey,
     key: &KeyPair,
-) -> anyhow::Result<Option<EndpointCert>> {
-    let Some(params) = proxy.certificate_parameters().await? else {
+) -> Result<Option<EndpointCert>, CertificateError> {
+    let parameters =
+        proxy
+            .certificate_parameters()
+            .await
+            .map_err(|answer| CertificateError::Proxy {
+                answer,
+                reading: &reading::CERTIFICATE_PARAMETERS,
+            })?;
+    let Some(params) = parameters else {
         // The proxy issues no certificates — no `--p2p-cert-domain` — so there
         // is nothing to ask for. The listener presents a development
         // certificate and the peer skips validation, as it did before any of
@@ -146,7 +264,8 @@ pub async fn issue(
         }
     }
 
-    let csr = certificate_request(key, &params.hostname)?;
+    let csr = certificate_request(key, &params.hostname)
+        .map_err(|e| CertificateError::local("build the certificate request", e))?;
 
     // Say, in this Endpoint's own hand, which key the certificate is for.
     //
@@ -171,14 +290,26 @@ pub async fn issue(
     // before the CA was even asked.
     let expires_at = (OffsetDateTime::now_utc() + ATTESTATION_LIFETIME)
         .format(&Rfc3339)
-        .context("failed to format the attestation's expiry")?;
+        .map_err(|e| CertificateError::Local {
+            step: "format the attestation's expiry",
+            explain: e.to_string(),
+        })?;
     let attestation = attest(endpoint_key, &params.hostname, &local, &expires_at);
 
-    let Some(issued) = issue_with_retries(proxy, &csr, Some(&attestation)).await? else {
+    let issued = issue_with_retries(proxy, &csr, Some(&attestation))
+        .await
+        .map_err(|answer| CertificateError::Proxy {
+            answer,
+            reading: &reading::CERTIFICATE_ISSUE,
+        })?;
+    let Some(issued) = issued else {
         // `parameters` answered and this did not. They arrived in the same
         // change, so this is not a version this proxy can be — something is
         // answering for the route that should be issuing.
-        anyhow::bail!("the proxy has the certificate parameters route but not the issuing one");
+        return Err(CertificateError::Malformed {
+            explain: "the proxy has the certificate parameters route but not the issuing one"
+                .to_owned(),
+        });
     };
 
     // Checked rather than trusted. A certificate for a different key is one
@@ -188,24 +319,30 @@ pub async fn issue(
     // the same name in every case the proxy produces, and if they ever were not
     // the statement would fail to verify at every initiator — which reads as an
     // attack rather than as the disagreement it is.
-    anyhow::ensure!(
-        issued.hostname == params.hostname,
-        "the proxy issued a certificate for {}, but the statement is about {}",
-        issued.hostname,
-        params.hostname,
-    );
-    anyhow::ensure!(
-        issued.spki_sha256 == local,
-        "the proxy issued a certificate for another key (issued {}, local {})",
-        issued.spki_sha256,
-        local,
-    );
+    if issued.hostname != params.hostname {
+        return Err(CertificateError::Malformed {
+            explain: format!(
+                "the proxy issued a certificate for {}, but the statement is about {}",
+                issued.hostname, params.hostname,
+            ),
+        });
+    }
+    if issued.spki_sha256 != local {
+        return Err(CertificateError::Malformed {
+            explain: format!(
+                "the proxy issued a certificate for another key (issued {}, local {})",
+                issued.spki_sha256, local,
+            ),
+        });
+    }
     tracing::info!(
         hostname = %issued.hostname,
         not_after = ?issued.not_after,
         "issued a relay certificate for a key that stayed on this device",
     );
-    bundle(&issued.hostname, &issued.cert_pem, key).map(Some)
+    bundle(&issued.hostname, &issued.cert_pem, key)
+        .map(Some)
+        .map_err(|e| CertificateError::local("assemble the certificate bundle", e))
 }
 
 /// How long a statement stands.
@@ -286,32 +423,38 @@ async fn issue_with_retries(
 /// Reused across issuances: see the module docs for why a fresh key is not
 /// free. Written `0600` and never sent — a caller that logs, backs up or syncs
 /// this file has undone the point of it.
-pub fn load_or_generate_cert_key(path: &Path) -> anyhow::Result<KeyPair> {
+pub fn load_or_generate_cert_key(path: &Path) -> Result<KeyPair, CertificateError> {
     if let Some(key) = read_key(path)? {
         return Ok(key);
     }
     // P-256: on the proxy's accepted list, the same curve as the Endpoint key,
     // and the smallest handshake of the options.
-    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
-        .context("failed to generate the certificate key")?;
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|e| {
+        CertificateError::Local {
+            step: "generate the certificate key",
+            explain: e.to_string(),
+        }
+    })?;
     // Written through a temporary and renamed into place, so a crash between
     // the two leaves either the old file or none — never a half-written one.
     // A truncated key here is not a lost file: `read_key` would find it, fail
     // to parse it, and go on failing at every start, because a key is only
     // generated when there is nothing there at all.
-    write_secret(path, key.serialize_pem().as_bytes())
-        .with_context(|| format!("failed to store the certificate key at {}", path.display()))?;
+    write_secret(path, key.serialize_pem().as_bytes()).map_err(|e| {
+        CertificateError::local(
+            "store the certificate key",
+            e.context(format!("at {}", path.display())),
+        )
+    })?;
 
     // Read back rather than returning what was just generated. Two processes
     // starting together both generate, and the rename means one file wins; the
     // one that reads its own key would hold a key its own file does not have,
     // and would find out at the next start when the certificate it had issued
     // no longer matched. Whatever is on disk is the key.
-    read_key(path)?.with_context(|| {
-        format!(
-            "the certificate key vanished after writing {}",
-            path.display()
-        )
+    read_key(path)?.ok_or_else(|| CertificateError::Local {
+        step: "read back the certificate key",
+        explain: format!("it vanished after writing {}", path.display()),
     })
 }
 
@@ -320,19 +463,26 @@ pub fn load_or_generate_cert_key(path: &Path) -> anyhow::Result<KeyPair> {
 /// A file that is present and unreadable is an error rather than a reason to
 /// generate: overwriting it would throw away the identity a certificate was
 /// issued against, and spend one of the Endpoint's issuances doing it.
-fn read_key(path: &Path) -> anyhow::Result<Option<KeyPair>> {
+fn read_key(path: &Path) -> Result<Option<KeyPair>, CertificateError> {
     let pem = match std::fs::read_to_string(path) {
         Ok(pem) => pem,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
-            return Err(e).with_context(|| {
-                format!("failed to read the certificate key at {}", path.display())
+            return Err(CertificateError::Local {
+                step: "read the certificate key",
+                explain: format!("failed to read {}: {e}", path.display()),
             })
         }
     };
-    KeyPair::from_pem(&pem)
-        .with_context(|| format!("failed to parse the certificate key at {}", path.display()))
-        .map(Some)
+    KeyPair::from_pem(&pem).map(Some).map_err(|e| {
+        // **"failed to parse" stays in these words.** A test asserts on them,
+        // because a truncated file reading as "no key here" would generate a
+        // new one and spend an issuance -- see the function's own note.
+        CertificateError::Local {
+            step: "read the certificate key",
+            explain: format!("failed to parse {}: {e}", path.display()),
+        }
+    })
 }
 
 /// A PKCS#10 certificate request for `hostname`, signed by `key`.
@@ -550,6 +700,117 @@ mod key_tests {
             "the error should name what it could not read: {err:#}",
         );
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// **`Local` is fixable here, not a network failure**, which is a
+    /// deliberate departure from `RelayError::Local` -- see
+    /// [`CertificateError::outcome`]. Pinned because the difference is one
+    /// `Outcome` arm and the reason for it is not in the type.
+    #[test]
+    fn a_local_failure_says_the_state_did_not_move() {
+        let failed = CertificateError::Local {
+            step: "read the certificate key",
+            explain: "failed to parse /tmp/k.pem".to_owned(),
+        };
+        assert!(
+            matches!(failed.outcome(), Outcome::Rejected { .. }),
+            "a key that will not parse parses no better on a retry, and nothing was sent: {:?}",
+            failed.outcome(),
+        );
+        assert!(
+            !matches!(failed.outcome(), Outcome::Unreachable(_)),
+            "and it must not read as the network, which would send a caller into backoff",
+        );
+    }
+
+    /// A disagreement about what came back is the proxy's answer being
+    /// unusable, not a refusal: the request stood up and the certificate is
+    /// real, it is just not the one that was asked for.
+    #[test]
+    fn a_certificate_for_another_key_is_a_disagreement() {
+        let failed = CertificateError::Malformed {
+            explain: "the proxy issued a certificate for another key".to_owned(),
+        };
+        assert!(matches!(failed.outcome(), Outcome::Malformed { .. }));
+    }
+
+    /// **The two routes read one answer differently, and that is why they have
+    /// separate readings.**
+    ///
+    /// `certificate-unavailable` means an ACME order is still running, so on
+    /// the issuing route it is a wait whatever status carries it --
+    /// `retryable_kinds` is consulted before the status for exactly that
+    /// reason. On the parameters route the kind means nothing, and the status
+    /// is read as it stands.
+    ///
+    /// The real answer carries `503`, where both readings would say `Busy`
+    /// anyway. The status here is chosen to make the rule visible rather than
+    /// to describe a case the proxy produces -- which is the point: both
+    /// readings were `PLAIN` for one revision, and that is when sharing one is
+    /// free to do and invisible.
+    #[test]
+    fn the_issuing_route_reads_an_unavailable_order_as_a_wait() {
+        let answer = ProxyError::Problem {
+            status: 403,
+            problem: Some(isekai_p2p_core::proxy::Problem {
+                type_uri: "https://isekai.tools/problems/certificate-unavailable".to_owned(),
+                title: "not yet".to_owned(),
+                status: 403,
+                detail: None,
+            }),
+            retry_after: Some(Duration::from_secs(2)),
+        };
+        let on_issue = CertificateError::Proxy {
+            answer,
+            reading: &reading::CERTIFICATE_ISSUE,
+        };
+        assert!(
+            matches!(
+                on_issue.outcome(),
+                Outcome::Busy {
+                    after: Some(after),
+                    ..
+                } if after == Duration::from_secs(2)
+            ),
+            "a wait, with the proxy's own number: {:?}",
+            on_issue.outcome(),
+        );
+
+        let answer = ProxyError::Problem {
+            status: 403,
+            problem: Some(isekai_p2p_core::proxy::Problem {
+                type_uri: "https://isekai.tools/problems/certificate-unavailable".to_owned(),
+                title: "not yet".to_owned(),
+                status: 403,
+                detail: None,
+            }),
+            retry_after: Some(Duration::from_secs(2)),
+        };
+        let on_parameters = CertificateError::Proxy {
+            answer,
+            reading: &reading::CERTIFICATE_PARAMETERS,
+        };
+        assert!(
+            matches!(on_parameters.outcome(), Outcome::Refused { .. }),
+            "the kind is not this route's to honour: {:?}",
+            on_parameters.outcome(),
+        );
+    }
+
+    /// **`certificate-rate-limited` is not a wait**, on either route. It is the
+    /// Endpoint's issuance quota, which `Reading::retryable_kinds` says
+    /// "clears in days, not seconds" -- a caller that retries it hammers a
+    /// days-long refusal. The `429` it comes with still reads as `Busy`, so
+    /// what this pins is that the *kind* adds nothing: the answer is whatever
+    /// the status says, and `after` is only what the proxy sent.
+    #[test]
+    fn the_quota_is_not_in_the_retryable_kinds() {
+        assert!(
+            !reading::CERTIFICATE_ISSUE
+                .retryable_kinds
+                .contains(&"certificate-rate-limited"),
+            "retrying a week-long refusal is the mistake this list exists to avoid",
+        );
     }
 
     /// The proxy checks the SAN against the name it derived (spec §8.6.2 rule

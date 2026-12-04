@@ -40,6 +40,12 @@ exclude_globs = [
     # mutant in one is missed, and the answer is never "write a test for the
     # example" -- it is the example's own subject that should be tested.
     "*/examples/*",
+    # **And the crate that *is* examples.** The glob above wants a path segment
+    # before `examples/`, so it covers `camera-core/examples/…` and not
+    # `examples/src/bin/…` -- which left every mutant in the two facade
+    # binaries reported as missed, the exact noise the line above exists to
+    # prevent.
+    "examples/**",
     # **`src/main.rs` is not excluded.** It was, for one draft, on the grounds
     # that `main` is argument parsing -- and that silently dropped every mutant
     # in `portal-server` and `portal-client`, whose real decisions live beside

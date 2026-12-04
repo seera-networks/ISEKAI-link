@@ -45,9 +45,9 @@ pub use isekai_p2p::{AcceptPolicy, PeerDirectory, SignalingEvent, MAX_CONCURRENT
 pub use server::{spawn_p2p_server, ServerCommand, ServerHandle, ServerInfo};
 pub use shutdown::{drain_registration, shutdown_and_exit};
 pub use video::{
-    bind_video_listener, receive_frames, receive_frames_with, serve_frames, serve_frames_with,
-    AttestedPeer, PathEvent, RelayLegs, ServeOptions, VideoRecvOptions, VIDEO_ALPN,
-    VIDEO_IDLE_TIMEOUT,
+    bind_video_listener, receive_frames, receive_frames_with, require_something_to_check,
+    serve_frames, serve_frames_with, AttestedPeer, PathEvent, RelayLegs, ServeOptions,
+    VideoRecvOptions, VIDEO_ALPN, VIDEO_IDLE_TIMEOUT,
 };
 
 /// Re-exports of the P2P types the camera apps build on.
@@ -56,6 +56,8 @@ pub use isekai_p2p::agent::{CertBundle, EndpointToken, ObservedAddressWatch, Rel
 /// Token renewable for longer than one access token's lifetime.
 pub use isekai_p2p::{auth0, AssertionSource, Auth0TokenSource, Credential, StaticAuth0Token};
 pub use isekai_p2p::{issue_endpoint_token, load_or_generate_key, InitiatorSession, P2pConfig};
+// Named by `P2pConfig`'s own field, so an app that fills it in needs the type.
+pub use isekai_p2p::Narrowing;
 
 /// Open the msquic registration an application should run everything on.
 ///

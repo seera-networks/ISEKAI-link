@@ -240,13 +240,23 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /**
+     * What this device calls itself — to the camera's owner beside the grant,
+     * and in its own Endpoint registration.
+     *
+     * **One string for both.** They answer different questions (one is the
+     * grant's label, the other the Endpoint's name), but they are both "which
+     * phone is this", and two different answers on the same server is how a
+     * person ends up unable to match them up.
+     */
+    private val thisDevice = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+
     /** Redeem a code the camera server displayed (typed, or from a QR scan). */
     fun pair(rawCode: String) {
         val code = rawCode.trim()
         if (code.isEmpty()) return
         runControlPlane { config, pem, token ->
-            val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
-            val paired = pairWithCode(config, pem, token, code, deviceName)
+            val paired = pairWithCode(config, pem, token, code, thisDevice)
             val apply: () -> Unit = {
                 _cameras.value = paired.cameras
                 // Pairing worked and the grant stands either way, but if
@@ -446,6 +456,21 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
             listenerId = s.listenerId.trim(),
             expectedEndpoint = s.expectedEndpoint.trim(),
             register = s.register,
+            // The name this app already tells the camera's owner, rather than
+            // the `ios-camera-client` the Rust side falls back to -- which is
+            // wrong on this platform and was never this app's to say.
+            //
+            // **Only new Endpoints see it.** The name reaches the wire at
+            // registration, and a keypair that is already registered answers
+            // `409`, so an install that has paired before keeps the name it
+            // has. Nothing is renamed by this.
+            deviceName = thisDevice,
+            // Empty is the ceiling, which is what this app had. Naming the
+            // protocol it uses would stop a stolen token reaching anything
+            // else this user is entitled to -- worth doing, and a product
+            // decision rather than a refactor's, because a narrowing that
+            // misses is a session that cannot connect.
+            protocols = emptyList(),
             insecureSkipVerify = allowsInsecureTls && s.insecureSkipVerify,
             enableMigration = s.enableMigration,
             logFilter = s.logFilter.trim(),
