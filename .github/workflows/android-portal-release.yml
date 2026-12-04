@@ -99,6 +99,8 @@ jobs:
         id: key
         env:
           KEYSTORE_B64: ${{ secrets.PORTAL_SIGNING_KEYSTORE_B64 }}
+          STORE_PASSWORD: ${{ secrets.PORTAL_SIGNING_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.PORTAL_SIGNING_KEY_ALIAS }}
         run: |
           set -euo pipefail
           if [ -z "$KEYSTORE_B64" ]; then
@@ -106,11 +108,24 @@ jobs:
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          # pipefail + the size check make a truncated or mis-pasted secret
-          # fail here, by name, rather than later as a Gradle keystore error:
-          # this is the one input nobody can reproduce locally.
           echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/portal.jks"
-          test -s "$RUNNER_TEMP/portal.jks" || { echo "::error::PORTAL_SIGNING_KEYSTORE_B64 decodes to an empty file"; exit 1; }
+          # **Opened, not just non-empty.** `pipefail` catches base64 that will
+          # not decode at all, but base64 cut partway through decodes fine -- a
+          # truncated secret arrives as a short file and passes any size check,
+          # which is what the one this replaces did. Asking keytool to read the
+          # keystore with the password and alias Gradle is about to use settles
+          # all three at once, and this is the one input nobody can reproduce
+          # locally: better named here than met as a Gradle keystore error forty
+          # minutes into a release build. keytool comes with the JDK `setup-java`
+          # has already installed above. stdout is dropped because the alias is
+          # a secret; keytool's own reason stays on stderr.
+          if ! keytool -list \
+              -keystore "$RUNNER_TEMP/portal.jks" \
+              -storepass "$STORE_PASSWORD" \
+              -alias "$KEY_ALIAS" >/dev/null; then
+            echo "::error::the signing secrets do not open the keystore (keytool's reason is above). One of PORTAL_SIGNING_KEYSTORE_B64 (truncated or not a keystore), PORTAL_SIGNING_STORE_PASSWORD or PORTAL_SIGNING_KEY_ALIAS is wrong."
+            exit 1
+          fi
           echo "PORTAL_SIGNING_KEYSTORE=$RUNNER_TEMP/portal.jks" >> "$GITHUB_ENV"
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
