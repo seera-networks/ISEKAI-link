@@ -6,7 +6,9 @@ edition = "2024"
 # feature gates, and that an application wants `isekai-sdk` instead.
 readme = "README.md"
 description = "Client-side protocol primitives for ISEKAI P2P Connect: Endpoint keys and proofs, the Identity and proxy clients, and the MASQUE relay legs."
-# The repository's own MIT text, inherited so there is one copy of it.
+# The repository's own MIT name and text, and its URL: inherited so there is
+# one copy of each.
+license.workspace = true
 license-file.workspace = true
 repository.workspace = true
 

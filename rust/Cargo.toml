@@ -32,9 +32,14 @@ package.version = "0.10.2"
 # that -- it shows `LICENSE` inside the packaged crate, copied in from outside
 # the package directory.
 #
-# `license-file` rather than `license = "MIT"`: the text that governs is the one
-# in the repository, and a crate carrying the file carries exactly it. The SPDX
-# name is in that file's first line either way.
+# **Both, and for different readers.** `license-file` is what carries the
+# repository's own text into the crate, so what governs is exactly the file and
+# not a name that resembles it. But crates.io reads only `license` for its SPDX
+# field: with the file alone it labels the crate "non-standard" and leaves it out
+# of a licence search, which is how the first five went out. Cargo takes the pair
+# without complaint, and writes both into the packaged manifest -- checked by
+# packaging `isekai-sdk` and reading the manifest inside the `.crate`.
+package.license = "MIT"
 package.license-file = "../LICENSE"
 # What puts the source link on a crate's page, and what cargo warns about when
 # no `documentation`, `homepage` or `repository` is set.

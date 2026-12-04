@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 readme = "README.md"
 description = "Shared pieces for the ISEKAI Link crates: msquic listeners and client configurations, and the managed-domain certificate route."
-# The repository's own MIT text and URL, inherited so there is one copy of each.
+# The repository's own MIT name and text, and its URL: inherited so there is
+# one copy of each.
+license.workspace = true
 license-file.workspace = true
 repository.workspace = true
 

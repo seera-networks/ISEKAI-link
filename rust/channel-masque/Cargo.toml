@@ -4,7 +4,9 @@ version.workspace = true
 edition = "2024"
 readme = "README.md"
 description = "MASQUE CONNECT-UDP over HTTP/3: relay legs for ISEKAI P2P Connect, and the UDP-to-QUIC bridge at each end of one."
-# The repository's own MIT text and URL, inherited so there is one copy of each.
+# The repository's own MIT name and text, and its URL: inherited so there is
+# one copy of each.
+license.workspace = true
 license-file.workspace = true
 repository.workspace = true
 

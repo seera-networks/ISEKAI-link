@@ -493,6 +493,33 @@ itself through the log. A session that stays on the relay says why there.
   `cargo add`. An unattended route exists in the shape of provisioning keys and
   Enrollment Keys (`Sdk::redeem` answers `Redeemed::ProvisioningKey`); it is not
   documented here yet.
+- **A binary you copy somewhere else will not start.** msquic is built as a
+  shared library into cargo's build-script output, under a path with a build
+  hash in it, and nothing installs it -- so `cargo run` and `cargo test` work
+  (cargo puts that directory on the loader's path for what it launches) while
+  the same binary run on its own fails:
+
+  ```
+  error while loading shared libraries: libmsquic.so.2: cannot open shared object file
+  ```
+
+  Two ways out. Ship the library beside the binary, which is what
+  `scripts/bundle-apps.sh` and `bundle-apps.ps1` do for the
+  [released](https://github.com/seera-networks/ISEKAI-link/releases) zips. Or
+  link msquic statically by naming it yourself, which this crate has no feature
+  for:
+
+  ```toml
+  [dependencies]
+  isekai-sdk = "0.1"
+  msquic-async = { version = "0.6", default-features = false, features = ["tokio", "msquic-seera-static"] }
+  ```
+
+  Cargo unifies that with the feature the layers below ask for. Checked on
+  Linux: it builds, the binary runs on its own, and `ldd` shows nothing of
+  msquic left in it. (This bit the repository's own binaries first --
+  [#167](https://github.com/seera-networks/ISEKAI-link/issues/167) -- and the
+  bundling scripts are what closed it there.)
 - **The shortest working program is nearer forty lines than twenty**, and all
   of the length is sign-in: the credential, the key and the two URLs are
   explicit on purpose, because each is a decision. A thin constructor over a
