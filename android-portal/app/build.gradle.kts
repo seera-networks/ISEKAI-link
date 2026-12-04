@@ -266,6 +266,29 @@ android {
         }
     }
 
+    // Two apps from one codebase (Ying, 2026-11-23): one app doing both jobs
+    // read as confusing. `chat` is the Portal chat (Ollama/Lemonade picker)
+    // and keeps the original applicationId, so existing installs upgrade in
+    // place. `share` is the companion: it only serves one service on
+    // 127.0.0.1 for other apps. Sign-in, pairing and the Rust core are shared;
+    // each app has its own endpoint key, so each pairs on its own.
+    flavorDimensions += "app"
+    productFlavors {
+        create("chat") {
+            dimension = "app"
+            buildConfigField("boolean", "CHAT", "true")
+            buildConfigField("boolean", "SHARE", "false")
+            resValue("string", "app_name", "ISEKAI Portal")
+        }
+        create("share") {
+            dimension = "app"
+            applicationIdSuffix = ".share"
+            buildConfigField("boolean", "CHAT", "false")
+            buildConfigField("boolean", "SHARE", "true")
+            resValue("string", "app_name", "ISEKAI Portal Companion")
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -277,6 +300,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 
     sourceSets {
@@ -321,6 +345,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.2")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // NotificationCompat/ServiceCompat for ShareService (already pulled in by
+    // activity-compose; named here because the app now uses it directly).
+    implementation("androidx.core:core-ktx:1.13.1")
     // Real Auth0 sign-in (Authorization Code + PKCE via a Custom Tab, plus
     // encrypted storage for the resulting session) -- same versions as the
     // camera app's own build.gradle.kts.

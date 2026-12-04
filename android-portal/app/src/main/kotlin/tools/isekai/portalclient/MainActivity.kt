@@ -1,13 +1,21 @@
 package tools.isekai.portalclient
 
+import android.Manifest
+import android.app.ActivityManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -20,9 +28,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import java.io.IOException
+import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -37,6 +50,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 import uniffi.portal_client_ffi.PortalConfig
 import uniffi.portal_client_ffi.PathStatus
@@ -53,8 +67,8 @@ import java.net.URL
 
 // Hardcoded for this PoC -- pointed at one known portal-server. No settings
 // UI, per the plan's minimal-UI scope.
-private const val IDENTITY_URL = "https://identity.isekai.tools:9443"
-private const val PROXY_URL = "https://link.isekai.tools:6443"
+internal const val IDENTITY_URL = "https://identity.isekai.tools:9443"
+internal const val PROXY_URL = "https://link.isekai.tools:6443"
 // portal-core's own default, the same one portal-server and portal-client use
 // when started without --protocol, so the app reaches a server set up the way
 // docs/portal.md says. It MUST match the server's protocol exactly: pairing
@@ -68,7 +82,7 @@ private const val PROXY_URL = "https://link.isekai.tools:6443"
 // organisation, DEFAULT_PROTOCOLS for organisation tenants, or a per-user row
 // (ISEKAI-identity's README) -- so this only works for accounts whose ceiling
 // carries isekai-portal-v1.
-private const val PROTOCOL = "isekai-portal-v1"
+internal const val PROTOCOL = "isekai-portal-v1"
 
 // The logcat tag `PortalApplication` and `Auth0Client` already write under,
 // so one filter shows the whole app. Theirs is private to their files.
@@ -187,6 +201,31 @@ private const val REDIAL_FLOOR_MS = 4_000L
  */
 private val RECONNECT_BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
 
+// A reply failing this soon after the default network moved is put down to the
+// move. Longer than `CLOSE_TIMEOUT` in portal-client-ffi, the most the old
+// session's close can take to reach the chat's socket.
+private const val NETWORK_CHANGE_BLAME_MS = 15_000L
+
+/**
+ * What the chat shows for a failed request. Closing the session on a network
+ * change (#211) ends any reply in progress, and what that looks like from here
+ * is a bare `java.io.EOFException`, which tells a person nothing. A truncated
+ * last line can also surface as a JSON error, so that counts as the cut only
+ * when the network has just moved; otherwise it is a real complaint about what
+ * the server sent, as is an HTTP error, and those keep their own text. The raw
+ * exception goes to logcat.
+ */
+private fun chatFailureText(e: Exception, networkJustChanged: Boolean): String = when {
+    e is SocketTimeoutException -> "The server took too long to reply. Try sending your message again."
+    networkJustChanged && (e is IOException || e is JSONException) ->
+        "The phone changed networks and this reply was cut off. Reconnecting automatically. " +
+            "Send your message again when the status says Connected."
+    e is IOException ->
+        "The connection to the server was lost and this reply didn't finish. " +
+            "Send your message again when the status says Connected."
+    else -> e.message ?: e.toString()
+}
+
 /** What one connect attempt leaves behind, for the retry loop to read. */
 private enum class Attempt {
     Connected,
@@ -273,7 +312,7 @@ class MainActivity : ComponentActivity() {
 fun PortalScreen(keyFile: File, pairedFile: File) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val authStore = remember { AuthStore(context.applicationContext) }
+    val authStore = remember { AuthStore.shared(context) }
 
     // Endpoint key: generated once, persisted in plain internal storage
     // (encryption is a nice-to-have this PoC skips, per the plan). `register`
@@ -437,6 +476,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
      * A retry sitting in its backoff watches this and stops waiting.
      */
     var wakeRetry by remember { mutableStateOf(0) }
+    // When the default network last moved, so a reply that dies right after
+    // can say why. Only ever read to choose the wording of an error.
+    var lastNetworkChangeMs by remember { mutableStateOf(0L) }
 
     /**
      * Whether a connect attempt is in flight.
@@ -530,6 +572,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     endpointKeyPem = endpointKeyPem,
                     refreshToken = stored?.refreshToken,
                     accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
+                    // Any free port: this screen reads it back with localPort().
+                    listenPort = 0u,
                     // `CONNECTING` and `FORWARDING` arrive on this very thread,
                     // before the call returns; the terminal one on a session
                     // thread. Both only ever `trySend`, so neither blocks the
@@ -736,6 +780,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     // The very first call just reports the network already in
                     // use when the callback registers; nothing to recover from.
                     if (previous == null || previous == network) return@launch
+                    lastNetworkChangeMs = SystemClock.elapsedRealtime()
                     val old = session ?: return@launch
                     statusIsError = false
                     status = "Network changed -- reconnecting..."
@@ -847,7 +892,18 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Portal Client", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            if (BuildConfig.CHAT) "ISEKAI Portal" else "ISEKAI Portal Companion",
+            style = MaterialTheme.typography.headlineSmall,
+        )
+
+        // The share app is only the companion: its one job goes first.
+        if (BuildConfig.SHARE) {
+            ShareSection(paired = paired, signedIn = authTokens != null)
+            HorizontalDivider()
+        }
+
+        if (BuildConfig.CHAT) {
         Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
 
         // --- Chat --------------------------------------------------------
@@ -951,7 +1007,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         } catch (e: Exception) {
                             val last = chatLog.last()
                             val soFar = if (last.first == who) last.second else ""
-                            chatLog = chatLog.dropLast(1) + (who to soFar) + ("error" to (e.message ?: e.toString()))
+                            Log.w("PortalChat", "chat request failed", e)
+                            val networkJustChanged =
+                                SystemClock.elapsedRealtime() - lastNetworkChangeMs < NETWORK_CHANGE_BLAME_MS
+                            chatLog = chatLog.dropLast(1) + (who to soFar) + ("error" to chatFailureText(e, networkJustChanged))
                         } finally {
                             busy = false
                         }
@@ -962,6 +1021,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         }
 
         HorizontalDivider()
+        }
 
         // --- Account (Auth0) ---------------------------------------------
         Text("Account", style = MaterialTheme.typography.titleMedium)
@@ -990,6 +1050,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             }
         }
 
+        if (BuildConfig.SHARE) {
+            Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
+        }
         LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
 
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -1063,6 +1126,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     pairingCode.isNotBlank() && session == null,
             ) { Text("Pair") }
 
+            // Connect/Disconnect drive the chat session; the share app's
+            // session lives in ShareService instead.
+            if (BuildConfig.CHAT) {
             Button(
                 onClick = {
                     status = ""
@@ -1124,6 +1190,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 // left the only way to stop it being to kill the app.
                 enabled = (session != null || wanted) && !busy,
             ) { Text("Disconnect") }
+            }
         }
 
         if (status.isNotBlank()) {
@@ -1150,6 +1217,151 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 )
             }
     }
+}
+
+/**
+ * Starts and stops [ShareService]: one service from the paired server on a
+ * fixed 127.0.0.1 port, for other apps on this phone (Lemonade Mobile, a
+ * browser) to use while this app is in the background.
+ */
+@Composable
+private fun ShareSection(paired: Boolean, signedIn: Boolean) {
+    val context = LocalContext.current
+    val state by ShareService.state.collectAsState()
+    var service by remember { mutableStateOf(DEFAULT_SHARE_SERVICE) }
+    var portText by remember { mutableStateOf(DEFAULT_SHARE_PORT.toString()) }
+    val port = portText.toIntOrNull()?.takeIf { it in 1024..65535 }
+    val on = state !is ShareService.State.Off
+
+    // Both of these change while this screen is away (in Settings, or with
+    // the service stopped behind it), so they're read again on every return.
+    var resumes by remember { mutableStateOf(0) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) resumes++
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    val restricted = remember(resumes) {
+        context.getSystemService(ActivityManager::class.java)?.isBackgroundRestricted == true
+    }
+    val stopped = remember(resumes, state) { ShareService.wasStopped(context) }
+    var askAboutRestriction by remember { mutableStateOf(false) }
+    val openAppInfo = {
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${context.packageName}"))
+            )
+        }
+        Unit
+    }
+
+    // Android 13+ asks before an app may show notifications. Sharing works
+    // either way; without it there is just no notification to stop it from.
+    val askNotifications = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT) }
+
+    val beginSharing = {
+        if (Build.VERSION.SDK_INT >= 33) {
+            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT)
+        }
+    }
+
+    if (askAboutRestriction) {
+        AlertDialog(
+            onDismissRequest = { askAboutRestriction = false },
+            title = { Text("Allow background use first") },
+            text = {
+                Text(
+                    "Android is restricting ${context.getString(R.string.app_name)} in the background, so sharing would stop soon " +
+                        "after you leave this screen. In App info, open Battery and choose Unrestricted."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { askAboutRestriction = false; openAppInfo() }) { Text("Open App info") }
+            },
+            dismissButton = {
+                TextButton(onClick = { askAboutRestriction = false; beginSharing() }) { Text("Start anyway") }
+            },
+        )
+    }
+
+    Text("Share with other apps", style = MaterialTheme.typography.titleMedium)
+    Text(
+        "Keeps a service from your server on this phone at 127.0.0.1, so another app can use it " +
+            "while this one is in the background. Any app on the phone can reach it while sharing is on.",
+        style = MaterialTheme.typography.bodySmall,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        OutlinedTextField(
+            value = service,
+            onValueChange = { service = it },
+            label = { Text("Service") },
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            enabled = !on,
+        )
+        OutlinedTextField(
+            value = portText,
+            onValueChange = { portText = it.filter(Char::isDigit).take(5) },
+            label = { Text("Port") },
+            modifier = Modifier.width(110.dp),
+            singleLine = true,
+            enabled = !on,
+            isError = port == null,
+        )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(
+            onClick = { if (restricted) askAboutRestriction = true else beginSharing() },
+            enabled = !on && paired && signedIn && port != null && service.isNotBlank(),
+        ) { Text("Start sharing") }
+        Button(onClick = { ShareService.stop(context) }, enabled = on) { Text("Stop") }
+    }
+    if (!signedIn) {
+        Text("Sharing needs an Auth0 sign-in (the fallback token is not enough).", style = MaterialTheme.typography.bodySmall)
+    }
+
+    when (val s = state) {
+        is ShareService.State.Off -> {}
+        is ShareService.State.Connecting -> Text(
+            "Connecting \"${s.service}\"..." + if (s.why.isEmpty()) "" else " (${s.why})",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        is ShareService.State.Stuck -> Text(s.why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        is ShareService.State.Sharing -> {
+            Text("Sharing \"${s.service}\". In the other app, use this server address:", style = MaterialTheme.typography.bodySmall)
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("http://127.0.0.1:${s.port}", style = MaterialTheme.typography.bodyLarge)
+                TextButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("Server address", "http://127.0.0.1:${s.port}"))
+                }) { Text("Copy") }
+            }
+        }
+    }
+    if (stopped) {
+        Text(
+            "Sharing stopped: Android ended it while ${context.getString(R.string.app_name)} was in the background.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+        TextButton(onClick = { ShareService.acknowledgeStopped(context); resumes++ }) { Text("Dismiss") }
+    }
+    if (restricted) {
+        Text(
+            "Android is restricting ${context.getString(R.string.app_name)} in the background, so sharing stops soon after you " +
+                "leave this screen. In App info, open Battery and choose Unrestricted.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error,
+        )
+    }
+    TextButton(onClick = openAppInfo) { Text(if (restricted) "Open App info" else "Battery settings") }
 }
 
 /** Mirrors cameraclient's `LabeledField`, for the same consistent field look. */

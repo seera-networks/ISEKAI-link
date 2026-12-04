@@ -21,6 +21,22 @@ sealed class AuthError(message: String) : Exception(message) {
  * around).
  */
 class AuthStore(private val context: Context) {
+    companion object {
+        @Volatile private var instance: AuthStore? = null
+
+        /**
+         * One per process. The chat screen and [ShareService] both need the
+         * session, and two instances would each hold their own copy: a sign-in
+         * on the screen would never reach the service, and with refresh-token
+         * rotation one instance's refresh would spend the token the other one
+         * still holds.
+         */
+        fun shared(context: Context): AuthStore =
+            instance ?: synchronized(this) {
+                instance ?: AuthStore(context.applicationContext).also { instance = it }
+            }
+    }
+
     private val client = Auth0Client(context)
 
     private val _tokens = MutableStateFlow(loadFromStore())
