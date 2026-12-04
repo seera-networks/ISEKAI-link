@@ -10,11 +10,13 @@
 # here has been read and found either unreachable or unfixable from this
 # repository; anything else is a build failure, which is the point.
 #
-# It started at four. Two went when `seera-tower-jwt 0.4.0-p1` brought
-# `jsonwebtoken 12` (`rsa 0.10`) and `p256` moved to 0.14, which is what the
-# first draft of this file wrongly said could not help -- it claimed
-# `elliptic-curve 0.13` and `0.14` both wanted `crypto-bigint 0.5`, and 0.14.3
-# wants 0.7.
+# It started at four. Two went when `tower-jwt` was deleted -- it had not been
+# imported since #8, and `jsonwebtoken`, `rsa` and `ed25519-dalek` left the
+# tree with it -- and when `p256` moved to 0.14, which is what the first draft
+# of this file wrongly said could not help (it claimed `elliptic-curve 0.13`
+# and `0.14` both wanted `crypto-bigint 0.5`; 0.14.3 wants 0.7). The third went
+# when `rustls-pemfile` was replaced by the `PemObject` trait it is now a
+# wrapper around.
 ignore = [
     # AVX-512 only, and nothing here selects that backend: `curve25519-dalek`
     # picks `simd` (AVX2) or `serial`, and the advisory says both are
@@ -24,10 +26,6 @@ ignore = [
     # has since left with `tower-jwt`.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only, which is not selected; curve25519-dalek 4.1.3 arrives with x25519-dalek 2.0.1." },
 
-    # Unmaintained, not a vulnerability, and a **dev-dependency of
-    # `channel-masque` alone** -- so it is in our tests and in nothing we
-    # publish or ship. The migration is to `rustls-pki-types`' `PemObject`.
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile is unmaintained; dev-dependency of channel-masque only, so it ships nowhere." },
 ]
 
 [licenses]
