@@ -6,6 +6,7 @@ import android.net.Network
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -67,6 +68,10 @@ private const val PROXY_URL = "https://link.isekai.tools:6443"
 // carries isekai-portal-v1.
 private const val PROTOCOL = "isekai-portal-v1"
 
+// The logcat tag `PortalApplication` and `Auth0Client` already write under,
+// so one filter shows the whole app. Theirs is private to their files.
+private const val TAG = "PortalFFI"
+
 /**
  * Which LLM server on the Jetson the chat goes to. Each is its own entry in
  * portal-server's catalogue (android-portal/demo-catalogue.toml), and a
@@ -120,6 +125,11 @@ private sealed interface SessionNews {
  */
 private fun signInMismatchHint(e: Throwable): String? =
     if (e.message?.contains("Identity could not verify") == true) {
+        // **Logged because this is where the original goes.** The status line
+        // is the only place an error reaches a person, and the hint takes it
+        // over -- so without this the Endpoint ID, and the other reading of
+        // the same answer (a signature that really is bad), leave no trace.
+        Log.w(TAG, "sign-in mismatch, answering with the hint: ${e.message}")
         "this phone was set up with a different sign-in (an organization or a " +
             "personal account). Sign out and sign in the same way as the first " +
             "time, or clear this app's data (Settings > Apps > Portal Client > " +
@@ -178,9 +188,11 @@ private enum class Attempt {
     Failed,
 
     /**
-     * Not worth another go until a person does something. Only `AuthError`:
-     * no token, or one that expired. Retrying that every few seconds would
-     * spin forever and bury the one message that says what to do.
+     * Not worth another go until a person does something. Two of those: an
+     * `AuthError` -- no token, or one that expired -- and the sign-in mismatch
+     * `signInMismatchHint` recognises, where the key belongs to another
+     * tenant. Retrying either every few seconds would spin forever and bury
+     * the one message that says what to do.
      */
     GiveUp,
 }
