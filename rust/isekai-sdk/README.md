@@ -460,7 +460,7 @@ this page:
 
 ```sh
 cargo run -p isekai-examples --bin echo-server -- \
-    --auth0-tokens auth0-tokens.json --key server.pem --register --pair
+    --auth0-tokens portal-client-auth0.json --key server.pem --register --pair
 ```
 
 `--register` is needed the first time: `--key` generates an Endpoint key on the
@@ -512,7 +512,7 @@ itself through the log. A session that stays on the relay says why there.
   msquic left in it. (This bit the repository's own binaries first --
   [#167](https://github.com/seera-networks/ISEKAI-link/issues/167) -- and the
   bundling scripts are what closed it there.)
-- **Sign-in is still eleven fields.** `Credential::from_token_store` took the
+- **Sign-in is still nine fields.** `Credential::from_token_store` took the
   four-step credential dance down to one call, which is most of what made the
   shortest program forty lines; what is left is `P2pConfig` itself, and every
   field of it is explicit on purpose. A constructor that filled in the two URLs

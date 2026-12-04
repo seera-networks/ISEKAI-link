@@ -21,7 +21,7 @@
 //!
 //! ```sh
 //! # once, to sign in (portal-client writes the same token store)
-//! portal-client --login --organization org_…
+//! portal-client --login
 //!
 //! cargo run -p isekai-p2p --example public-udp-service -- \
 //!     --auth0-tokens portal-client-auth0.json --key public-udp.pem --register
@@ -51,7 +51,6 @@ use std::path::PathBuf;
 
 use anyhow::Context as _;
 use argh::FromArgs;
-use isekai_p2p::auth0::RefreshingAuth0Token;
 use isekai_p2p::proxy_client;
 use isekai_p2p::public::{publish, PublishOptions};
 use isekai_p2p_core::proxy::{PublicAddress, PublicTarget};
@@ -113,26 +112,16 @@ async fn main() -> anyhow::Result<()> {
     let forward_to = echo.local_addr()?;
     tokio::spawn(echo_forever(echo));
 
-    let tokens = RefreshingAuth0Token::load(&args.auth0_tokens).with_context(|| {
-        format!(
-            "no Auth0 tokens at {}. Run `portal-client --login` first",
-            args.auth0_tokens.display(),
-        )
-    })?;
-    let source = RefreshingAuth0Token::new(
-        isekai_p2p::auth0::Auth0Config::default(),
-        tokens,
-        Some(args.auth0_tokens.clone()),
-    );
+    // One call rather than four steps: `Credential::from_token_store` loads the
+    // store, keeps a source that can refresh it, and writes refreshes back to
+    // the same file. Its own message names the file, so there is nothing to add.
+    let credential =
+        isekai_p2p::Credential::from_token_store(&args.auth0_tokens, args.register).await?;
     let cfg = isekai_p2p::P2pConfig {
         identity_url: args.identity_url.clone(),
         identity_http3: false,
         proxy_url: args.proxy_url.clone(),
-        credential: isekai_p2p::Credential::auth0(
-            isekai_p2p::Auth0TokenSource::auth0_token(source.as_ref()).await?,
-            Some(source.clone()),
-            args.register,
-        ),
+        credential,
         protocol: "isekai-portal-v1".to_owned(),
         device_name: Some("public-udp-service".to_owned()),
         token_ttl: None,

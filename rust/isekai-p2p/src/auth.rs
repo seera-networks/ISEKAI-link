@@ -19,7 +19,7 @@ use std::sync::Arc;
 use isekai_p2p_core::outcome::Outcome;
 use tokio::sync::OnceCell;
 
-use crate::auth0::{Auth0Config, RefreshingAuth0Token};
+use crate::auth0::{Auth0Config, RefreshError, RefreshingAuth0Token};
 
 /// A source of Auth0 access tokens that are valid *now*.
 ///
@@ -191,7 +191,7 @@ impl Credential {
         register: bool,
     ) -> Result<Credential, TokenStoreError> {
         let tokens = RefreshingAuth0Token::load(store)
-            .map_err(|failed| TokenStoreError::at(store, failed))?;
+            .map_err(|failed| TokenStoreError::unreadable(store, failed))?;
         // **The same path back.** A refresh this process performs is written
         // here, so the next one starts from it rather than from a refresh token
         // that has already been spent.
@@ -199,44 +199,101 @@ impl Credential {
             RefreshingAuth0Token::new(Auth0Config::default(), tokens, Some(store.to_owned()));
         let token = Auth0TokenSource::auth0_token(source.as_ref())
             .await
-            .map_err(|failed| TokenStoreError::at(store, failed))?;
+            .map_err(|failed| TokenStoreError::refused(store, failed))?;
         Ok(Credential::auth0(token, Some(source), register))
     }
 }
 
 /// Why a token store did not yield a credential.
 ///
-/// **One shape, not a pair of them**, because a caller does one thing with
-/// every way this fails: ask for a sign-in. A file that is not there and a
-/// refresh token Auth0 will not exchange differ in the sentence shown, which
-/// `explain` carries, and not in what happens next -- which is what
-/// [`Outcome::Reauthenticate`] names.
+/// **Two arms, because there are two things to do.** A store that cannot be
+/// read, and a refresh token Auth0 will not exchange, both need a person; Auth0
+/// being unreachable or answering `503` does not, and
+/// [`crate::auth0::RefreshError`] already draws that line -- its `Transient` is
+/// documented as "worth trying again". Reporting both as a sign-in would send
+/// somebody through a browser because a server was busy.
 #[derive(Debug, thiserror::Error)]
-#[error("{}: {explain}", path.display())]
-pub struct TokenStoreError {
-    /// The store it read, as the caller named it.
+#[non_exhaustive]
+pub enum TokenStoreError {
+    /// Nothing here will produce a credential until somebody signs in.
     ///
-    /// Carried because the message is almost always "sign in first", and that
-    /// sentence is no use without the file it looked in.
-    pub path: PathBuf,
-    /// What failed, with `anyhow`'s causes flattened in -- `{:#}`, since the
-    /// loader and the token source both report with it and only the outermost
-    /// line would survive otherwise.
-    pub explain: String,
+    /// The store is absent or unparseable, or its refresh token is spent,
+    /// revoked or expired.
+    #[error("{explain}")]
+    SignInRequired {
+        /// The store it read, as the caller named it.
+        path: PathBuf,
+        /// What failed, with `anyhow`'s causes flattened in.
+        explain: String,
+    },
+
+    /// Auth0 could not be reached, or answered in a way worth repeating.
+    #[error("{explain}")]
+    Transient {
+        /// The store it read, as the caller named it.
+        path: PathBuf,
+        /// What failed, with `anyhow`'s causes flattened in.
+        explain: String,
+    },
 }
 
 impl TokenStoreError {
-    /// What the caller can do about it: sign in again.
-    pub fn outcome(&self) -> Outcome {
-        Outcome::Reauthenticate {
-            explain: self.to_string(),
+    /// The store this was reading.
+    ///
+    /// Carried because the message is almost always "sign in first", and that
+    /// sentence is no use without the file it looked in.
+    pub fn path(&self) -> &Path {
+        match self {
+            TokenStoreError::SignInRequired { path, .. }
+            | TokenStoreError::Transient { path, .. } => path,
         }
     }
 
-    fn at(path: &Path, failed: anyhow::Error) -> Self {
-        TokenStoreError {
+    /// What the caller can do about it.
+    pub fn outcome(&self) -> Outcome {
+        match self {
+            TokenStoreError::SignInRequired { explain, .. } => Outcome::Reauthenticate {
+                explain: explain.clone(),
+            },
+            // **`Busy`, which is "come back", with no `after`**: nothing in an
+            // Auth0 failure carries a retry-after, and `Outcome`'s own note says
+            // a wait the caller computes instead is the worse answer.
+            TokenStoreError::Transient { explain, .. } => Outcome::Busy {
+                after: None,
+                explain: explain.clone(),
+            },
+        }
+    }
+
+    /// The store could not be read.
+    ///
+    /// **No path prefix here.** `RefreshingAuth0Token::load` already contexts
+    /// its own failure with "no stored Auth0 tokens at {path}", and adding it
+    /// again printed the name twice -- which is the mistake
+    /// `examples/src/lib.rs` has a comment warning against.
+    fn unreadable(path: &Path, failed: anyhow::Error) -> Self {
+        TokenStoreError::SignInRequired {
             path: path.to_owned(),
             explain: format!("{failed:#}"),
+        }
+    }
+
+    /// Auth0 would not answer with a token, read through [`RefreshError`].
+    ///
+    /// The path *is* prefixed on this leg: "the Auth0 session has ended; sign in
+    /// again" names no file, and which store it came from is the first thing a
+    /// person with two of them needs.
+    fn refused(path: &Path, failed: anyhow::Error) -> Self {
+        let transient = matches!(
+            failed.downcast_ref::<RefreshError>(),
+            Some(RefreshError::Transient(_))
+        );
+        let explain = format!("{}: {failed:#}", path.display());
+        let path = path.to_owned();
+        if transient {
+            TokenStoreError::Transient { path, explain }
+        } else {
+            TokenStoreError::SignInRequired { path, explain }
         }
     }
 }

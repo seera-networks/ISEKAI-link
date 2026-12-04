@@ -225,21 +225,22 @@ pub const MAX_LINE: usize = 2048;
 
 /// Sign in and describe this Endpoint.
 ///
-/// **The refreshing source, not a token.** A token has minutes of life and
-/// these processes run for hours: the session's own renewal asks this source
-/// for a current access token every few minutes, and without one a listener
-/// would start answering `401` to every peer the moment the first token
-/// lapsed. `Credential::auth0`'s second argument is where that goes.
+/// **A source, not a token.** A token has minutes of life and these processes
+/// run for hours: the session's own renewal asks for a current access token
+/// every few minutes, and without a source a listener would start answering
+/// `401` to every peer the moment the first token lapsed.
+/// `Credential::from_token_store` is what carries one in, built over the file
+/// and writing refreshes back to it.
 ///
 /// **`register` is read once, when the Endpoint is created.** It reaches the
 /// wire through registration only, and a second registration of the same key
 /// answers `409` -- so passing it on every run is harmless, and changing
 /// `device_name` later renames nothing.
 pub async fn sign_in(common: &Common, device_name: &str) -> Result<P2pConfig, Failed> {
-    // **Said and exited, rather than returned.** The loader's own message
-    // already names the path; wrapping it would print it twice, and a
-    // `String` error reaches `main` as a quoted `Debug`. What a person
-    // running this for the first time needs is the next command.
+    // **Said and exited, rather than returned.** `TokenStoreError` already
+    // names the store it read, so wrapping it would print the path twice, and a
+    // `String` error reaches `main` as a quoted `Debug`. What a person running
+    // this for the first time needs is the next command.
     let credential = match Credential::from_token_store(&common.auth0_tokens, common.register).await
     {
         Ok(credential) => credential,

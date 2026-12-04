@@ -19,7 +19,7 @@
 //! ## Running it
 //!
 //! ```sh
-//! portal-client --login --organization org_…   # once
+//! portal-client --login   # once
 //!
 //! cargo run -p isekai-examples --bin echo-client -- \
 //!     --auth0-tokens portal-client-auth0.json --key echo-client.pem --register \
