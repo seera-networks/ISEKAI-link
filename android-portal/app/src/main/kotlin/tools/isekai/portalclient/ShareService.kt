@@ -239,7 +239,7 @@ class ShareService : Service() {
                 throw e
             } catch (e: AuthError) {
                 // Nothing here fixes this one: wait for a sign-in in the app.
-                publish(State.Stuck(service, port, e.message ?: "sign in again"), "Sign in to Portal Client to share")
+                publish(State.Stuck(service, port, e.message ?: "sign in again"), "Sign in to ${getString(R.string.app_name)} to share")
                 authStore.tokens.first { it != null && authStore.isSignedIn }
                 continue
             } catch (e: PortalException.PortInUse) {
@@ -261,7 +261,7 @@ class ShareService : Service() {
         val pairedEndpoint = File(filesDir, "paired_endpoint").takeIf { it.exists() }?.readText()?.trim().orEmpty()
         val keyFile = File(filesDir, "endpoint_key.pem")
         if (pairedEndpoint.isEmpty() || !keyFile.exists()) {
-            throw IllegalStateException("not paired yet: pair in Portal Client first")
+            throw IllegalStateException("not paired yet: pair in ${getString(R.string.app_name)} first")
         }
         val token = authStore.accessToken()
         val stored = authStore.tokens.value

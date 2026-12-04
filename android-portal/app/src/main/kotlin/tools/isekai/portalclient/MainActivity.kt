@@ -1243,7 +1243,7 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
             title = { Text("Allow background use first") },
             text = {
                 Text(
-                    "Android is restricting Portal Client in the background, so sharing would stop soon " +
+                    "Android is restricting ${context.getString(R.string.app_name)} in the background, so sharing would stop soon " +
                         "after you leave this screen. In App info, open Battery and choose Unrestricted."
                 )
             },
@@ -1312,7 +1312,7 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     }
     if (stopped) {
         Text(
-            "Sharing stopped: Android ended it while Portal Client was in the background.",
+            "Sharing stopped: Android ended it while ${context.getString(R.string.app_name)} was in the background.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
@@ -1320,7 +1320,7 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     }
     if (restricted) {
         Text(
-            "Android is restricting Portal Client in the background, so sharing stops soon after you " +
+            "Android is restricting ${context.getString(R.string.app_name)} in the background, so sharing stops soon after you " +
                 "leave this screen. In App info, open Battery and choose Unrestricted.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
