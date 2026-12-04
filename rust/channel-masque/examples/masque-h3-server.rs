@@ -95,9 +95,15 @@ fn load_certs_from_str(pem: &str) -> anyhow::Result<Vec<CertificateDer<'static>>
 /// `PrivateKeyDer`'s own `PemObject` reads all three kinds the loop here used to
 /// match by hand -- `RSA PRIVATE KEY` as PKCS#1, `EC PRIVATE KEY` as SEC1, and
 /// `PRIVATE KEY` as PKCS#8 -- and skips the blocks that are none of them.
+///
+/// **Neutral wording, because two things fail here.** `from_pem_slice` answers
+/// `NoItemsFound` for a PEM that holds no key, and a parse error for one it
+/// could not read at all -- a block truncated before its `END` line among them.
+/// "No private key found" would blame the first for the second; the error's own
+/// words say which it was.
 fn load_key_from_str(pem: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
     PrivateKeyDer::from_pem_slice(pem.as_bytes())
-        .map_err(|e| anyhow::anyhow!("no private key found in PEM: {e}"))
+        .map_err(|e| anyhow::anyhow!("failed to load the private key: {e}"))
 }
 
 /// Build a quinn `ServerConfig` backed by a fresh self-signed TLS certificate.
