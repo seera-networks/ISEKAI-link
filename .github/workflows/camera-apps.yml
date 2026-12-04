@@ -494,17 +494,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "release $GITHUB_REF_NAME exists; attaching to it"
-            gh release upload "$GITHUB_REF_NAME" \
+          # Create first and attach if that fails, not "view, then create or
+          # upload": portal.yml, camera-apps.yml and android-portal-release.yml
+          # all publish to the same tag, and two of them asking "is there a
+          # release?" at the same moment both hear no, so the slower create
+          # fails and its files are never attached. Here the slower one just
+          # lands in the upload. A release cut from the GitHub UI (which makes
+          # it before any job runs) takes the same path. Both failing still
+          # fails the job.
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            release/*.zip \
+            || gh release upload "$GITHUB_REF_NAME" \
               --repo "$GITHUB_REPOSITORY" \
               --clobber \
               release/*.zip
-          else
-            echo "no release $GITHUB_REF_NAME yet; creating it"
-            gh release create "$GITHUB_REF_NAME" \
-              --repo "$GITHUB_REPOSITORY" \
-              --title "$GITHUB_REF_NAME" \
-              --generate-notes \
-              release/*.zip
-          fi

@@ -84,6 +84,10 @@ internal const val PROXY_URL = "https://link.isekai.tools:6443"
 // carries isekai-portal-v1.
 internal const val PROTOCOL = "isekai-portal-v1"
 
+// The logcat tag `PortalApplication` and `Auth0Client` already write under,
+// so one filter shows the whole app. Theirs is private to their files.
+private const val TAG = "PortalFFI"
+
 /**
  * Which LLM server on the Jetson the chat goes to. Each is its own entry in
  * portal-server's catalogue (android-portal/demo-catalogue.toml), and a
@@ -127,6 +131,33 @@ private sealed interface SessionNews {
 
     data class Rtt(override val attempt: Long, val millis: Double) : SessionNews
 }
+
+/**
+ * What to do about Identity's "could not verify" answer, or null for any other
+ * error.
+ *
+ * Identity says that both for a bad signature and for an Endpoint it cannot
+ * find in the tenant the Auth0 token names (rust/isekai-p2p's config.rs). On a
+ * phone it is the second: this app's key was registered under one sign-in -- an
+ * organization, or "Continue with personal account" -- and the current sign-in
+ * is the other. Signing out keeps the key, so signing back in the other way is
+ * enough to hit it. The raw text names neither way out and talks about
+ * `--organization`, a flag this app does not have.
+ */
+private fun signInMismatchHint(e: Throwable): String? =
+    if (e.message?.contains("Identity could not verify") == true) {
+        // **Logged because this is where the original goes.** The status line
+        // is the only place an error reaches a person, and the hint takes it
+        // over -- so without this the Endpoint ID, and the other reading of
+        // the same answer (a signature that really is bad), leave no trace.
+        Log.w(TAG, "sign-in mismatch, answering with the hint: ${e.message}")
+        "this phone was set up with a different sign-in (an organization or a " +
+            "personal account). Sign out and sign in the same way as the first " +
+            "time, or clear this app's data (Settings > Apps > Portal Client > " +
+            "Storage) to start over."
+    } else {
+        null
+    }
 
 /** "relay" or "direct", and the round trip once there is one. */
 private fun routeLine(route: PathStatus?, rttMs: Double?): String? {
@@ -203,9 +234,11 @@ private enum class Attempt {
     Failed,
 
     /**
-     * Not worth another go until a person does something. Only `AuthError`:
-     * no token, or one that expired. Retrying that every few seconds would
-     * spin forever and bury the one message that says what to do.
+     * Not worth another go until a person does something. Two of those: an
+     * `AuthError` -- no token, or one that expired -- and the sign-in mismatch
+     * `signInMismatchHint` recognises, where the key belongs to another
+     * tenant. Retrying either every few seconds would spin forever and bury
+     * the one message that says what to do.
      */
     GiveUp,
 }
@@ -609,8 +642,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             return Attempt.GiveUp
         } catch (e: Exception) {
             statusIsError = true
-            status = "$reason failed: ${e.message}"
-            return Attempt.Failed
+            val hint = signInMismatchHint(e)
+            status = "$reason failed: ${hint ?: e.message}"
+            // Retrying cannot fix a sign-in mismatch, so stop, as for AuthError.
+            return if (hint != null) Attempt.GiveUp else Attempt.Failed
         } finally {
             connecting = false
         }
@@ -1081,7 +1116,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                                 if (kept) "" else " (could not be saved -- this app will ask to pair again next launch)"
                         } catch (e: Exception) {
                             statusIsError = true
-                            status = "Pair failed: ${e.message}"
+                            status = "Pair failed: ${signInMismatchHint(e) ?: e.message}"
                         } finally {
                             busy = false
                         }
