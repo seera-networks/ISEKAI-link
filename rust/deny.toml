@@ -9,29 +9,18 @@
 # **Each entry is a decision with a reason, not a silence.** An advisory listed
 # here has been read and found either unreachable or unfixable from this
 # repository; anything else is a build failure, which is the point.
+#
+# It started at four. Two went when `seera-tower-jwt 0.4.0-p1` brought
+# `jsonwebtoken 12` (`rsa 0.10`) and `p256` moved to 0.14, which is what the
+# first draft of this file wrongly said could not help -- it claimed
+# `elliptic-curve 0.13` and `0.14` both wanted `crypto-bigint 0.5`, and 0.14.3
+# wants 0.7.
 ignore = [
-    # `rsa 0.9` reaches us only through `jsonwebtoken` inside our own
-    # `seera-tower-jwt` fork, and the fix is `rsa 0.10` -- a change in that
-    # fork, not here. The attack needs an attacker who can time our RSA
-    # private-key operations, and this stack performs none: the Endpoint
-    # keypair is ECDSA P-256 (`p256`), and `jsonwebtoken` carries RSA because
-    # it supports the algorithm, not because anything here selects it.
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 arrives with jsonwebtoken; no RSA private key exists in this stack. Fix belongs in seera-tower-jwt." },
-
-    # `crypto-bigint 0.5` comes with the P-256 stack (`elliptic-curve`,
-    # `rfc6979`), which *is* on the signing path, so this one is real: the
-    # advisory is about operations meant to be constant-time that may branch on
-    # secrets depending on compiler and CPU. It cannot be fixed by updating --
-    # `elliptic-curve 0.13`/`0.14` both want `crypto-bigint 0.5`, and 0.7 is
-    # where the fix is. Tracked rather than dismissed; the dependants have to
-    # move first.
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 is what elliptic-curve 0.13/0.14 depend on; no release of theirs takes a fixed one yet." },
-
     # AVX-512 only, and nothing here selects that backend: `curve25519-dalek`
     # picks `simd` (AVX2) or `serial`, and the advisory says both are
-    # unaffected. It arrives through `ed25519-dalek` under the same
-    # `jsonwebtoken`, for an algorithm this stack does not use either.
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only, which is not selected; arrives with jsonwebtoken's ed25519 support." },
+    # unaffected. 5.1.0 is in the tree as well -- this is the copy
+    # `x25519-dalek 2.0.1` still asks for, so it leaves when that does.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only, which is not selected; curve25519-dalek 4.1.3 arrives with x25519-dalek 2.0.1." },
 
     # Unmaintained, not a vulnerability, and a **dev-dependency of
     # `channel-masque` alone** -- so it is in our tests and in nothing we

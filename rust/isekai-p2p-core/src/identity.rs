@@ -1829,7 +1829,7 @@ mod tests {
         let sig_b64 = sign_challenge(&key, "chal-value", &endpoint_id, "2026-07-13T00:00:00Z");
         let der = URL_SAFE_NO_PAD.decode(sig_b64).unwrap();
         let sig = Signature::from_der(&der).unwrap();
-        let public = p256::PublicKey::from_jwk_str(&key.public_jwk().to_string()).unwrap();
+        let public = crate::endpoint::public_from_jwk(&key.public_jwk()).unwrap();
         let vk = p256::ecdsa::VerifyingKey::from(public);
         let msg = signed_message("chal-value", &endpoint_id, "2026-07-13T00:00:00Z");
         assert!(vk.verify(&msg, &sig).is_ok());

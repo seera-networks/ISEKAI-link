@@ -81,7 +81,7 @@ jpeg-encoder = "0.6"
 msquic-async = { version = "0.6.0", path = "../submodules/msquic-async-rs/msquic-async", default-features = false, features = ["tokio", "msquic-seera"] }
 opencv = { version = "0.99", default-features = false, features = ["videoio", "imgproc", "imgcodecs"] }
 # ECDSA P-256 / JWK for the P2P Connect Endpoint keypair, PoP and endpoint id.
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "jwk", "pem", "pkcs8", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "pkcs8", "std"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls"] }
 # Renders the pairing code as a QR for a phone to scan (camera-server UI).
 qrcode = { version = "0.14", default-features = false }
@@ -118,7 +118,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.6.8", features = ["full"] }
-tower-jwt = { package = "seera-tower-jwt", version = "0.3.0-p1" }
+tower-jwt = { package = "seera-tower-jwt", version = "0.4.0-p1" }
 tracing = "0.1.40"
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "time", "tracing-log"] }

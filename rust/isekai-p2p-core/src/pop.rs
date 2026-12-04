@@ -7,7 +7,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand::RngCore;
+use rand_core::Rng as _;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -94,7 +94,7 @@ pub fn sign_request(
 /// A 128-bit random nonce, base64url-encoded (spec §8.0: ≥ 128 bits).
 fn random_nonce() -> String {
     let mut buf = [0u8; 16];
-    rand::thread_rng().fill_bytes(&mut buf);
+    rand_core::UnwrapErr(rand::rng()).fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
@@ -136,7 +136,7 @@ mod tests {
             body,
         );
         let sig = Signature::from_der(&URL_SAFE_NO_PAD.decode(pop.signature).unwrap()).unwrap();
-        let public = p256::PublicKey::from_jwk_str(&key.public_jwk().to_string()).unwrap();
+        let public = crate::endpoint::public_from_jwk(&key.public_jwk()).unwrap();
         let vk = p256::ecdsa::VerifyingKey::from(public);
         assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
     }
