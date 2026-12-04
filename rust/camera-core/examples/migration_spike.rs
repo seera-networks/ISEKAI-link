@@ -189,6 +189,13 @@ async fn role_server(reg: &Arc<Registration>) -> anyhow::Result<String> {
     // may name port 0, which is how a caller says "any free one" -- and the
     // caller then has to learn which, because the client connects to it. This
     // line is where it reads it from.
+    //
+    // **`control=` has to stay ahead of "waiting for the client"**, and that is
+    // not cosmetic: the harness greps for the phrase and then reads the field,
+    // so the field has to be on disk by the time the phrase is. It is, because
+    // `LineWriter` flushes everything before the newline in one write -- but
+    // only while the phrase is last. Swapping them would make a reader that
+    // wins the race see a line without the address.
     println!(
         "server: control={} proxy={} video={} leg={} — waiting for the client",
         control.local_addr()?,
@@ -337,6 +344,13 @@ async fn role_server_prod(reg: &Arc<Registration>) -> anyhow::Result<String> {
     // may name port 0, which is how a caller says "any free one" -- and the
     // caller then has to learn which, because the client connects to it. This
     // line is where it reads it from.
+    //
+    // **`control=` has to stay ahead of "waiting for the client"**, and that is
+    // not cosmetic: the harness greps for the phrase and then reads the field,
+    // so the field has to be on disk by the time the phrase is. It is, because
+    // `LineWriter` flushes everything before the newline in one write -- but
+    // only while the phrase is last. Swapping them would make a reader that
+    // wins the race see a line without the address.
     println!(
         "server-prod: control={} proxy={} video={} leg={} — waiting for the client",
         control.local_addr()?,

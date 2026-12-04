@@ -238,8 +238,15 @@ jobs:
             # second argument is a name for the log files now, not a port.
             env "$@" SPIKE_CONTROL=127.0.0.1:0 \
               cargo run -q -p camera-core --example migration_spike -- server > "$srv" 2>&1 &
+            local server_pid=$!
+            # **Give up as soon as the server is gone, not after a minute.** A
+            # server that cannot bind exits in well under a second, and without
+            # the `kill -0` this loop would wait the whole sixty anyway -- on
+            # each leg of a three-platform matrix, for a case that was over
+            # before the first `sleep`.
             for _ in $(seq 1 60); do
               if grep -q 'waiting for the client' "$srv"; then break; fi
+              if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
               sleep 1
             done
             local control
@@ -251,7 +258,7 @@ jobs:
             # real error sitting further down its own log.
             if [ -z "$control" ]; then
               echo "$label -> FAIL: the server never reported a control address; its log tail:"
-              tail -20 "$srv" || true
+              tail -60 "$srv" || true
               fail=1
               return
             fi
