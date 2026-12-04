@@ -37,7 +37,15 @@ argh = { workspace = true }
 # `masque-h3-server` talks to the proxy's control routes, which live there —
 # including the managed-domain certificate API (`cert`). A dev-dependency, so
 # this stays a leaf crate for anything that links it.
-isekai-link-utils = { workspace = true }
+#
+# **By path, with no version, and that is what makes publishing possible.**
+# `isekai-link-utils` depends on this crate, so naming a version here asks
+# crates.io for a release that cannot exist until this one is out -- a cycle
+# cargo refuses ("failed to select a version for the requirement
+# `isekai-link-utils = ^0.10.5`"). Cargo drops a dev-dependency with no version
+# when it packages, so the published manifest carries nothing of this and the
+# in-tree tests still build against the real crate.
+isekai-link-utils = { path = "../utils" }
 h3-quinn = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }

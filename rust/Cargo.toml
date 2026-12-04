@@ -23,7 +23,7 @@ package.edition = "2021"
 # behind it do not, so it carries its own version rather than inheriting
 # (`docs/p2p_sdk_design.md` §4.3). A release tag moves everything below it; the
 # facade's number moves when its surface does.
-package.version = "0.10.2"
+package.version = "0.10.5"
 
 # **Inherited, because a licence is the repository's and not each crate's.** The
 # file is the one at the top of the tree; a path inherited from here is resolved
@@ -47,14 +47,14 @@ package.license = "MIT"
 package.repository = "https://github.com/seera-networks/ISEKAI-link"
 
 [workspace.dependencies]
-channel-masque = { version = "0.10.2", path = "channel-masque" }
-camera-core = { version = "0.10.2", path = "camera-core" }
-camera-ui = { version = "0.10.2", path = "camera-ui" }
-isekai-link-utils = { version = "0.10.2", path = "utils" }
-isekai-p2p = { version = "0.10.2", path = "isekai-p2p" }
-isekai-p2p-core = { version = "0.10.2", path = "isekai-p2p-core" }
-isekai-privacy = { version = "0.10.2", path = "privacy" }
-portal-core = { version = "0.10.2", path = "portal-core" }
+channel-masque = { version = "0.10.5", path = "channel-masque" }
+camera-core = { version = "0.10.5", path = "camera-core" }
+camera-ui = { version = "0.10.5", path = "camera-ui" }
+isekai-link-utils = { version = "0.10.5", path = "utils" }
+isekai-p2p = { version = "0.10.5", path = "isekai-p2p" }
+isekai-p2p-core = { version = "0.10.5", path = "isekai-p2p-core" }
+isekai-privacy = { version = "0.10.5", path = "privacy" }
+portal-core = { version = "0.10.5", path = "portal-core" }
 
 anyhow = "1"
 argh = "0.1.10"

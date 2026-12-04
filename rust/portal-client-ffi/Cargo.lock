@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "channel-masque"
-version = "0.10.2"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -1364,7 +1364,7 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
 name = "isekai-link-utils"
-version = "0.10.2"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "base64",
@@ -1391,7 +1391,7 @@ dependencies = [
 
 [[package]]
 name = "isekai-p2p"
-version = "0.10.2"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "argh",
@@ -1416,7 +1416,7 @@ dependencies = [
 
 [[package]]
 name = "isekai-p2p-core"
-version = "0.10.2"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "base64",
@@ -1446,7 +1446,7 @@ dependencies = [
 
 [[package]]
 name = "isekai-privacy"
-version = "0.10.2"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "serde",
@@ -1456,7 +1456,7 @@ dependencies = [
 
 [[package]]
 name = "isekai-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "isekai-p2p",
 ]
@@ -1944,7 +1944,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "portal-client-ffi"
-version = "0.10.2"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "isekai-privacy",
@@ -1961,7 +1961,7 @@ dependencies = [
 
 [[package]]
 name = "portal-core"
-version = "0.10.2"
+version = "0.10.5"
 dependencies = [
  "anyhow",
  "bytes",
