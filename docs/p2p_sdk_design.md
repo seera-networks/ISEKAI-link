@@ -3,7 +3,7 @@
 - status: 設計（§9 Q1 の答え）。**判断は 20 すべて決定済み**。
   **§7 の段は 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / 5b / 6a / 6b
   —— すべて実装済み**
-- version: 0.35
+- version: 0.36
 - 対象: `cbc6577`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1600,6 +1600,43 @@ base path の誤り、ルートを持たないプロキシ）も同じ答えに�
 内部にも（`certificate_request`、`bundle`、`dev_cert` —— いずれも rcgen の失敗で、
 外部呼び出し側が 5〜8 ある）。**D15 = B の適用は完結していない** —— 完結したのは
 返信チャネルで、次は `quic` の 3 つと `poll_signaling` / `subscribe` である。
+
+### 3.29 token store からの `Credential` —— 4 段を 1 段にする
+
+`Credential::from_token_store(store, register)` を `isekai-p2p` の
+`Credential::auth0` / `enrollment` の隣に足した。返すのは
+`Result<Credential, TokenStoreError>`。
+
+**根拠は examples にあった。** `echo-server` / `echo-client` /
+`echo-quic-server` / `echo-quic-client` の 4 本はいずれも
+`examples/src/lib.rs` の `sign_in` を共有しており、その中身は
+「ファイルを読む → refresh できる source を作る → 最初のトークンを取る →
+refresh の書き戻し先を指定する」の 4 段だった。利用者が 4 本とも同じものを
+書いていたなら、それは層に属する（§3.26 の持ち上げと同じ判断）。
+
+**4 段は決定 1 つである。** 「この path に保存されたサインインを使う」が決定で、
+残りは手続きである。とりわけ 4 段目の書き戻し先は `store` 自身しか正解が無く、
+`None` を渡すとプロセスが行った refresh が黙って失われる —— Auth0 トークンの
+寿命を超えて走るセッションが、後で痛い形で気づく種類の間違いである。
+collapse する価値があるのはこの性質ゆえで、「短いから」ではない。
+
+**それ以外は決定のまま残した。** URL 2 つ、`protocol`、`key`、`register` は
+呼び手のものである。`P2pConfig` 全体を作るコンストラクタは**置かない** ——
+§3.1 の「`P2pConfig` に `Default` を置かないのは意図的で、どのフィールドも
+決定であり、最短の書き方が勝手に選ぶものであってはならない」に反するからだ。
+README の sign-in は 31 行から 23 行になり、import は 3 つ減った。20 行には
+届かない。届かせるには deployment を選んでやる必要があり、それはアプリが
+自分で選んだと知っているべき唯一のものである。
+
+**`TokenStoreError` は enum ではなく構造体にした。** D15 の読み筋は
+`Outcome` で、`Outcome` には `Reauthenticate`（「新しい資格情報が必要 ——
+サインインし直すか、別のトークンを取る」）がある。ファイルが無い場合も
+Auth0 が refresh token を交換しない場合も、呼び手がすることは同じ
+「サインインを求める」で、違うのは表示する文だけ（`explain` が運ぶ）。
+**arm は呼び手ができることで切る**のであって、失敗の種類で切るのではない
+（§4.1）。`path` を持つのは、出す文がほぼ常に「まずサインインしてください」で、
+その文はどのファイルを見たかを言わないと役に立たないからである。
+
 
 ## 4. 横断的な事項
 

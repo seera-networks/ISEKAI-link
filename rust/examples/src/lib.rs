@@ -7,9 +7,7 @@
 
 use std::path::PathBuf;
 
-use isekai_sdk::{
-    Auth0Config, Auth0TokenSource, Credential, P2pConfig, ReachableListener, RefreshingAuth0Token,
-};
+use isekai_sdk::{Credential, P2pConfig, ReachableListener};
 
 /// What an app reports when it cannot even be built.
 pub type Failed = Box<dyn std::error::Error + Send + Sync>;
@@ -242,30 +240,20 @@ pub async fn sign_in(common: &Common, device_name: &str) -> Result<P2pConfig, Fa
     // already names the path; wrapping it would print it twice, and a
     // `String` error reaches `main` as a quoted `Debug`. What a person
     // running this for the first time needs is the next command.
-    let tokens = match RefreshingAuth0Token::load(&common.auth0_tokens) {
-        Ok(tokens) => tokens,
+    let credential = match Credential::from_token_store(&common.auth0_tokens, common.register).await
+    {
+        Ok(credential) => credential,
         Err(e) => {
             eprintln!("{e}");
-            eprintln!("Run `portal-client --login --organization org_…` first.");
+            eprintln!("Sign in first, or again: `portal-client --login`.");
             std::process::exit(2);
         }
     };
-    let source = RefreshingAuth0Token::new(
-        Auth0Config::default(),
-        tokens,
-        // Written back here, so a refresh this process does is not lost to the
-        // next one.
-        Some(common.auth0_tokens.clone()),
-    );
     Ok(P2pConfig {
         identity_url: common.identity_url.clone(),
         identity_http3: false,
         proxy_url: common.proxy_url.clone(),
-        credential: Credential::auth0(
-            Auth0TokenSource::auth0_token(source.as_ref()).await?,
-            Some(source.clone()),
-            common.register,
-        ),
+        credential,
         protocol: PROTOCOL.to_owned(),
         device_name: Some(device_name.to_owned()),
         token_ttl: None,

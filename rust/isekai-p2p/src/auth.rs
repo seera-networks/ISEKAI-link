@@ -12,10 +12,14 @@
 //! desktop app may have to ask a human. [`Auth0TokenSource`] is that seam.
 
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 
+use isekai_p2p_core::outcome::Outcome;
 use tokio::sync::OnceCell;
+
+use crate::auth0::{Auth0Config, RefreshingAuth0Token};
 
 /// A source of Auth0 access tokens that are valid *now*.
 ///
@@ -155,6 +159,85 @@ impl Credential {
     /// ```
     pub fn enrollment(key: impl Into<String>) -> Self {
         Enrollment::new(key).into()
+    }
+
+    /// The attended credential, out of the token store `portal-client` wrote.
+    ///
+    /// Four steps collapsed into one, because they are one decision -- "use the
+    /// sign-in kept at this path" -- and writing them out invites getting the
+    /// third wrong. Loading the file, building a source that can refresh it,
+    /// fetching the first token, and naming where refreshes are written back:
+    /// that last one is `store` again, and `None` there silently loses every
+    /// refresh the process makes, which a session outliving one Auth0 token
+    /// discovers the hard way.
+    ///
+    /// What it does *not* decide is anything else: the URLs, the protocol, the
+    /// key and `register` stay the caller's, which is why there is no
+    /// constructor here for a whole [`crate::P2pConfig`].
+    ///
+    /// **`register` is read once**, when the Endpoint is created, so passing it
+    /// on every run is harmless -- a second registration of the same key
+    /// answers `409`.
+    ///
+    /// ```no_run
+    /// # use std::path::Path;
+    /// # use isekai_p2p::Credential;
+    /// # async fn example() -> Result<Credential, isekai_p2p::TokenStoreError> {
+    /// Credential::from_token_store(Path::new("portal-client-auth0.json"), true).await
+    /// # }
+    /// ```
+    pub async fn from_token_store(
+        store: &Path,
+        register: bool,
+    ) -> Result<Credential, TokenStoreError> {
+        let tokens = RefreshingAuth0Token::load(store)
+            .map_err(|failed| TokenStoreError::at(store, failed))?;
+        // **The same path back.** A refresh this process performs is written
+        // here, so the next one starts from it rather than from a refresh token
+        // that has already been spent.
+        let source =
+            RefreshingAuth0Token::new(Auth0Config::default(), tokens, Some(store.to_owned()));
+        let token = Auth0TokenSource::auth0_token(source.as_ref())
+            .await
+            .map_err(|failed| TokenStoreError::at(store, failed))?;
+        Ok(Credential::auth0(token, Some(source), register))
+    }
+}
+
+/// Why a token store did not yield a credential.
+///
+/// **One shape, not a pair of them**, because a caller does one thing with
+/// every way this fails: ask for a sign-in. A file that is not there and a
+/// refresh token Auth0 will not exchange differ in the sentence shown, which
+/// `explain` carries, and not in what happens next -- which is what
+/// [`Outcome::Reauthenticate`] names.
+#[derive(Debug, thiserror::Error)]
+#[error("{}: {explain}", path.display())]
+pub struct TokenStoreError {
+    /// The store it read, as the caller named it.
+    ///
+    /// Carried because the message is almost always "sign in first", and that
+    /// sentence is no use without the file it looked in.
+    pub path: PathBuf,
+    /// What failed, with `anyhow`'s causes flattened in -- `{:#}`, since the
+    /// loader and the token source both report with it and only the outermost
+    /// line would survive otherwise.
+    pub explain: String,
+}
+
+impl TokenStoreError {
+    /// What the caller can do about it: sign in again.
+    pub fn outcome(&self) -> Outcome {
+        Outcome::Reauthenticate {
+            explain: self.to_string(),
+        }
+    }
+
+    fn at(path: &Path, failed: anyhow::Error) -> Self {
+        TokenStoreError {
+            path: path.to_owned(),
+            explain: format!("{failed:#}"),
+        }
     }
 }
 

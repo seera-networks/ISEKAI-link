@@ -106,7 +106,9 @@ use isekai_p2p::agent::{MasqueH3Transport, ProxyClient};
 // [`TokenError::outcome`], which is the same `Outcome` vocabulary as the rest.
 // `RelayError` with them: it is what `SessionError::Relay` carries, and a
 // caller that reads the arm without it would be back to matching on words.
-pub use isekai_p2p::{CertificateError, LegRefusal, RelayError, SessionError, TokenError};
+pub use isekai_p2p::{
+    CertificateError, LegRefusal, RelayError, SessionError, TokenError, TokenStoreError,
+};
 // **The session is `isekai-p2p`'s type, not a wrapper** (D9 = A, §3.5 stage 2).
 // Wrapping it would mean keeping a second name in step with it for no gain —
 // what this crate adds is one way in, and the readers a session already has
