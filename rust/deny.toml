@@ -18,8 +18,10 @@
 ignore = [
     # AVX-512 only, and nothing here selects that backend: `curve25519-dalek`
     # picks `simd` (AVX2) or `serial`, and the advisory says both are
-    # unaffected. 5.1.0 is in the tree as well -- this is the copy
-    # `x25519-dalek 2.0.1` still asks for, so it leaves when that does.
+    # unaffected. `x25519-dalek 2.0.1` is what asks for 4.1.3, so the ignore
+    # retires when that dependant moves -- an earlier draft of this comment
+    # said 5.1.0 was x25519-dalek's, which was the `ed25519-dalek` copy that
+    # has since left with `tower-jwt`.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend only, which is not selected; curve25519-dalek 4.1.3 arrives with x25519-dalek 2.0.1." },
 
     # Unmaintained, not a vulnerability, and a **dev-dependency of

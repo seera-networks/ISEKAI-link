@@ -11,6 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::Generate;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use serde_json::Value;
@@ -46,7 +47,7 @@ impl EndpointKey {
     /// Generate a fresh random Endpoint key.
     pub fn generate() -> Self {
         Self {
-            signing: SigningKey::random(&mut rand_core::UnwrapErr(rand::rng())),
+            signing: SigningKey::generate(),
         }
     }
 
@@ -239,7 +240,7 @@ mod tests {
             .map(|i| u8::from_str_radix(&SCALAR[i..i + 2], 16).unwrap())
             .collect();
         let key = EndpointKey {
-            signing: SigningKey::from_bytes(p256::FieldBytes::from_slice(&bytes)).unwrap(),
+            signing: SigningKey::from_slice(&bytes).unwrap(),
         };
 
         let jwk = key.public_jwk();

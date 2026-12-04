@@ -7,7 +7,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use rand_core::Rng as _;
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -94,7 +94,7 @@ pub fn sign_request(
 /// A 128-bit random nonce, base64url-encoded (spec §8.0: ≥ 128 bits).
 fn random_nonce() -> String {
     let mut buf = [0u8; 16];
-    rand_core::UnwrapErr(rand::rng()).fill_bytes(&mut buf);
+    rand::thread_rng().fill_bytes(&mut buf);
     URL_SAFE_NO_PAD.encode(buf)
 }
 
