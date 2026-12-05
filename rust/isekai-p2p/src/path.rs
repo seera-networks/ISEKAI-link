@@ -849,9 +849,15 @@ fn key_exchange_group(raw: u32) -> KeyExchangeGroup {
 /// property of the handshake a deployment can change without this repository
 /// changing at all.
 ///
-/// The rest goes in at `debug`: `cipher_suite` is the IANA number of the suite,
-/// and the three `*_strength` fields are zero on quictls for the same reason as
-/// the group.
+/// `cipher_suite` goes beside it, because the IANA number of the suite is the
+/// other half of "what did this handshake agree to" and quictls does fill it in.
+///
+/// The rest goes in at `debug`, and three of those fields are zero on quictls
+/// and OpenSSL whatever they negotiated: `hash_strength`,
+/// `key_exchange_algorithm` and `key_exchange_strength`. That is not the
+/// group's reason -- `CxPlatMapCipherSuite` leaves them at 0 unconditionally,
+/// where `tls_group` is merely gated on `IS_OPENSSL_3`. `cipher_strength` and
+/// `hash` *are* set there, so they are worth reading.
 fn say_what_tls_negotiated(event: &ConnectionEvent) {
     let ConnectionEvent::TlsHandshakeInfo { info } = event else {
         return;
