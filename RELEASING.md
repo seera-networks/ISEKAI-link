@@ -15,11 +15,24 @@ the manifests still at 0.10.2, and 0.10.5 (#435) fixed that.
 - `rust/isekai-sdk/Cargo.toml`: only when its surface changed. It keeps its own
   `0.1.x` line (`docs/p2p_sdk_design.md` §4.3).
 - Both lockfiles: `rust/Cargo.lock` and `rust/portal-client-ffi/Cargo.lock`.
-  `cargo build --locked` fails on the tag if either is stale.
+  **They are caught in different ways, which matters if either check moves.**
+  The workspace one is built with `--locked` all over CI. The FFI one is not
+  built that way anywhere -- Gradle runs `cargo ndk` without the flag, so a
+  stale lock there is silently rewritten -- and what catches it is a step that
+  exists only for that: `cargo metadata --locked` in
+  `rust/portal-client-ffi`, in `android.yml` (#420) and in
+  `android-portal-release.yml` (#426). It has already fired on a real case.
 - Check: `cargo metadata --locked` passes in `rust/` and in
   `rust/portal-client-ffi/`, and `cargo publish --dry-run -p channel-masque`
-  succeeds. It is the only crate a dry run can cover, because each of the others
-  needs the one before it on crates.io.
+  succeeds. It is the only crate a dry run can cover *at this point*, because
+  each of the others needs the one before it on crates.io at the new version.
+
+  **The `Publishable` workflow (#442) asks the same question of all five** on
+  every push to `main`, and reports exactly that: between the bump landing and
+  step 3 finishing, it says `channel-masque would publish` and skips the rest
+  with "a crate it depends on is not published at this version yet". Four skips
+  there are the release in progress, not a fault. After step 3 it should read
+  `5 would publish, 0 skipped, 0 broken`.
 
 ## 2. Tag
 
@@ -62,6 +75,12 @@ Otherwise publishing asks crates.io for a version that does not exist yet
 - The APK: `sha256sum -c` passes, `apksigner verify --print-certs` shows
   `CN=Seera Networks` with certificate SHA-256 `d5fa8a89…33e6`, and
   `aapt dump badging` shows the tag's `versionName`.
-- crates.io lists the new versions.
+- crates.io lists the new versions, and the `Publishable` run on the publishing
+  commit reads `5 would publish, 0 skipped, 0 broken`.
+- **A new crate works from outside this repository**, which is the one thing
+  none of the above covers: in an empty directory, `cargo add isekai-sdk` and
+  build something that names a type from it. That is what catches a published
+  crate that resolves but cannot be used -- and it is how `0.1.0` and `0.1.1`
+  were each checked.
 
 Then tell the team, with what changed for testers.
