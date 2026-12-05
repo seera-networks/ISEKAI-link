@@ -74,6 +74,35 @@ A dev-dependency on another in-repo crate takes a path and no version.
 Otherwise publishing asks crates.io for a version that does not exist yet
 (#435).
 
+### A `500` from crates.io does not mean it did not publish
+
+0.10.6 hit this. `cargo publish -p channel-masque` packaged, verified,
+compiled, reached `Uploading`, and then:
+
+```
+error: failed to publish channel-masque v0.10.6 to registry at https://crates.io
+Caused by:
+  the remote server responded with an error (status 500 Internal Server Error)
+```
+
+**It had published.** The crate was there a minute later, created once, while
+the `GET /api/v1/crates/channel-masque/0.10.6` straight after the error still
+answered `404` -- the index had not caught up, and reading it that soon says
+nothing. crates.io's read API, its sparse index and its status page were all
+healthy throughout; only the upload's own response failed.
+
+So when `cargo publish` reports a `5xx`:
+
+1. **Wait a minute.** Not seconds.
+2. `curl -o /dev/null -w '%{http_code}' https://crates.io/api/v1/crates/<crate>/<version>` --
+   or just look at the crate's page.
+3. Retry **only** if it is still absent.
+
+A retry cannot double-publish -- a version exists once and crates.io refuses
+the second -- so the risk is not a duplicate. It is reading `404` as "it
+failed", publishing the next crate against a version you believe is missing,
+and spending the time on a release you think is broken.
+
 ## 4. Check the release
 
 - Every workflow started by the tag passed.
