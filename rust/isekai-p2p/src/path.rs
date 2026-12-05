@@ -833,10 +833,14 @@ fn datagram_state(
 enum KeyExchangeGroup {
     /// A group these bindings have a name for.
     Named(&'static str),
-    /// Non-zero, and not one of the names. **A newer msquic than the bindings
-    /// this was built against**, which is a thing that happens on its own
-    /// because the submodule moves -- so the number goes in the log rather
-    /// than being dropped for not being recognised.
+    /// Non-zero, and not one of the names.
+    ///
+    /// **Reached when the list below is stale, not when the bindings are.**
+    /// msquic is built from the submodule and its bindings are generated from
+    /// that same vendored `msquic.h`, so library and constants always move
+    /// together; what lags is `GROUPS`, which is written by hand. So a group
+    /// msquic knows and this list does not shows up here -- with its number,
+    /// rather than being dropped for not being recognised.
     Unnamed(u32),
     /// Zero: the provider did not fill the field in.
     NotReported,
@@ -906,6 +910,20 @@ fn key_exchange_group(raw: u32) -> KeyExchangeGroup {
     }
 }
 
+/// The line itself, which exists so a test can reach it.
+///
+/// **`%` is the whole reason this is a function.** It renders `Display`;
+/// without it `tracing` renders `Debug`, so the field would read
+/// `tls_group=Named("x25519")` and still compile. A test cannot drive
+/// [`say_what_tls_negotiated`] -- `HandshakeInfo` is `#[non_exhaustive]`, so the
+/// event cannot be constructed outside `msquic-async` -- and a test that writes
+/// its own `info!` guards its own copy of the sigil rather than this one, which
+/// is what `the_field_is_written_as_the_name` did until it was checked by
+/// removing the `%` here and watching the suite stay green.
+fn report_handshake(group: KeyExchangeGroup, cipher_suite: u32) {
+    tracing::info!(tls_group = %group, cipher_suite, "TLS handshake done");
+}
+
 /// Report what TLS negotiated, once per connection.
 ///
 /// **`tls_group` is the field worth watching**, because it names the key
@@ -926,13 +944,7 @@ fn say_what_tls_negotiated(event: &ConnectionEvent) {
     let ConnectionEvent::TlsHandshakeInfo { info } = event else {
         return;
     };
-    // `%` so the `Display` above is what lands in the field rather than the
-    // enum's `Debug`.
-    tracing::info!(
-        tls_group = %key_exchange_group(info.tls_group),
-        cipher_suite = info.cipher_suite,
-        "TLS handshake done",
-    );
+    report_handshake(key_exchange_group(info.tls_group), info.cipher_suite);
     tracing::debug!(
         tls_protocol_version = info.tls_protocol_version,
         cipher_algorithm = info.cipher_algorithm,
@@ -1770,7 +1782,9 @@ mod tests {
     ///
     /// `tracing::info!(tls_group = %..)` renders `Display`; drop the `%` and it
     /// renders `Debug`, so the line would read `tls_group=Named("x25519")` and
-    /// still compile. Capturing the output is the only way that shows up.
+    /// still compile. Capturing the output is the only way that shows up -- and
+    /// it has to be *this* line's output, which is why there is a
+    /// [`report_handshake`] to call rather than an `info!` written here.
     #[test]
     fn the_field_is_written_as_the_name() {
         use std::sync::{Arc, Mutex};
@@ -1798,12 +1812,10 @@ mod tests {
             .with_writer(sink.clone())
             .with_ansi(false)
             .finish();
+        // **Through `report_handshake`, not through an `info!` of its own.**
+        // The point is the sigil at the one place that writes this line.
         tracing::subscriber::with_default(subscriber, || {
-            tracing::info!(
-                tls_group = %key_exchange_group(29),
-                cipher_suite = 4866,
-                "TLS handshake done",
-            );
+            report_handshake(key_exchange_group(29), 4866);
         });
         let line = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(line.contains("tls_group=x25519"), "{line}");
