@@ -78,7 +78,7 @@ hyper = { version = "1" , default-features = false}
 # Pure-Rust JPEG encoder for the synthetic_server example, so generating test
 # frames does not drag in OpenCV.
 jpeg-encoder = "0.6"
-msquic-async = { version = "0.6.0", path = "../submodules/msquic-async-rs/msquic-async", default-features = false, features = ["tokio", "msquic-seera"] }
+msquic-async = { version = "0.6.1", path = "../submodules/msquic-async-rs/msquic-async", default-features = false, features = ["tokio", "msquic-seera"] }
 opencv = { version = "0.99", default-features = false, features = ["videoio", "imgproc", "imgcodecs"] }
 # ECDSA P-256 / JWK for the P2P Connect Endpoint keypair, PoP and endpoint id.
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pem", "pkcs8", "std"] }
