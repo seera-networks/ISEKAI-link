@@ -45,7 +45,14 @@ git push origin vX.Y.Z
 
 The Android APK takes its version from the tag (`-PportalVersion`), so it is
 right even when the manifests are not. That is why the mismatch above went
-unnoticed.
+unnoticed -- and the **`Tag version`** workflow is what notices it now: it
+compares the tag against `rust/Cargo.toml` and
+`rust/portal-client-ffi/Cargo.toml` and fails if either disagrees.
+`rust/isekai-sdk/Cargo.toml` is deliberately not compared, since it keeps its
+own line.
+
+It reports rather than blocks -- the workflows a tag starts run in parallel, so
+a red check beside the tag is what this is. Look at it before step 3.
 
 ## 3. Publish the crates
 
