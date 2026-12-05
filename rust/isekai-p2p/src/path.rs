@@ -818,6 +818,67 @@ fn datagram_state(
     })
 }
 
+/// What a `tls_group` value from msquic means.
+///
+/// **Zero is "not reported", not "none negotiated"**, and the difference is the
+/// whole reason this is a type. msquic fills the field from the TLS provider:
+/// Schannel does, and quictls only when built against OpenSSL 3
+/// (`tls_quictls.c`, under `IS_OPENSSL_3`), so on the builds this repository
+/// makes for Linux and macOS it is usually absent. A line reading
+/// `tls_group=0` would be read as a group by anyone who saw it.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyExchangeGroup {
+    /// The provider named a group: the value of `QUIC_TLS_GROUP`.
+    Named(u32),
+    /// The provider left the field at zero.
+    NotReported,
+}
+
+/// Read `QUIC_TLS_GROUP` as one or the other.
+fn key_exchange_group(raw: u32) -> KeyExchangeGroup {
+    match raw {
+        0 => KeyExchangeGroup::NotReported,
+        group => KeyExchangeGroup::Named(group),
+    }
+}
+
+/// Report what TLS negotiated, once per connection.
+///
+/// **`tls_group` is the field worth watching**, because it names the key
+/// exchange group -- where a post-quantum hybrid would show up, and the one
+/// property of the handshake a deployment can change without this repository
+/// changing at all.
+///
+/// The rest goes in at `debug`: `cipher_suite` is the IANA number of the suite,
+/// and the three `*_strength` fields are zero on quictls for the same reason as
+/// the group.
+fn say_what_tls_negotiated(event: &ConnectionEvent) {
+    let ConnectionEvent::TlsHandshakeInfo { info } = event else {
+        return;
+    };
+    match key_exchange_group(info.tls_group) {
+        KeyExchangeGroup::Named(tls_group) => tracing::info!(
+            tls_group,
+            cipher_suite = info.cipher_suite,
+            "TLS handshake done",
+        ),
+        KeyExchangeGroup::NotReported => tracing::info!(
+            cipher_suite = info.cipher_suite,
+            "TLS handshake done; this provider does not report the key exchange group",
+        ),
+    }
+    tracing::debug!(
+        tls_protocol_version = info.tls_protocol_version,
+        cipher_algorithm = info.cipher_algorithm,
+        cipher_strength = info.cipher_strength,
+        hash = info.hash,
+        hash_strength = info.hash_strength,
+        key_exchange_algorithm = info.key_exchange_algorithm,
+        key_exchange_strength = info.key_exchange_strength,
+        "the rest of what TLS reported",
+    );
+}
+
 /// Watch `conn`'s paths and keep it on the best one, until the connection ends.
 ///
 /// **Returns when the connection is no longer usable**, which is what makes this
@@ -1058,6 +1119,7 @@ pub async fn keep_on_the_best_path(
             // function's other job to report.
             return;
         };
+        say_what_tls_negotiated(&event);
         // **Decide, then act.** What each event means is `step`'s, which a
         // test can reach; what to do about it needs the connection, which is
         // why it is still here.
@@ -1580,6 +1642,7 @@ async fn stay_on_the_relay(
             event = std::future::poll_fn(|cx| conn.poll_event(cx)) => event,
         };
         let Ok(event) = event else { return };
+        say_what_tls_negotiated(&event);
         if let ConnectionEvent::PathAdded { path_id, .. } = event {
             if hold_as_backup(path_id) {
                 if let Err(e) = conn.set_path_status(path_id, false) {
@@ -1597,6 +1660,18 @@ async fn stay_on_the_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Zero is not a group.** msquic leaves `tls_group` at 0 where the TLS
+    /// provider does not fill it in -- which is most of this repository's own
+    /// builds -- and a line saying `tls_group=0` would be read as one.
+    #[test]
+    fn a_zero_group_is_not_reported_rather_than_named() {
+        assert_eq!(key_exchange_group(0), KeyExchangeGroup::NotReported);
+        // 29 is `secp256r1` and 4588 an ML-KEM hybrid: both are just numbers
+        // here, and the point is that anything non-zero is passed through.
+        assert_eq!(key_exchange_group(29), KeyExchangeGroup::Named(29));
+        assert_eq!(key_exchange_group(4588), KeyExchangeGroup::Named(4588));
+    }
 
     fn at(base: tokio::time::Instant, secs: u64) -> tokio::time::Instant {
         base + Duration::from_secs(secs)
