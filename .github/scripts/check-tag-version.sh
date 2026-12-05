@@ -40,12 +40,45 @@ read_version() {
 failed=0
 for manifest in rust/Cargo.toml rust/portal-client-ffi/Cargo.toml; do
     got=$(read_version "$manifest")
-    if [ "$got" = "$want" ]; then
+    if [ -z "$got" ]; then
+        # **Not the same thing as a wrong version**, and saying so matters: if
+        # `portal-client-ffi` ever joins the parent workspace and takes
+        # `version.workspace = true`, like every other member already has, its
+        # version becomes correct by inheritance while this grep finds nothing.
+        # Blaming a missing bump then would point at the wrong thing entirely.
+        echo "::error file=$manifest::$manifest has no literal version line for this check to read. If it now inherits one, this script needs to know that."
+        failed=1
+    elif [ "$got" = "$want" ]; then
         echo "::notice::$manifest is $got, which is $tag"
     else
         echo "::error file=$manifest::$manifest says $got, but the tag is $tag ($want). RELEASING.md step 1 is the bump this is missing."
         failed=1
     fi
 done
+
+# **The eight pins under `[workspace.dependencies]`, which step 1 also bumps.**
+# Without this the check passes a release that moved `package.version` and left
+# the pins behind -- and that publishes, because a stale `^0.10.5` still
+# matches 0.10.6. It is only silent while the bump stays inside one minor: the
+# first 0.10 -> 0.11 would publish `isekai-p2p 0.11.0` asking for
+# `channel-masque ^0.10.5`, which resolves to the old line, and the crate would
+# be built against a transport it never saw.
+#
+# The entries are this repository's own crates: a `path` that is not under
+# `submodules/`. The three forks are pinned by path too -- `msquic-async`,
+# `h3-util`, `axum-h3` -- and their versions are upstream's, with no reason to
+# be the tag's. Matching on the path rather than on a list of names is what
+# keeps a sixth crate from being missed when somebody adds one.
+while IFS= read -r line; do
+    name=${line%% *}
+    pin=$(printf '%s' "$line" | sed -E 's/.*version = "([^"]+)".*/\1/')
+    if [ "$pin" = "$want" ]; then
+        echo "::notice::[workspace.dependencies] $name is pinned at $pin"
+    else
+        echo "::error file=rust/Cargo.toml::[workspace.dependencies] $name is pinned at $pin, but the tag is $tag ($want). RELEASING.md step 1 bumps these with package.version."
+        failed=1
+    fi
+done < <(grep -E '^[a-z0-9-]+ = \{ version = "[^"]+", path = "' rust/Cargo.toml |
+    grep -v 'path = "\.\./submodules/')
 
 exit $failed

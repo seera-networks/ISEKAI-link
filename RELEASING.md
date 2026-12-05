@@ -2,9 +2,10 @@
 
 One tag `vX.Y.Z` releases everything: the GitHub release with the desktop
 apps and the signed Android APK, and the crates on crates.io. Only the GitHub
-part runs by itself. **The crates are published by hand**, and the tag does not
-check that the manifests carry its version: v0.10.3 and v0.10.4 went out with
-the manifests still at 0.10.2, and 0.10.5 (#435) fixed that.
+part runs by itself. **The crates are published by hand**, and until #445 the
+tag did not check that the manifests carried its version: v0.10.3 and v0.10.4
+went out with the manifests still at 0.10.2, and 0.10.5 (#435) caught up. The
+`Tag version` workflow now says so when it happens -- step 2 has the detail.
 
 ## 1. Bump the version (a PR, merged before tagging)
 

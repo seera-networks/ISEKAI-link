@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: A tag to check, for trying this without pushing one
+        description: An existing tag to check out and check, for trying this without pushing one
         required: true
 
 permissions:
@@ -34,6 +34,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # **The tag's own tree, not whatever was dispatched from.** Handing the
+      # script a tag while reading another ref's manifests makes it say
+      # something factual-sounding about a tree it never opened: dispatching
+      # `v0.10.4` would read `main` and report the bump as missing from a tag
+      # nobody looked at. On a tag push the two are the same ref anyway.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
       - name: Check
         run: .github/scripts/check-tag-version.sh "${{ inputs.tag || github.ref_name }}"
