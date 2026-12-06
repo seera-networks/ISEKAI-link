@@ -64,6 +64,13 @@
 # anything is broken *beyond* what the next release already fixes.
 set -uo pipefail
 
+# **Colour off, because this script reads its own output.** On a runner cargo
+# writes `\e[1m\e[91merror[E0433]\e[0m: …`, so a pattern anchored on `error`
+# matches nothing -- which is how the first version of the sibling check passed
+# locally, where the output goes to a file uncoloured, and classified every
+# sibling failure as broken in CI.
+export CARGO_TERM_COLOR=never
+
 cd "$(dirname "$0")/../../rust" || exit 1
 
 # Bottom-up, the order they are published in: a skip early on explains the
@@ -82,7 +89,9 @@ blames_a_sibling() {
     local log=$1 publishing=${2//-/_}
     while IFS= read -r name; do
         [ "$name" = "$publishing" ] && continue
-        grep -E '^error(\[E[0-9]+\])?:' "$log" | grep -q "\b$name\b" && return 0
+        # `error[E…]` anywhere on the line rather than at its start: belt and
+        # braces against anything else that might prefix it later.
+        grep -E 'error(\[E[0-9]+\])?:' "$log" | grep -q "\b$name\b" && return 0
     done <<<"$siblings"
     return 1
 }
@@ -100,7 +109,7 @@ for crate in "${crates[@]}"; do
         # A sibling's published copy is older than this tree. Step 3 publishes
         # it first, so the next release is the fix.
         echo "::notice::$crate skipped: it uses something newer than a sibling's published version; the next release publishes that one first"
-        sed -n 's/^\(error\[E[0-9]*\]: .*\)/    \1/p' "$log" | head -3
+        grep -oE 'error\[E[0-9]+\]: .*' "$log" | sed 's/^/    /' | head -3
         skipped=$((skipped + 1))
     else
         echo "::error::$crate would NOT publish"
