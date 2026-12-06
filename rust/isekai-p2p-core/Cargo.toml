@@ -71,3 +71,7 @@ tokio-util = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum = { workspace = true, features = ["json", "tokio", "http1"] }
+# **For one test, and that test is the point.** `handshake`'s line is written
+# with `%` so `Display` renders; without the `%` it would render `Debug` and
+# still compile, and the only way that shows up is to capture what was written.
+tracing-subscriber = { workspace = true }

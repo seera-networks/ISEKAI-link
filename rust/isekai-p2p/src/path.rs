@@ -818,144 +818,13 @@ fn datagram_state(
     })
 }
 
-/// What a `tls_group` value from msquic means.
+/// What this module's connection is called in a handshake line.
 ///
-/// **Zero is "not reported", not "none negotiated"**, and the difference is
-/// most of why this is a type. msquic fills the field from the TLS provider:
-/// Schannel does, and quictls only when built against OpenSSL 3
-/// (`tls_quictls.c`, under `IS_OPENSSL_3`), so on the builds this repository
-/// makes for Linux and macOS it is usually absent -- measured as 0 there. A
-/// line reading `tls_group=0` would be read as a group by anyone who saw it.
-///
-/// The rest of why is that the number alone says nothing: 4588 is
-/// `X25519MLKEM768`, and nobody reading a log should have to know that.
-#[derive(Debug, PartialEq, Eq)]
-enum KeyExchangeGroup {
-    /// A group these bindings have a name for.
-    Named(&'static str),
-    /// Non-zero, and not one of the names.
-    ///
-    /// **Reached when the list below is stale, not when the bindings are.**
-    /// msquic is built from the submodule and its bindings are generated from
-    /// that same vendored `msquic.h`, so library and constants always move
-    /// together; what lags is `GROUPS`, which is written by hand. So a group
-    /// msquic knows and this list does not shows up here -- with its number,
-    /// rather than being dropped for not being recognised.
-    Unnamed(u32),
-    /// Zero: the provider did not fill the field in.
-    NotReported,
-}
-
-impl std::fmt::Display for KeyExchangeGroup {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            KeyExchangeGroup::Named(name) => f.write_str(name),
-            // Said as a number *and* as "unnamed", so it is not mistaken for a
-            // name this build happens to spell oddly. One word with no space,
-            // like the other two: a `tracing` field whose value contains a
-            // space reads as though the field ended at it.
-            KeyExchangeGroup::Unnamed(raw) => write!(f, "unnamed({raw})"),
-            KeyExchangeGroup::NotReported => f.write_str("unreported"),
-        }
-    }
-}
-
-/// Read `QUIC_TLS_GROUP` as a name where there is one.
-///
-/// **Compared against `msquic::ffi`'s constants rather than literals**, which
-/// is what `HandshakeInfo`'s own documentation asks for: bindgen's integer type
-/// for a C enum is not the same on every platform, so the constants are widened
-/// to `u32` here. The values agree across the Linux and Windows bindings today;
-/// taking them from the FFI is what keeps that from being an assumption.
-fn key_exchange_group(raw: u32) -> KeyExchangeGroup {
-    use msquic::ffi as q;
-
-    // The names msquic gives, in its own order.
-    const GROUPS: &[(u32, &str)] = &[
-        (
-            q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_SECP256R1 as u32,
-            "secp256r1",
-        ),
-        (
-            q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_SECP384R1 as u32,
-            "secp384r1",
-        ),
-        (q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_X25519 as u32, "x25519"),
-        (q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_MLKEM512 as u32, "mlkem512"),
-        (q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_MLKEM768 as u32, "mlkem768"),
-        (
-            q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_MLKEM1024 as u32,
-            "mlkem1024",
-        ),
-        (
-            q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_SECP256R1MLKEM768 as u32,
-            "secp256r1mlkem768",
-        ),
-        (
-            q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_X25519MLKEM768 as u32,
-            "x25519mlkem768",
-        ),
-        (
-            q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_SECP384R1MLKEM1024 as u32,
-            "secp384r1mlkem1024",
-        ),
-    ];
-
-    if raw == q::QUIC_TLS_GROUP_QUIC_TLS_GROUP_UNKNOWN as u32 {
-        return KeyExchangeGroup::NotReported;
-    }
-    match GROUPS.iter().find(|(value, _)| *value == raw) {
-        Some((_, name)) => KeyExchangeGroup::Named(name),
-        None => KeyExchangeGroup::Unnamed(raw),
-    }
-}
-
-/// The line itself, which exists so a test can reach it.
-///
-/// **`%` is the whole reason this is a function.** It renders `Display`;
-/// without it `tracing` renders `Debug`, so the field would read
-/// `tls_group=Named("x25519")` and still compile. A test cannot drive
-/// [`say_what_tls_negotiated`] -- `HandshakeInfo` is `#[non_exhaustive]`, so the
-/// event cannot be constructed outside `msquic-async` -- and a test that writes
-/// its own `info!` guards its own copy of the sigil rather than this one, which
-/// is what `the_field_is_written_as_the_name` did until it was checked by
-/// removing the `%` here and watching the suite stay green.
-fn report_handshake(group: KeyExchangeGroup, cipher_suite: u32) {
-    tracing::info!(tls_group = %group, cipher_suite, "TLS handshake done");
-}
-
-/// Report what TLS negotiated, once per connection.
-///
-/// **`tls_group` is the field worth watching**, because it names the key
-/// exchange group -- where a post-quantum hybrid would show up, and the one
-/// property of the handshake a deployment can change without this repository
-/// changing at all.
-///
-/// `cipher_suite` goes beside it, because the IANA number of the suite is the
-/// other half of "what did this handshake agree to" and quictls does fill it in.
-///
-/// The rest goes in at `debug`, and three of those fields are zero on quictls
-/// and OpenSSL whatever they negotiated: `hash_strength`,
-/// `key_exchange_algorithm` and `key_exchange_strength`. That is not the
-/// group's reason -- `CxPlatMapCipherSuite` leaves them at 0 unconditionally,
-/// where `tls_group` is merely gated on `IS_OPENSSL_3`. `cipher_strength` and
-/// `hash` *are* set there, so they are worth reading.
-fn say_what_tls_negotiated(event: &ConnectionEvent) {
-    let ConnectionEvent::TlsHandshakeInfo { info } = event else {
-        return;
-    };
-    report_handshake(key_exchange_group(info.tls_group), info.cipher_suite);
-    tracing::debug!(
-        tls_protocol_version = info.tls_protocol_version,
-        cipher_algorithm = info.cipher_algorithm,
-        cipher_strength = info.cipher_strength,
-        hash = info.hash,
-        hash_strength = info.hash_strength,
-        key_exchange_algorithm = info.key_exchange_algorithm,
-        key_exchange_strength = info.key_exchange_strength,
-        "the rest of what TLS reported",
-    );
-}
+/// The inner one: the application's own QUIC, which runs inside the MASQUE
+/// tunnel `isekai_p2p_core::observed` reports on. Three loops report handshakes
+/// and each says which it was, because a reader who sees one line takes it for
+/// all of them otherwise.
+const WHOSE_QUIC: &str = "inner quic";
 
 /// Watch `conn`'s paths and keep it on the best one, until the connection ends.
 ///
@@ -1197,7 +1066,7 @@ pub async fn keep_on_the_best_path(
             // function's other job to report.
             return;
         };
-        say_what_tls_negotiated(&event);
+        isekai_p2p_core::handshake::say_what_tls_negotiated(WHOSE_QUIC, &event);
         // **Decide, then act.** What each event means is `step`'s, which a
         // test can reach; what to do about it needs the connection, which is
         // why it is still here.
@@ -1720,7 +1589,7 @@ async fn stay_on_the_relay(
             event = std::future::poll_fn(|cx| conn.poll_event(cx)) => event,
         };
         let Ok(event) = event else { return };
-        say_what_tls_negotiated(&event);
+        isekai_p2p_core::handshake::say_what_tls_negotiated(WHOSE_QUIC, &event);
         if let ConnectionEvent::PathAdded { path_id, .. } = event {
             if hold_as_backup(path_id) {
                 if let Err(e) = conn.set_path_status(path_id, false) {
@@ -1738,102 +1607,6 @@ async fn stay_on_the_relay(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// **Zero is not a group.** msquic leaves `tls_group` at 0 where the TLS
-    /// provider does not fill it in -- which is most of this repository's own
-    /// builds, measured -- and a line saying `tls_group=0` would be read as one.
-    #[test]
-    fn a_zero_group_is_not_reported_rather_than_named() {
-        assert_eq!(key_exchange_group(0), KeyExchangeGroup::NotReported);
-        assert_eq!(key_exchange_group(0).to_string(), "unreported");
-    }
-
-    /// The numbers that have names, and the ones that do not.
-    ///
-    /// **The values are asserted as literals on purpose.** They come from
-    /// `msquic::ffi` in the code, which is what keeps the mapping right across
-    /// platforms; naming them again here is what would catch the mapping being
-    /// wired to the wrong constant -- a `secp384r1` reported as `x25519` is
-    /// worse than a number.
-    #[test]
-    fn the_groups_msquic_names_are_named() {
-        for (raw, name) in [
-            (23, "secp256r1"),
-            (24, "secp384r1"),
-            (29, "x25519"),
-            (512, "mlkem512"),
-            (513, "mlkem768"),
-            (514, "mlkem1024"),
-            (4587, "secp256r1mlkem768"),
-            (4588, "x25519mlkem768"),
-            (4589, "secp384r1mlkem1024"),
-        ] {
-            assert_eq!(
-                key_exchange_group(raw),
-                KeyExchangeGroup::Named(name),
-                "{raw}"
-            );
-            assert_eq!(key_exchange_group(raw).to_string(), name);
-        }
-    }
-
-    /// **The field as it is actually written**, which is the one thing the
-    /// assertions above cannot see.
-    ///
-    /// `tracing::info!(tls_group = %..)` renders `Display`; drop the `%` and it
-    /// renders `Debug`, so the line would read `tls_group=Named("x25519")` and
-    /// still compile. Capturing the output is the only way that shows up -- and
-    /// it has to be *this* line's output, which is why there is a
-    /// [`report_handshake`] to call rather than an `info!` written here.
-    #[test]
-    fn the_field_is_written_as_the_name() {
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct Captured(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
-            type Writer = Self;
-            fn make_writer(&'a self) -> Self::Writer {
-                self.clone()
-            }
-        }
-
-        let sink = Captured::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(sink.clone())
-            .with_ansi(false)
-            .finish();
-        // **Through `report_handshake`, not through an `info!` of its own.**
-        // The point is the sigil at the one place that writes this line.
-        tracing::subscriber::with_default(subscriber, || {
-            report_handshake(key_exchange_group(29), 4866);
-        });
-        let line = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
-        assert!(line.contains("tls_group=x25519"), "{line}");
-        assert!(
-            !line.contains("Named"),
-            "rendered Debug rather than Display: {line}"
-        );
-    }
-
-    /// A group a newer msquic reports and these bindings have no name for.
-    ///
-    /// The submodule moves on its own, so this is reachable without anybody
-    /// here deciding to make it so: the number has to survive.
-    #[test]
-    fn an_unnamed_group_keeps_its_number() {
-        assert_eq!(key_exchange_group(31), KeyExchangeGroup::Unnamed(31));
-        assert_eq!(key_exchange_group(31).to_string(), "unnamed(31)");
-    }
 
     fn at(base: tokio::time::Instant, secs: u64) -> tokio::time::Instant {
         base + Duration::from_secs(secs)
