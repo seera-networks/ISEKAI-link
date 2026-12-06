@@ -402,7 +402,7 @@ async fn watch_connection(
                 // reported too, by `isekai_p2p::path`, but it runs inside the
                 // tunnel this leg is: what a middlebox or a policy sees is
                 // this one.
-                crate::handshake::say_what_tls_negotiated("relay leg", &event);
+                crate::handshake::say_what_tls_negotiated("relay leg", &conn, &event);
                 match event {
                     ConnectionEvent::NotifyObservedAddress { local_address, observed_address } => {
                         tracing::info!(

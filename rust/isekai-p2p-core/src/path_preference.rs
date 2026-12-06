@@ -502,7 +502,7 @@ async fn hold(
                 // `kind` is "control plane" for the proxy's routes and for
                 // Identity when `identity_http3` is set -- the connections that
                 // carry what authorises everything else.
-                crate::handshake::say_what_tls_negotiated(kind, &event);
+                crate::handshake::say_what_tls_negotiated(kind, conn, &event);
                 tracing::trace!(kind, "connection event: {event:?}");
             }
             Err(e) => {

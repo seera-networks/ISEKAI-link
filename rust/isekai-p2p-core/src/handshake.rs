@@ -1,5 +1,5 @@
-//! What TLS negotiated, for every connection this Endpoint makes (feature
-//! `msquic`).
+//! What TLS negotiated, for the connections whose events somebody polls
+//! (feature `msquic`).
 //!
 //! **Three connections, and the two outer ones matter more.** The inner QUIC
 //! carries the application's own traffic and is the one a reader meets first,
@@ -15,12 +15,27 @@
 //! | the control plane -- the proxy's routes, and Identity when `identity_http3` | [`crate::path_preference`] |
 //! | the inner QUIC | `isekai_p2p::path` |
 //!
-//! **Identity over TCP is not here**, and cannot be: with `identity_http3`
-//! false -- the default every binary in this repository ships -- it is reached
-//! through `HttpsTransport` on h1/h2, which is rustls rather than msquic and
-//! raises no `ConnectionEvent` at all.
+//! **Two connections are not here**, and the absence of a line is not the
+//! absence of a connection:
+//!
+//! - **Identity over TCP.** With `identity_http3` false -- the default every
+//!   binary in this repository ships -- it is reached through `HttpsTransport`
+//!   on h1/h2, which is rustls rather than msquic and raises no
+//!   `ConnectionEvent` at all. Reporting it means asking rustls instead.
+//! - **The address-family measuring connection**
+//!   (`MasqueH3Transport::connect_unconnected`, one per relay in a selection
+//!   round). It takes the other arm of `transport`'s `match measuring`, so it
+//!   never reaches `path_preference`, and the only thing that reads its events
+//!   is `landing()` -- which wants the connection's first path and nothing
+//!   else. It exists for one request and is gone, which is why it was left
+//!   alone rather than given a line.
+//!
+//! What `whose` is on each line is a label the caller chose, and the addresses
+//! beside it are read from the connection -- because one label covers more
+//! than one connection: every `MasqueH3Transport::connect` is "control plane",
+//! which is Identity, the proxy, relay lease renewal and one probe per relay.
 
-use h3_util::msquic_async::h3_msquic_async::msquic_async::ConnectionEvent;
+use h3_util::msquic_async::h3_msquic_async::msquic_async::{Connection, ConnectionEvent};
 
 /// What a `tls_group` value from msquic means.
 ///
@@ -124,8 +139,45 @@ fn key_exchange_group(raw: u32) -> KeyExchangeGroup {
 /// its own `info!` guards its own copy of the sigil rather than this one, which
 /// is what `the_field_is_written_as_the_name` did until it was checked by
 /// removing the `%` here and watching the suite stay green.
-fn report_handshake(whose: &str, group: KeyExchangeGroup, cipher_suite: u32) {
-    tracing::info!(whose, tls_group = %group, cipher_suite, "TLS handshake done");
+fn report_handshake(
+    whose: &str,
+    addresses: &Addresses,
+    group: KeyExchangeGroup,
+    cipher_suite: u32,
+) {
+    tracing::info!(
+        whose,
+        local = %addresses.local,
+        peer = %addresses.peer,
+        tls_group = %group,
+        cipher_suite,
+        "TLS handshake done",
+    );
+}
+
+/// The two ends of a connection, as far as they can be read.
+///
+/// **A connection that cannot say where it is still gets a line.** Both calls
+/// can fail -- the connection may be shutting down by the time this runs -- and
+/// losing the handshake report over a missing address would be the wrong trade:
+/// the group is the thing being reported, and `?` is a readable stand-in for an
+/// address nobody can supply.
+struct Addresses {
+    local: String,
+    peer: String,
+}
+
+impl Addresses {
+    fn of(conn: &Connection) -> Self {
+        let show = |addr: Result<std::net::SocketAddr, _>| {
+            addr.map(|a| a.to_string())
+                .unwrap_or_else(|_| "?".to_owned())
+        };
+        Addresses {
+            local: show(conn.get_local_addr()),
+            peer: show(conn.get_remote_addr()),
+        }
+    }
 }
 
 /// Report what TLS negotiated, once per connection.
@@ -149,11 +201,22 @@ fn report_handshake(whose: &str, group: KeyExchangeGroup, cipher_suite: u32) {
 /// group's reason -- `CxPlatMapCipherSuite` leaves them at 0 unconditionally,
 /// where `tls_group` is merely gated on `IS_OPENSSL_3`. `cipher_strength` and
 /// `hash` *are* set there, so they are worth reading.
-pub fn say_what_tls_negotiated(whose: &str, event: &ConnectionEvent) {
+pub fn say_what_tls_negotiated(whose: &str, conn: &Connection, event: &ConnectionEvent) {
     let ConnectionEvent::TlsHandshakeInfo { info } = event else {
         return;
     };
-    report_handshake(whose, key_exchange_group(info.tls_group), info.cipher_suite);
+    // **`whose` alone is not enough to tell two of these apart.** One label
+    // covers every `MasqueH3Transport::connect` -- Identity, the proxy, relay
+    // lease renewal, and one probe per relay in a selection round, which is a
+    // handful of these lines at once with nothing to separate them. And a
+    // listener serving several peers runs a leg watcher each. The addresses are
+    // what says which connection this was, and the connection has them.
+    report_handshake(
+        whose,
+        &Addresses::of(conn),
+        key_exchange_group(info.tls_group),
+        info.cipher_suite,
+    );
     tracing::debug!(
         whose,
         tls_protocol_version = info.tls_protocol_version,
@@ -247,13 +310,22 @@ mod tests {
         // **Through `report_handshake`, not through an `info!` of its own.**
         // The point is the sigil at the one place that writes this line.
         tracing::subscriber::with_default(subscriber, || {
-            report_handshake("relay leg", key_exchange_group(29), 4866);
+            let addresses = Addresses {
+                local: "127.0.0.1:50001".to_owned(),
+                peer: "203.0.113.7:6443".to_owned(),
+            };
+            report_handshake("relay leg", &addresses, key_exchange_group(29), 4866);
         });
         let line = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
         assert!(line.contains("tls_group=x25519"), "{line}");
         // **And which connection it was.** Three loops write this line; one
         // that does not say whose handshake it reports gets read as all of them.
         assert!(line.contains("relay leg"), "no label: {line}");
+        // **And which connection of that kind.** One label covers Identity,
+        // the proxy, lease renewal and a probe per relay, so the addresses are
+        // what tell two of those lines apart.
+        assert!(line.contains("peer=203.0.113.7:6443"), "no peer: {line}");
+        assert!(line.contains("local=127.0.0.1:50001"), "no local: {line}");
         assert!(
             !line.contains("Named"),
             "rendered Debug rather than Display: {line}"
