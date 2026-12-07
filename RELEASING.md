@@ -112,6 +112,12 @@ and spending the time on a release you think is broken.
 - The APK: `sha256sum -c` passes, `apksigner verify --print-certs` shows
   `CN=Seera Networks` with certificate SHA-256 `d5fa8a89…33e6`, and
   `aapt dump badging` shows the tag's `versionName`.
+- The macOS zips: unzipped on a Mac, `codesign -dv --verbose=2 bin/portal-server`
+  (and `bin/camera-server`) shows `Authority=Developer ID Application: …` and
+  `flags=0x10000(runtime)`, and `spctl --assess --type execute -v` answers
+  `accepted, source=Notarized Developer ID`. `scripts/sign-macos.sh` does both
+  in CI and needs the five `MACOS_SIGNING_*` / `APPLE_NOTARY_*` secrets; without
+  them the tag's macOS jobs fail rather than ship unsigned.
 - crates.io lists the new versions, and the `Publishable` run on the publishing
   commit reads `5 would publish, 0 skipped, 0 broken`.
 - **A new crate works from outside this repository**, which is the one thing

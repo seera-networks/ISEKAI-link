@@ -37,6 +37,9 @@ on:
       # watched `scripts/`, so editing the bundler ran no bundle at all and the
       # first exercise of it was a release.
       - 'scripts/**'
+      # `packaging/` too: the bundler ships the systemd units from it and the
+      # signer reads the entitlements there.
+      - 'packaging/**'
       # **The composite actions these steps call.** Both of them decide what a
       # job actually does -- `submodules` what gets fetched, `rust-cache` what
       # gets restored -- and neither was watched, so a change to either would
@@ -56,6 +59,9 @@ on:
       # watched `scripts/`, so editing the bundler ran no bundle at all and the
       # first exercise of it was a release.
       - 'scripts/**'
+      # `packaging/` too: the bundler ships the systemd units from it and the
+      # signer reads the entitlements there.
+      - 'packaging/**'
       # **The composite actions these steps call.** Both of them decide what a
       # job actually does -- `submodules` what gets fetched, `rust-cache` what
       # gets restored -- and neither was watched, so a change to either would
@@ -385,6 +391,21 @@ jobs:
       - name: Bundle with the libraries (Linux, macOS)
         if: runner.os != 'Windows'
         run: scripts/bundle-apps.sh rust/target/release dist camera-apps-${{ matrix.os }} camera-server camera-client
+
+      # Developer ID and notarization, so a download runs without Gatekeeper
+      # refusing it. The why, and what happens without the secrets, is in the
+      # script. Before archiving, because the archive has to hold the signed
+      # files. Only for a tag or a manual run: a push to main is not handed to
+      # anybody, and notarizing every one would add minutes for nothing.
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS' && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
+        env:
+          MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: scripts/sign-macos.sh dist/camera-apps-${{ matrix.os }}
 
       # Windows resolves a DLL from the directory the executable is in before
       # anywhere else, so beside the binaries is all this needs — no launcher

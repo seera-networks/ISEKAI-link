@@ -505,6 +505,20 @@ jobs:
         if: runner.os != 'Windows'
         run: scripts/bundle-apps.sh rust/target/release dist portal-${{ matrix.os }} portal-server portal-client
 
+      # Developer ID and notarization, so a download runs without Gatekeeper
+      # refusing it. The why, and what happens without the secrets, is in the
+      # script. Before archiving, because the archive has to hold the signed
+      # files.
+      - name: Sign and notarize (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_SIGNING_CERT_P12: ${{ secrets.MACOS_SIGNING_CERT_P12 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          APPLE_NOTARY_KEY_P8: ${{ secrets.APPLE_NOTARY_KEY_P8 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: scripts/sign-macos.sh dist/portal-${{ matrix.os }}
+
       - name: Bundle with the DLLs (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
