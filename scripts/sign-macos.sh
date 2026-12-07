@@ -142,9 +142,13 @@ printf '%s' "${APPLE_NOTARY_KEY_P8}" > "${work}/notary.p8"
 carrier="${work}/$(basename "${stage}").zip"
 ditto -c -k --keepParent "${stage}" "${carrier}"
 
-echo "submitting to Apple for notarization (usually a few minutes)"
+# **An hour, not the few minutes it usually takes.** The team's first
+# submissions (2026-12-07) took 28 minutes for portal and over 30 for the
+# camera apps, and a wait that runs out fails the job while Apple goes on and
+# accepts the files anyway. The jobs' own timeouts leave room for it.
+echo "submitting to Apple for notarization (usually minutes, up to an hour)"
 notary=(--key "${work}/notary.p8" --key-id "${APPLE_NOTARY_KEY_ID}" --issuer "${APPLE_NOTARY_ISSUER_ID}")
-result=$(xcrun notarytool submit "${carrier}" "${notary[@]}" --wait --timeout 30m --output-format json)
+result=$(xcrun notarytool submit "${carrier}" "${notary[@]}" --wait --timeout 60m --output-format json)
 echo "${result}"
 id=$(printf '%s' "${result}" | plutil -extract id raw -o - - 2>/dev/null || true)
 status=$(printf '%s' "${result}" | plutil -extract status raw -o - - 2>/dev/null || true)
@@ -156,7 +160,10 @@ if [ "${status}" != Accepted ]; then
 fi
 
 # What a downloader's Mac will decide, asked of the files themselves.
+# `--type execute` only judges apps and answers "does not seem to be an app"
+# for a command-line tool however it is signed; `open` with the primary
+# signature is the form that reads a bare binary's notarization.
 for f in "${stage}"/bin/*; do
-    spctl --assess --type execute --verbose=2 "${f}" 2>&1 || true
+    spctl --assess --type open --context context:primary-signature --verbose=2 "${f}" 2>&1 || true
 done
 echo "signed and notarized: ${stage}"

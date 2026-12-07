@@ -476,7 +476,8 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Room for notarization, which can take up to an hour (scripts/sign-macos.sh).
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/submodules
