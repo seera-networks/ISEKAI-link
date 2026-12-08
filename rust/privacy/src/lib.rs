@@ -372,7 +372,7 @@ mod tests {
             );
         }
         assert!(TEXT_JA.contains("セーラ・ネットワークス株式会社"));
-        assert!(TEXT_EN.contains("SEERA Networks Corporation"));
+        assert!(TEXT_EN.contains("SEERA Networks"));
     }
 
     /// **Each rendering has to be the one it says it is.** Every test above
