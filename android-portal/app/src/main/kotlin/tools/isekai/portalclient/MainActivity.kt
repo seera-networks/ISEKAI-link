@@ -897,8 +897,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             style = MaterialTheme.typography.headlineSmall,
         )
 
-        // The share app is only the companion: its one job goes first.
-        if (BuildConfig.SHARE) {
+        // The Companion app has one job, and it goes first.
+        if (BuildConfig.COMPANION) {
             ShareSection(paired = paired, signedIn = authTokens != null)
             HorizontalDivider()
         }
@@ -1050,7 +1050,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             }
         }
 
-        if (BuildConfig.SHARE) {
+        if (BuildConfig.COMPANION) {
             Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
         }
         LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
@@ -1126,7 +1126,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     pairingCode.isNotBlank() && session == null,
             ) { Text("Pair") }
 
-            // Connect/Disconnect drive the chat session; the share app's
+            // Connect/Disconnect drive the chat session; the Companion app's
             // session lives in ShareService instead.
             if (BuildConfig.CHAT) {
             Button(

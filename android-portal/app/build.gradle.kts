@@ -269,7 +269,7 @@ android {
     // Two apps from one codebase (Ying, 2026-11-23): one app doing both jobs
     // read as confusing. `chat` is the Portal chat (Ollama/Lemonade picker)
     // and keeps the original applicationId, so existing installs upgrade in
-    // place. `share` is the companion: it only serves one service on
+    // place. `companion` (ISEKAI Portal Companion) only serves one service on
     // 127.0.0.1 for other apps. Sign-in, pairing and the Rust core are shared;
     // each app has its own endpoint key, so each pairs on its own.
     flavorDimensions += "app"
@@ -277,14 +277,14 @@ android {
         create("chat") {
             dimension = "app"
             buildConfigField("boolean", "CHAT", "true")
-            buildConfigField("boolean", "SHARE", "false")
+            buildConfigField("boolean", "COMPANION", "false")
             resValue("string", "app_name", "ISEKAI Portal")
         }
-        create("share") {
+        create("companion") {
             dimension = "app"
-            applicationIdSuffix = ".share"
+            applicationIdSuffix = ".companion"
             buildConfigField("boolean", "CHAT", "false")
-            buildConfigField("boolean", "SHARE", "true")
+            buildConfigField("boolean", "COMPANION", "true")
             resValue("string", "app_name", "ISEKAI Portal Companion")
         }
     }
