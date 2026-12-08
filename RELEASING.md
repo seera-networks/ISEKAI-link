@@ -106,10 +106,11 @@ and spending the time on a release you think is broken.
 ## 4. Check the release
 
 - Every workflow started by the tag passed.
-- The release has its 8 assets: `portal-*.zip` and `camera-apps-*.zip` for
-  macOS, Ubuntu and Windows, `isekai-portal-android-vX.Y.Z.apk` and its
-  `.sha256`.
-- The APK: `sha256sum -c` passes, `apksigner verify --print-certs` shows
+- The release has its 10 assets: `portal-*.zip` and `camera-apps-*.zip` for
+  macOS, Ubuntu and Windows, `isekai-portal-android-vX.Y.Z.apk` (ISEKAI
+  Portal) and `isekai-portal-companion-android-vX.Y.Z.apk` (ISEKAI Portal
+  Companion), each with its `.sha256`.
+- Each APK: `sha256sum -c` passes, `apksigner verify --print-certs` shows
   `CN=Seera Networks` with certificate SHA-256 `d5fa8a89…33e6`, and
   `aapt dump badging` shows the tag's `versionName`.
 - crates.io lists the new versions, and the `Publishable` run on the publishing

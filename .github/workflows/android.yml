@@ -397,4 +397,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: IsekaiPortalClient-debug-apk
-          path: android-portal/app/build/outputs/apk/debug/*.apk
+          # Two flavors (chat, companion), so each debug APK is under
+          # apk/<flavor>/debug/. The old apk/debug/ path matches nothing now.
+          path: android-portal/app/build/outputs/apk/*/debug/*.apk
+          if-no-files-found: error

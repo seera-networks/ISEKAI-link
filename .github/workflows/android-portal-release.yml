@@ -156,19 +156,27 @@ jobs:
           exit 1
         working-directory: android-portal
 
-      - name: Check and name the APK
+      - name: Check and name the APKs
         if: steps.key.outputs.signed == 'true'
         run: |
           set -euo pipefail
-          apk=android-portal/app/build/outputs/apk/release/app-release.apk
-          test -f "$apk" || { echo "::error::no signed APK at $apk"; ls -l android-portal/app/build/outputs/apk/release/; exit 1; }
+          # Two apps from one codebase, as Gradle flavors: `chat` is ISEKAI
+          # Portal (tools.isekai.portalclient, the asset name it always had) and
+          # `companion` is ISEKAI Portal Companion (...portalclient.companion).
+          # Flavored builds land in apk/<flavor>/release/, not apk/release/.
           # The certificate is printed so the run log records which key signed
-          # it; a mismatch with the last release is the thing to catch here.
+          # each; a mismatch with the last release is the thing to catch here.
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
-          "$apksigner" verify --print-certs "$apk"
-          name="isekai-portal-android-${GITHUB_REF_NAME}.apk"
-          mkdir -p dist && cp "$apk" "dist/$name"
-          (cd dist && sha256sum "$name" > "$name.sha256")
+          mkdir -p dist
+          for pair in chat:isekai-portal-android companion:isekai-portal-companion-android; do
+            flavor=${pair%%:*}; base=${pair#*:}
+            apk=android-portal/app/build/outputs/apk/$flavor/release/app-$flavor-release.apk
+            test -f "$apk" || { echo "::error::no signed $flavor APK at $apk"; ls -lR android-portal/app/build/outputs/apk/; exit 1; }
+            "$apksigner" verify --print-certs "$apk"
+            name="$base-${GITHUB_REF_NAME}.apk"
+            cp "$apk" "dist/$name"
+            (cd dist && sha256sum "$name" > "$name.sha256")
+          done
           ls -l dist
       # Its own step so it runs when Assemble fails too: otherwise the decoded
       # keystore stays on the runner for the rest of the job.
