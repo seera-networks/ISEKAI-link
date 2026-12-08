@@ -43,7 +43,9 @@ pub mod session;
 /// Why no Endpoint Token came back (`docs/p2p_sdk_design.md` D14).
 pub mod token;
 
-pub use auth::{AssertionSource, Auth0TokenSource, Credential, Enrollment, StaticAuth0Token};
+pub use auth::{
+    AssertionSource, Auth0TokenSource, Credential, Enrollment, StaticAuth0Token, TokenStoreError,
+};
 pub use config::{
     issue_endpoint_token, list_policies, load_or_generate_key, policy_stream, proxy_client,
     P2pConfig, PolicyStream,

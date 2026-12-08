@@ -23,7 +23,7 @@ package.edition = "2021"
 # behind it do not, so it carries its own version rather than inheriting
 # (`docs/p2p_sdk_design.md` §4.3). A release tag moves everything below it; the
 # facade's number moves when its surface does.
-package.version = "0.10.2"
+package.version = "0.10.6"
 
 # **Inherited, because a licence is the repository's and not each crate's.** The
 # file is the one at the top of the tree; a path inherited from here is resolved
@@ -32,28 +32,29 @@ package.version = "0.10.2"
 # that -- it shows `LICENSE` inside the packaged crate, copied in from outside
 # the package directory.
 #
-# **Both, and for different readers.** `license-file` is what carries the
-# repository's own text into the crate, so what governs is exactly the file and
-# not a name that resembles it. But crates.io reads only `license` for its SPDX
-# field: with the file alone it labels the crate "non-standard" and leaves it out
-# of a licence search, which is how the first five went out. Cargo takes the pair
-# without complaint, and writes both into the packaged manifest -- checked by
-# packaging `isekai-sdk` and reading the manifest inside the `.crate`.
+# **The SPDX name, and a copy of the text in every crate.** crates.io reads
+# only `license` for its field: with `license-file` alone it labelled all five
+# "non-standard" and left them out of a licence search, which is how they first
+# went out (#429). Setting both fixed the page and cost a warning on every
+# `cargo build` -- "only one of `license` or `license-file` is necessary", five
+# of them, one per crate. So the text travels a different way now: each
+# publishable crate holds a `LICENSE` symlink to the repository's own, which
+# cargo follows when it packages, and there is still exactly one copy to keep
+# current.
 package.license = "MIT"
-package.license-file = "../LICENSE"
 # What puts the source link on a crate's page, and what cargo warns about when
 # no `documentation`, `homepage` or `repository` is set.
 package.repository = "https://github.com/seera-networks/ISEKAI-link"
 
 [workspace.dependencies]
-channel-masque = { version = "0.10.2", path = "channel-masque" }
-camera-core = { version = "0.10.2", path = "camera-core" }
-camera-ui = { version = "0.10.2", path = "camera-ui" }
-isekai-link-utils = { version = "0.10.2", path = "utils" }
-isekai-p2p = { version = "0.10.2", path = "isekai-p2p" }
-isekai-p2p-core = { version = "0.10.2", path = "isekai-p2p-core" }
-isekai-privacy = { version = "0.10.2", path = "privacy" }
-portal-core = { version = "0.10.2", path = "portal-core" }
+channel-masque = { version = "0.10.6", path = "channel-masque" }
+camera-core = { version = "0.10.6", path = "camera-core" }
+camera-ui = { version = "0.10.6", path = "camera-ui" }
+isekai-link-utils = { version = "0.10.6", path = "utils" }
+isekai-p2p = { version = "0.10.6", path = "isekai-p2p" }
+isekai-p2p-core = { version = "0.10.6", path = "isekai-p2p-core" }
+isekai-privacy = { version = "0.10.6", path = "privacy" }
+portal-core = { version = "0.10.6", path = "portal-core" }
 
 anyhow = "1"
 argh = "0.1.10"
@@ -77,10 +78,10 @@ hyper = { version = "1" , default-features = false}
 # Pure-Rust JPEG encoder for the synthetic_server example, so generating test
 # frames does not drag in OpenCV.
 jpeg-encoder = "0.6"
-msquic-async = { version = "0.6.0", path = "../submodules/msquic-async-rs/msquic-async", default-features = false, features = ["tokio", "msquic-seera"] }
+msquic-async = { version = "0.6.1", path = "../submodules/msquic-async-rs/msquic-async", default-features = false, features = ["tokio", "msquic-seera"] }
 opencv = { version = "0.99", default-features = false, features = ["videoio", "imgproc", "imgcodecs"] }
 # ECDSA P-256 / JWK for the P2P Connect Endpoint keypair, PoP and endpoint id.
-p256 = { version = "0.13", default-features = false, features = ["ecdsa", "jwk", "pem", "pkcs8", "std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pem", "pkcs8", "std"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls"] }
 # Renders the pairing code as a QR for a phone to scan (camera-server UI).
 qrcode = { version = "0.14", default-features = false }
@@ -90,7 +91,6 @@ rand = "0.8.4"
 # TCP+TLS (and h3 on QUIC, reached through the msquic transport instead).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 rustls = "0.23"
-rustls-pemfile = "2"
 schannel = "0.1.27"
 serde = { version = "1.0.164", features = ["derive", "rc" ] }
 serde_json = "1"
@@ -117,7 +117,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "1"
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.6.8", features = ["full"] }
-tower-jwt = { package = "seera-tower-jwt", version = "0.3.0-p1" }
 tracing = "0.1.40"
 tracing-appender = "0.2.3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "ansi", "env-filter", "time", "tracing-log"] }

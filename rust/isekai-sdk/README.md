@@ -149,27 +149,19 @@ deployment, which is what every binary in this repository defaults to.
 ```rust
 use std::path::Path;
 
-use isekai_sdk::{
-    Auth0Config, Auth0TokenSource, Credential, P2pConfig, RefreshingAuth0Token, Sdk,
-};
-
-// `portal-client --login --organization org_…` writes this file once.
-let tokens = RefreshingAuth0Token::load(Path::new("auth0-tokens.json"))?;
-let source = RefreshingAuth0Token::new(
-    Auth0Config::default(),
-    tokens,
-    Some("auth0-tokens.json".into()), // write refreshes back
-);
+use isekai_sdk::{Credential, P2pConfig, Sdk};
 
 let sdk = Sdk::open(P2pConfig {
     identity_url: "https://identity.isekai.tools:9443".to_owned(),
     proxy_url: "https://link.isekai.tools:6443".to_owned(),
     identity_http3: false,
-    credential: Credential::auth0(
-        Auth0TokenSource::auth0_token(source.as_ref()).await?,
-        Some(source.clone()),
+    // The file `portal-client --login` wrote. Loaded, kept refreshed, and
+    // refreshes written back to it.
+    credential: Credential::from_token_store(
+        Path::new("portal-client-auth0.json"),
         true, // register this Endpoint if it is new
-    ),
+    )
+    .await?,
     protocol: "isekai-portal-v1".to_owned(),
     device_name: Some("my-app".to_owned()),
     key: isekai_sdk::load_or_generate_key(Path::new("endpoint-key.pem"))?,
@@ -468,7 +460,7 @@ this page:
 
 ```sh
 cargo run -p isekai-examples --bin echo-server -- \
-    --auth0-tokens auth0-tokens.json --key server.pem --register --pair
+    --auth0-tokens portal-client-auth0.json --key server.pem --register --pair
 ```
 
 `--register` is needed the first time: `--key` generates an Endpoint key on the
@@ -520,8 +512,11 @@ itself through the log. A session that stays on the relay says why there.
   msquic left in it. (This bit the repository's own binaries first --
   [#167](https://github.com/seera-networks/ISEKAI-link/issues/167) -- and the
   bundling scripts are what closed it there.)
-- **The shortest working program is nearer forty lines than twenty**, and all
-  of the length is sign-in: the credential, the key and the two URLs are
-  explicit on purpose, because each is a decision. A thin constructor over a
-  token store would cut it in half; whether the surface should grow one is an
-  open question rather than an oversight.
+- **Sign-in is still nine fields.** `Credential::from_token_store` took the
+  four-step credential dance down to one call, which is most of what made the
+  shortest program forty lines; what is left is `P2pConfig` itself, and every
+  field of it is explicit on purpose. A constructor that filled in the two URLs
+  and the protocol would reach twenty lines, and it would do it by picking the
+  deployment for you -- which is the one thing an app should know it is
+  choosing. So this is a floor rather than a rough edge, until somebody argues
+  otherwise.

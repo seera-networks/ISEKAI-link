@@ -818,6 +818,14 @@ fn datagram_state(
     })
 }
 
+/// What this module's connection is called in a handshake line.
+///
+/// The inner one: the application's own QUIC, which runs inside the MASQUE
+/// tunnel `isekai_p2p_core::observed` reports on. Three loops report handshakes
+/// and each says which it was, because a reader who sees one line takes it for
+/// all of them otherwise.
+const WHOSE_QUIC: &str = "inner quic";
+
 /// Watch `conn`'s paths and keep it on the best one, until the connection ends.
 ///
 /// **Returns when the connection is no longer usable**, which is what makes this
@@ -1058,6 +1066,7 @@ pub async fn keep_on_the_best_path(
             // function's other job to report.
             return;
         };
+        isekai_p2p_core::handshake::say_what_tls_negotiated(WHOSE_QUIC, &conn, &event);
         // **Decide, then act.** What each event means is `step`'s, which a
         // test can reach; what to do about it needs the connection, which is
         // why it is still here.
@@ -1580,6 +1589,7 @@ async fn stay_on_the_relay(
             event = std::future::poll_fn(|cx| conn.poll_event(cx)) => event,
         };
         let Ok(event) = event else { return };
+        isekai_p2p_core::handshake::say_what_tls_negotiated(WHOSE_QUIC, &conn, &event);
         if let ConnectionEvent::PathAdded { path_id, .. } = event {
             if hold_as_backup(path_id) {
                 if let Err(e) = conn.set_path_status(path_id, false) {

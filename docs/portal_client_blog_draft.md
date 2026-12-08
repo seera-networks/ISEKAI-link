@@ -2,7 +2,7 @@
 
 ## Main Topic
 
-[ISEKAI link](https://github.com/seera-networks/ISEKAI-link) is Seera Networks' service for connecting devices on different networks over QUIC: it handles authentication and connection brokering, and relays traffic for peers that can't reach each other directly. The relay speaks MASQUE, the IETF's family of HTTP/3-based proxying protocols (here CONNECT-UDP, RFC 9298), so a peer's own QUIC connection travels tunneled inside the relay's. Its first application was a live-video camera pair, covered in the [previous article](https://zenn.dev/seera/articles/3ff5f4507c6f69).
+[ISEKAI link](https://github.com/seera-networks/ISEKAI-link) is SEERA Networks' service for connecting devices on different networks over QUIC: it handles authentication and connection brokering, and relays traffic for peers that can't reach each other directly. The relay speaks MASQUE, the IETF's family of HTTP/3-based proxying protocols (here CONNECT-UDP, RFC 9298), so a peer's own QUIC connection travels tunneled inside the relay's. Its first application was a live-video camera pair, covered in the [previous article](https://zenn.dev/seera/articles/3ff5f4507c6f69).
 
 The ISEKAI Portal client is the second, and it carries request/response traffic instead of a one-way video stream: a small Android chat app that forwards HTTP requests to a locally running [Ollama](https://ollama.com) instance on a remote box, over the same relay stack. It's built on `portal-core` and `isekai-p2p` — the same forwarding protocol and session/relay machinery the camera apps use — proving out the general-purpose half of ISEKAI link: instead of a hardcoded video path, an operator declares a named service in a catalogue, and any paired peer can reach it as if it were local.
 

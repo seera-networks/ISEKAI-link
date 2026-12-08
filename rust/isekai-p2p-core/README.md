@@ -46,6 +46,7 @@ tests without the native stack:
 | `transport` | the msquic/HTTP-3 transport for the control plane. `ProxyClient` is generic in its transport, which is how `https` serves a default build |
 | `bind` | the MASQUE relay legs, tagged with the connection id so the proxy relays through the edge address |
 | `observed` | observed-address reports from a leg, and whether its binding can carry a direct path |
+| `handshake` | what TLS negotiated, for each connection that reports it -- the relay leg, the control plane, the inner QUIC |
 | `local_address` | which of this host's own addresses the stack may use |
 | `path_preference` | keeping one path of a control-plane or relay connection carrying the traffic |
 | `datapath` | **interposing on the packets** of an inner QUIC connection — the hook a relay leg and a test both consult, for dropping or delaying what crosses |

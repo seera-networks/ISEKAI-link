@@ -6,10 +6,9 @@ edition = "2021"
 # wants `isekai-sdk` instead.
 readme = "README.md"
 description = "Relayed peer-to-peer sessions over an ISEKAI MASQUE proxy: a listener side, an initiator side, and the loops that keep one alive."
-# The repository's own MIT name and text, and its URL: inherited so there is
-# one copy of each.
+# The repository's own MIT name and URL, inherited so there is one copy of
+# each. Its text is the `LICENSE` symlink beside this file.
 license.workspace = true
-license-file.workspace = true
 repository.workspace = true
 
 [lib]

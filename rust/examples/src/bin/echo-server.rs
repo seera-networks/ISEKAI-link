@@ -19,7 +19,7 @@
 //!
 //! ```sh
 //! # once, to sign in (portal-client writes the token store this reads)
-//! portal-client --login --organization org_…
+//! portal-client --login
 //!
 //! cargo run -p isekai-examples --bin echo-server -- \
 //!     --auth0-tokens portal-client-auth0.json --key echo-server.pem --register --pair

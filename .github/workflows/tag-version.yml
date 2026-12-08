@@ -1,0 +1,46 @@
+name: Tag version
+
+# **Does the tag's version match the manifests?** v0.10.3 and v0.10.4 did not:
+# they went out with `rust/Cargo.toml` still at 0.10.2, the crates were never
+# published at those numbers, and nothing said so -- the Android APK takes its
+# version from the tag (`-PportalVersion`), so the release looked right.
+# `RELEASING.md` step 1 is the bump that was skipped, and this is the check
+# that it was not.
+#
+# **It reports; it does not block.** The workflows a tag starts run in
+# parallel, so this cannot stand in front of them without every publishing job
+# taking a `needs:` on it -- three workflows changed to catch a mistake that
+# has happened twice. A red check against the tag is what those two needed and
+# did not have. If it turns out to be read too late, the `needs:` is the next
+# step rather than a different check.
+#
+# Seconds, no toolchain, no submodules: it reads two lines out of two files.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing tag to check out and check, for trying this without pushing one
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  matches:
+    name: The tag's version is the manifests'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # **The tag's own tree, not whatever was dispatched from.** Handing the
+      # script a tag while reading another ref's manifests makes it say
+      # something factual-sounding about a tree it never opened: dispatching
+      # `v0.10.4` would read `main` and report the bump as missing from a tag
+      # nobody looked at. On a tag push the two are the same ref anyway.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Check
+        run: .github/scripts/check-tag-version.sh "${{ inputs.tag || github.ref_name }}"

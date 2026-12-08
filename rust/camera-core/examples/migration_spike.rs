@@ -128,6 +128,14 @@ fn observed_for(leg: SocketAddr) -> anyhow::Result<ObservedAddress> {
 /// The loopback TCP rendezvous the two processes use to exchange the addresses
 /// they cannot learn from each other any other way (the proxy stand-in's
 /// address and the video listener's port). Override with SPIKE_CONTROL.
+///
+/// **A fixed default, and port 0 is worth asking for.** Two processes started by
+/// hand need an address both of them know, which is what the default is for. A
+/// harness starting them does not: it can hand the server `127.0.0.1:0`, read
+/// the port out of the `control=` field of the server's ready line, and give the
+/// client that -- the only way to be sure the port was free. A fixed port is
+/// refused outright on Windows when it lands in a reserved range (`WSAEACCES`),
+/// and #440 is that happening in CI.
 fn control_addr() -> SocketAddr {
     std::env::var("SPIKE_CONTROL")
         .ok()
@@ -177,9 +185,23 @@ async fn role_server(reg: &Arc<Registration>) -> anyhow::Result<String> {
     let server_leg = RelayLeg::start(reg, &mut proxy).await?;
 
     let control = tokio::net::TcpListener::bind(control_addr()).await?;
+    // **The address it actually got, not the one it asked for.** `SPIKE_CONTROL`
+    // may name port 0, which is how a caller says "any free one" -- and the
+    // caller then has to learn which, because the client connects to it. This
+    // line is where it reads it from.
+    //
+    // **`control=` has to stay ahead of "waiting for the client"**, and that is
+    // not cosmetic: the harness greps for the phrase and then reads the field,
+    // so the field has to be on disk by the time the phrase is. It is, because
+    // `LineWriter` flushes everything before the newline in one write -- but
+    // only while the phrase is last. Swapping them would make a reader that
+    // wins the race see a line without the address.
     println!(
-        "server: proxy={} video={} leg={} — waiting for the client",
-        proxy.addr, video.addr, server_leg.addr
+        "server: control={} proxy={} video={} leg={} — waiting for the client",
+        control.local_addr()?,
+        proxy.addr,
+        video.addr,
+        server_leg.addr
     );
     let (mut sock, _) = control.accept().await?;
     sock.write_all(format!("{} {}\n", proxy.addr, video.addr.port()).as_bytes())
@@ -318,9 +340,23 @@ async fn role_server_prod(reg: &Arc<Registration>) -> anyhow::Result<String> {
     ));
 
     let control = tokio::net::TcpListener::bind(control_addr()).await?;
+    // **The address it actually got, not the one it asked for.** `SPIKE_CONTROL`
+    // may name port 0, which is how a caller says "any free one" -- and the
+    // caller then has to learn which, because the client connects to it. This
+    // line is where it reads it from.
+    //
+    // **`control=` has to stay ahead of "waiting for the client"**, and that is
+    // not cosmetic: the harness greps for the phrase and then reads the field,
+    // so the field has to be on disk by the time the phrase is. It is, because
+    // `LineWriter` flushes everything before the newline in one write -- but
+    // only while the phrase is last. Swapping them would make a reader that
+    // wins the race see a line without the address.
     println!(
-        "server-prod: proxy={} video={} leg={} — waiting for the client",
-        proxy.addr, video_addr, server_leg.addr
+        "server-prod: control={} proxy={} video={} leg={} — waiting for the client",
+        control.local_addr()?,
+        proxy.addr,
+        video_addr,
+        server_leg.addr
     );
     let (mut sock, _) = control.accept().await?;
     sock.write_all(format!("{} {}\n", proxy.addr, video_addr.port()).as_bytes())

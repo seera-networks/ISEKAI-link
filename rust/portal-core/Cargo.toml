@@ -1,6 +1,8 @@
 [package]
 name = "portal-core"
 version.workspace = true
+# The repository is MIT; inherited so there is one copy of the name.
+license.workspace = true
 edition = "2021"
 
 # Phase 0 of docs/portal_plan.md. TCP only, one service, no config, no UI.

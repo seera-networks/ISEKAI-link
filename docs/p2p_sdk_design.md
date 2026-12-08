@@ -3,7 +3,7 @@
 - status: 設計（§9 Q1 の答え）。**判断は 20 すべて決定済み**。
   **§7 の段は 1 / 2a / 2b / 2b′ / 2c / 3a / 3b / 4a / 4b / 5a / 5b / 6a / 6b
   —— すべて実装済み**
-- version: 0.35
+- version: 0.36
 - 対象: `cbc6577`（`main`, v0.10.2）
 - 前提:
   - `docs/p2p_sdk_surface_from_portal.md` §7 — **必要な面の 7 群**。本文書の入力
@@ -1600,6 +1600,62 @@ base path の誤り、ルートを持たないプロキシ）も同じ答えに�
 内部にも（`certificate_request`、`bundle`、`dev_cert` —— いずれも rcgen の失敗で、
 外部呼び出し側が 5〜8 ある）。**D15 = B の適用は完結していない** —— 完結したのは
 返信チャネルで、次は `quic` の 3 つと `poll_signaling` / `subscribe` である。
+
+### 3.29 token store からの `Credential` —— 4 段を 1 段にする
+
+`Credential::from_token_store(store, register)` を `isekai-p2p` の
+`Credential::auth0` / `enrollment` の隣に足した。返すのは
+`Result<Credential, TokenStoreError>`。
+
+**根拠は examples にあった。** `echo-server` / `echo-client` /
+`echo-quic-server` / `echo-quic-client` の 4 本はいずれも
+`examples/src/lib.rs` の `sign_in` を共有しており、その中身は
+「ファイルを読む → refresh できる source を作る → 最初のトークンを取る →
+refresh の書き戻し先を指定する」の 4 段だった。利用者が 4 本とも同じものを
+書いていたなら、それは層に属する（§3.26 の持ち上げと同じ判断）。
+
+**4 段は決定 1 つである。** 「この path に保存されたサインインを使う」が決定で、
+残りは手続きである。とりわけ 4 段目の書き戻し先は `store` 自身しか正解が無く、
+`None` を渡すとプロセスが行った refresh が黙って失われる —— Auth0 トークンの
+寿命を超えて走るセッションが、後で痛い形で気づく種類の間違いである。
+collapse する価値があるのはこの性質ゆえで、「短いから」ではない。
+
+**それ以外は決定のまま残した。** URL 2 つ、`protocol`、`key`、`register` は
+呼び手のものである。`P2pConfig` 全体を作るコンストラクタは**置かない** ——
+§3.1 の「`P2pConfig` に `Default` を置かないのは意図的で、どのフィールドも
+決定であり、最短の書き方が勝手に選ぶものであってはならない」に反するからだ。
+README の sign-in は 31 行から 23 行になり、import は 3 つ減った。
+**複製は 4 本ではなく 5 本あった** —— `isekai-p2p/examples/public-udp-service.rs`
+も同じ 4 段を書いており、レビューが見つけた。そちらも 1 行にした。20 行には
+届かない。届かせるには deployment を選んでやる必要があり、それはアプリが
+自分で選んだと知っているべき唯一のものである。
+
+**`TokenStoreError` は 2 arm。** 最初の草稿は構造体 1 つにし、「どう失敗しても
+呼び手がすることは同じ『サインインを求める』だから arm を分ける理由がない」と
+書いた。**これは誤りで、レビューが覆した。** `auth0::RefreshError` は
+`SignInRequired`（「サインインし直す以外に抜け道はない」）と `Transient`
+（「ネットワーク、5xx、解析できない body —— **再試行の価値あり**」）を既に
+区別している。両方を `Reauthenticate` で報告すると、サーバが混んでいただけの
+相手をブラウザのサインインに送り込む。
+
+よって `SignInRequired` → `Outcome::Reauthenticate`、`Transient` →
+`Outcome::Busy { after: None }`（「また来て」。Auth0 の失敗は retry-after を
+運ばないので `after` は無し —— `Outcome` 自身が「呼び手が勝手に計算した待ちは
+より悪い答え」と書いている）。見分けは `anyhow::Error::downcast_ref::<RefreshError>()`
+で付く。`RefreshError` が `std::error::Error` を実装しており、
+`anyhow::anyhow!(e)` が型を保つことを実測で確かめた。
+
+**arm は呼び手ができることで切る**（§4.1）——これ自体は正しい原則で、間違って
+いたのは「できることは 1 つ」という事実認識の方だった。`path()` を持つのは、
+出す文がほぼ常に「まずサインインしてください」で、その文はどのファイルを見たかを
+言わないと役に立たないからである。
+
+**メッセージの path は load 側では前置しない。** `RefreshingAuth0Token::load`
+自身が "no stored Auth0 tokens at {path}" を付けるので、前置すると名前が 2 度
+出る —— `examples/src/lib.rs` のコメントが禁じている、まさにそれをやっていた。
+`auth0_token` 側は「the Auth0 session has ended」で path を言わないので前置する。
+構築子を `unreadable` と `refused` の 2 つに分けたのはこのためである。
+
 
 ## 4. 横断的な事項
 

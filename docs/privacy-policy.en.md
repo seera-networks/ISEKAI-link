@@ -6,7 +6,7 @@ Version: 2026-10-16
 
 | | |
 | --- | --- |
-| Operator | SEERA Networks Corporation |
+| Operator | SEERA Networks |
 | Representative | Makiko Kozuka |
 | Address | 6-23-4 2F Jingumae, Shibuya-ku, Tokyo, Japan |
 | Data protection officer | Makiko Kozuka |
@@ -288,5 +288,5 @@ changes by other means as well.
 
 ## 13. Contact
 
-SEERA Networks Corporation
+SEERA Networks
 info@seera-networks.com

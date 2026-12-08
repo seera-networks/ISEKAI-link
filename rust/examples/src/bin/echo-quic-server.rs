@@ -26,7 +26,7 @@
 //! ## Running it
 //!
 //! ```sh
-//! portal-client --login --organization org_…   # once
+//! portal-client --login   # once
 //!
 //! cargo run -p isekai-examples --bin echo-quic-server -- \
 //!     --auth0-tokens portal-client-auth0.json --key echo-quic-server.pem --register --pair

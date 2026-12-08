@@ -1,0 +1,57 @@
+name: Publishable
+
+# **Would the five crates still publish?** `cargo publish` strips the `path`
+# from a dependency and keeps the version, so a crate that builds here against
+# a submodule's newer code can be published against an older release of the
+# same crate from crates.io. Nothing else notices: the workspace build is green
+# on every platform, because the path wins locally.
+#
+# #442 was that. A submodule gained `ConnectionEvent::TlsHandshakeInfo` without
+# bumping its version, so the published manifest asked for a version that does
+# not have it, and `cargo publish` would have failed on an API error at release
+# time with every check already green.
+#
+# **On `main` only, and that is a trade.** Each crate's dry run packages and
+# then *builds* the package, which for `isekai-p2p` and `isekai-sdk` means the
+# native msquic build -- minutes, not seconds, and the same minutes on every
+# pull request would buy little: the failure it catches arrives through a
+# dependency change, which is a thing one commit does, and `main` is where
+# every one of them lands before a release.
+#
+# No path filter, like `secrets.yml` and `workflow-paths.yml`: a dependency
+# resolves through manifests, lockfiles, submodule pointers and the registry's
+# own state, and the last of those is not a file in this repository at all.
+
+on:
+  push:
+    branches: [main]
+  # So a change to the guard itself can be tried without landing it first.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publishable:
+    name: The publishable crates still publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # The forks are path dependencies, so nothing resolves without their
+      # manifests -- and the point of this job is what happens when the path is
+      # taken away, which it cannot test without first having it.
+      - uses: ./.github/actions/submodules
+      # msquic is built from source inside each verification build, so the
+      # machine needs what it needs -- the same step every other workflow that
+      # compiles this stack runs, and for the same reason.
+      - name: Prepare machine for seera-msquic
+        run: scripts/prepare-machine.ps1 -Tls quictls -ForBuild
+        shell: pwsh
+        working-directory: submodules/msquic-async-rs/seera-msquic
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: rust
+      - name: Check
+        run: .github/scripts/check-publishable.sh

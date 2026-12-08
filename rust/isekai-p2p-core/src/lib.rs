@@ -44,6 +44,11 @@ pub mod bind;
 #[cfg(feature = "msquic")]
 pub mod observed;
 
+/// What TLS negotiated, for every connection this Endpoint makes (feature
+/// `msquic`).
+#[cfg(feature = "msquic")]
+pub mod handshake;
+
 /// Interposing on an inner QUIC connection's packets (feature `msquic`).
 #[cfg(feature = "msquic")]
 pub mod datapath;

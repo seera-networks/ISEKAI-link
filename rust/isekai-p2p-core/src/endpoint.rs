@@ -11,6 +11,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::Generate;
+use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -45,7 +47,7 @@ impl EndpointKey {
     /// Generate a fresh random Endpoint key.
     pub fn generate() -> Self {
         Self {
-            signing: SigningKey::random(&mut rand::thread_rng()),
+            signing: SigningKey::generate(),
         }
     }
 
@@ -68,9 +70,28 @@ impl EndpointKey {
     }
 
     /// The public key as a JWK — the value to publish as the token's `cnf.jwk`.
+    ///
+    /// **Written here rather than taken from `p256`**, which dropped its `jwk`
+    /// feature in 0.14. The form is RFC 7518 §6.2.1 for P-256: the affine
+    /// coordinates of the uncompressed SEC1 point, each 32 bytes, base64url
+    /// without padding. Those two strings are the whole of what
+    /// [`endpoint_id_from_jwk`] hashes, so this encoding is load-bearing --
+    /// `endpoint_id_is_the_one_the_proxy_knows` pins a key to the id it had
+    /// before the move, because a changed byte here renames every Endpoint
+    /// that exists.
     pub fn public_jwk(&self) -> Value {
         let public = p256::PublicKey::from(*self.signing.verifying_key());
-        serde_json::from_str(&public.to_jwk_string()).expect("p256 emits valid JWK JSON")
+        let point = public.to_sec1_point(false);
+        let (x, y) = (
+            point.x().expect("an uncompressed point has an x"),
+            point.y().expect("an uncompressed point has a y"),
+        );
+        serde_json::json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "x": URL_SAFE_NO_PAD.encode(x),
+            "y": URL_SAFE_NO_PAD.encode(y),
+        })
     }
 
     /// The canonical Endpoint ID (spec §4.2): `"ep:" + hex(SHA256(JWK Thumbprint))`.
@@ -120,12 +141,35 @@ pub fn verify_b64url(jwk: &Value, message: &[u8], signature_b64: &str) -> bool {
     let Ok(signature) = Signature::from_der(&bytes) else {
         return false;
     };
-    let Ok(public) = p256::PublicKey::from_jwk_str(&jwk.to_string()) else {
+    let Some(public) = public_from_jwk(jwk) else {
         return false;
     };
     p256::ecdsa::VerifyingKey::from(public)
         .verify(message, &signature)
         .is_ok()
+}
+
+/// The public key a P-256 JWK names, or `None` if it does not name one.
+///
+/// **The counterpart to [`EndpointKey::public_jwk`]**, and the other half of
+/// what `p256`'s `jwk` feature used to do. `from_sec1_bytes` is what keeps this
+/// safe: it rejects coordinates that are not a point on the curve, which a
+/// parser that only checked the lengths would accept.
+pub(crate) fn public_from_jwk(jwk: &Value) -> Option<p256::PublicKey> {
+    let field = |k: &str| jwk.get(k).and_then(Value::as_str);
+    if field("kty")? != "EC" || field("crv")? != "P-256" {
+        return None;
+    }
+    let x = URL_SAFE_NO_PAD.decode(field("x")?).ok()?;
+    let y = URL_SAFE_NO_PAD.decode(field("y")?).ok()?;
+    if x.len() != 32 || y.len() != 32 {
+        return None;
+    }
+    let mut sec1 = [0u8; 65];
+    sec1[0] = 0x04;
+    sec1[1..33].copy_from_slice(&x);
+    sec1[33..].copy_from_slice(&y);
+    p256::PublicKey::from_sec1_bytes(&sec1).ok()
 }
 
 /// Compute the RFC 7638 JWK thumbprint (SHA-256) of an EC P-256 public JWK.
@@ -175,6 +219,50 @@ mod tests {
         assert_eq!(key.endpoint_id(), id); // deterministic
     }
 
+    /// **The identity the proxy already knows.**
+    ///
+    /// An Endpoint ID is derived from the JWK, the JWK is now written here
+    /// rather than by `p256` (whose `jwk` feature went in 0.14), and every
+    /// Endpoint registered against the deployment is addressed by the id it got
+    /// the first time. A byte changed in the encoding renames all of them, and
+    /// nothing else in this file would notice: the other tests check that two
+    /// keys agree with each other, which a uniformly wrong encoding satisfies.
+    ///
+    /// So one key, spelled out, with the id and coordinates recorded from the
+    /// 0.13 implementation before the move. Not a secret: a test vector, and
+    /// the scalar is written as hex rather than PEM so it is not mistaken for
+    /// one (`secrets.yml` would refuse a `BEGIN PRIVATE KEY` block, rightly).
+    #[test]
+    fn endpoint_id_is_the_one_the_proxy_knows() {
+        const SCALAR: &str = "1f2e3d4c5b6a79889796a5b4c3d2e1f00f1e2d3c4b5a69788796a5b4c3d2e1f0";
+        let bytes: Vec<u8> = (0..SCALAR.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&SCALAR[i..i + 2], 16).unwrap())
+            .collect();
+        let key = EndpointKey {
+            signing: SigningKey::from_slice(&bytes).unwrap(),
+        };
+
+        let jwk = key.public_jwk();
+        assert_eq!(jwk["kty"], "EC");
+        assert_eq!(jwk["crv"], "P-256");
+        assert_eq!(jwk["x"], "B9T7FR9xGxtRAZosysUkTNfp8T9dJ8AFLXjScHNAYrY");
+        assert_eq!(jwk["y"], "bze-k0KwFD4FZJaBHgpZUhj4C3aMv5JLU5D9SAj89GE");
+        assert_eq!(
+            key.endpoint_id(),
+            "ep:7a35071ef5b1d7ab7d74fcbec0e4cf33cf0642e204b19a3255703a96da82a783"
+        );
+
+        // And the parse side agrees with the encode side, which is what
+        // `verify_b64url` depends on.
+        let parsed = public_from_jwk(&jwk).expect("our own JWK parses");
+        assert_eq!(
+            p256::PublicKey::from(*key.signing.verifying_key()),
+            parsed,
+            "the coordinates name the same point"
+        );
+    }
+
     #[test]
     fn pkcs8_pem_round_trips() {
         let key = EndpointKey::generate();
@@ -198,7 +286,7 @@ mod tests {
         let sig_b64 = key.sign_b64url(b"hello");
         let bytes = URL_SAFE_NO_PAD.decode(sig_b64).unwrap();
         let signature = Signature::from_der(&bytes).unwrap();
-        let public = p256::PublicKey::from_jwk_str(&key.public_jwk().to_string()).unwrap();
+        let public = public_from_jwk(&key.public_jwk()).unwrap();
         let vk = p256::ecdsa::VerifyingKey::from(public);
         assert!(vk.verify(b"hello", &signature).is_ok());
         assert!(vk.verify(b"tampered", &signature).is_err());

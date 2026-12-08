@@ -30,8 +30,9 @@ use http::{
 };
 use http_body::Frame;
 use http_body_util::StreamBody;
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use std::{convert::Infallible, io::BufReader, sync::Arc};
+use std::{convert::Infallible, sync::Arc};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
@@ -78,28 +79,31 @@ fn make_msquic_async_reg_and_config(
 // ── quinn / H3 server setup ──────────────────────────────────────────────────
 
 /// Load DER-encoded certificates from a PEM string.
+///
+/// `PemObject` comes with `rustls-pki-types`, which `rustls` already
+/// re-exports, so this needs no dependency of its own -- `rustls-pemfile`, what
+/// these two used before, was archived in 2025 (RUSTSEC-2025-0134) and its last
+/// release is a wrapper around exactly this code.
 fn load_certs_from_str(pem: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let mut reader = BufReader::new(pem.as_bytes());
-
-    rustls_pemfile::certs(&mut reader)
+    CertificateDer::pem_slice_iter(pem.as_bytes())
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("failed to load certificates: {}", e))
-        .map(|certs| certs.into_iter().map(|c| c.into()).collect())
+        .map_err(|e| anyhow::anyhow!("failed to load certificates: {e}"))
 }
 
-/// Load a DER-encoded private key from a PEM string, trying multiple PEM block types.
+/// Load a DER-encoded private key from a PEM string, whichever block it is in.
+///
+/// `PrivateKeyDer`'s own `PemObject` reads all three kinds the loop here used to
+/// match by hand -- `RSA PRIVATE KEY` as PKCS#1, `EC PRIVATE KEY` as SEC1, and
+/// `PRIVATE KEY` as PKCS#8 -- and skips the blocks that are none of them.
+///
+/// **Neutral wording, because two things fail here.** `from_pem_slice` answers
+/// `NoItemsFound` for a PEM that holds no key, and a parse error for one it
+/// could not read at all -- a block truncated before its `END` line among them.
+/// "No private key found" would blame the first for the second; the error's own
+/// words say which it was.
 fn load_key_from_str(pem: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
-    let mut reader = BufReader::new(pem.as_bytes());
-
-    loop {
-        match rustls_pemfile::read_one(&mut reader).unwrap() {
-            Some(rustls_pemfile::Item::Pkcs8Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Pkcs1Key(key)) => return Ok(key.into()),
-            Some(rustls_pemfile::Item::Sec1Key(key)) => return Ok(key.into()),
-            Some(_) => continue,
-            None => anyhow::bail!("no private key found in PEM"),
-        }
-    }
+    PrivateKeyDer::from_pem_slice(pem.as_bytes())
+        .map_err(|e| anyhow::anyhow!("failed to load the private key: {e}"))
 }
 
 /// Build a quinn `ServerConfig` backed by a fresh self-signed TLS certificate.

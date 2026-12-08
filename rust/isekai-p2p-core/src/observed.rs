@@ -398,6 +398,11 @@ async fn watch_connection(
                 // own alongside this one -- see [`crate::path_preference`] for
                 // what it does with them and why a leg needs it.
                 paths.observe(&conn, &event, "relay leg");
+                // **The handshake that faces the network.** The inner QUIC's is
+                // reported too, by `isekai_p2p::path`, but it runs inside the
+                // tunnel this leg is: what a middlebox or a policy sees is
+                // this one.
+                crate::handshake::say_what_tls_negotiated("relay leg", &conn, &event);
                 match event {
                     ConnectionEvent::NotifyObservedAddress { local_address, observed_address } => {
                         tracing::info!(

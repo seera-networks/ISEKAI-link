@@ -229,15 +229,40 @@ jobs:
           fail=0
           run_case() {
             local label="$1"; shift
-            local port="$1"; shift
-            local srv="$RUNNER_TEMP/spike-server-$port.log"
-            env "$@" SPIKE_CONTROL=127.0.0.1:$port \
+            local name="$1"; shift
+            local srv="$RUNNER_TEMP/spike-server-$name.log"
+            # **Port 0, and the server says which one it got** (#440). A fixed
+            # port is refused outright on Windows when it lands in a range
+            # Hyper-V or WinNAT has reserved -- `WSAEACCES`, not "in use" -- and
+            # that is a case failing before anything it tests has run. The
+            # second argument is a name for the log files now, not a port.
+            env "$@" SPIKE_CONTROL=127.0.0.1:0 \
               cargo run -q -p camera-core --example migration_spike -- server > "$srv" 2>&1 &
+            local server_pid=$!
+            # **Give up as soon as the server is gone, not after a minute.** A
+            # server that cannot bind exits in well under a second, and without
+            # the `kill -0` this loop would wait the whole sixty anyway -- on
+            # each leg of a three-platform matrix, for a case that was over
+            # before the first `sleep`.
             for _ in $(seq 1 60); do
               if grep -q 'waiting for the client' "$srv"; then break; fi
+              if ! kill -0 "$server_pid" 2>/dev/null; then break; fi
               sleep 1
             done
-            local out cli="$RUNNER_TEMP/spike-client-$port.log"
+            local control
+            control=$(sed -n 's/.*control=\([0-9.]*:[0-9]*\).*/\1/p' "$srv" | head -1) || true
+            # **Said as a server failure, because that is what it is.** Without
+            # this the client runs against nothing, fails with "could not reach
+            # the server process", and the case is reported as the client's
+            # fault -- which is how #440 read at first glance, with the server's
+            # real error sitting further down its own log.
+            if [ -z "$control" ]; then
+              echo "$label -> FAIL: the server never reported a control address; its log tail:"
+              tail -60 "$srv" || true
+              fail=1
+              return
+            fi
+            local out cli="$RUNNER_TEMP/spike-client-$name.log"
             # `|| true`, and the client's stderr kept rather than dropped,
             # because without both of them a case that produces no PASS/FAIL
             # line reports *nothing*. GitHub runs this step under `bash -e`
@@ -246,7 +271,7 @@ jobs:
             # step before the fallback below -- which is how a flake here came
             # out as a bare "exit code 1" with the diagnostic it had prepared
             # never printed.
-            out=$(env "$@" SPIKE_CONTROL=127.0.0.1:$port \
+            out=$(env "$@" SPIKE_CONTROL=$control \
               cargo run -q -p camera-core --example migration_spike -- client 2>"$cli" \
               | grep -E '^(PASS|FAIL)' | head -1) || true
             if [ -z "$out" ]; then
@@ -279,12 +304,12 @@ jobs:
                 ;;
             esac
           }
-          run_case 'two-process baseline            ' 57701 DUMMY=1
+          run_case 'two-process baseline            ' baseline DUMMY=1
           # The two DestCidUpdate cases are gone with `SPIKE_PIN_DCID`: no
           # client config pins the destination CID any more, so both of them
           # were running the baseline under another name. What is left of the
           # second is its MTU, which is what `video_client_config` differs by.
-          run_case 'two-process = video_client_config' 57702 SPIKE_MAX_MTU=1248
+          run_case 'two-process = video_client_config' mtu-1248 SPIKE_MAX_MTU=1248
           exit $fail
         shell: bash
 
