@@ -1,6 +1,6 @@
 # ISEKAI link Privacy Policy
 
-Version: 2026-10-16
+Version: 2026-12-08
 
 ## 1. Who we are
 
@@ -10,7 +10,7 @@ Version: 2026-10-16
 | Representative | Makiko Kozuka |
 | Address | 6-23-4 2F Jingumae, Shibuya-ku, Tokyo, Japan |
 | Data protection officer | Makiko Kozuka |
-| Contact | info@seera-networks.com |
+| Contact | support@seera-networks.com |
 
 Referred to below as "we".
 
@@ -223,7 +223,7 @@ add to, delete, suspend the use of, erase or stop sharing the personal
 information we hold about you, and to disclose our records of provision to
 third parties.
 
-- **Where to send it**: info@seera-networks.com
+- **Where to send it**: support@seera-networks.com
 - **How**: write to us from your registered email address, setting out what you
   are asking for.
 - **How we verify it is you**: as well as the message coming from your
@@ -289,4 +289,4 @@ changes by other means as well.
 ## 13. Contact
 
 SEERA Networks
-info@seera-networks.com
+support@seera-networks.com
