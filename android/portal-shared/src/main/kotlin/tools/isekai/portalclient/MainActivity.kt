@@ -6,6 +6,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.ColorDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
@@ -33,6 +34,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -258,18 +260,25 @@ class MainActivity : ComponentActivity() {
         // look on older Android. The insets themselves are handled by the
         // safeDrawingPadding below.
         //
-        // The status bar now sits over the window's title bar, which is dark:
-        // the app sets no theme, so it gets the platform default,
-        // DeviceDefault.Light.DarkActionBar. The default style would pick dark
-        // icons whenever the phone is in light mode -- dark on dark -- so ask
-        // for light ones. The navigation bar sits over the app's light content
-        // and keeps the default.
-        enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT))
+        // Both bars sit over dark colour -- the window's title bar at the top,
+        // the app's navy background at the bottom -- so ask for light icons
+        // on both. The default style would pick dark ones whenever the phone
+        // is in light mode: dark on dark.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
+        )
         super.onCreate(savedInstanceState)
+        // The title bar is the platform's (the app sets no theme); colour it
+        // to match the app's navy rather than the default charcoal.
+        actionBar?.setBackgroundDrawable(ColorDrawable(IsekaiColors.Navy.toArgb()))
         handleIfAuthRedirect(intent)
         setContent {
-            MaterialTheme {
-                Surface(modifier = Modifier.fillMaxSize()) {
+            IsekaiTheme {
+                Surface(
+                    modifier = Modifier.fillMaxSize().isekaiBackground(),
+                    color = Color.Transparent,
+                ) {
                     val context = LocalContext.current
                     val consent = remember { PrivacyConsentStore(context) }
                     // Over the top, and not dismissable -- using the service
@@ -1114,8 +1123,12 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 context.getString(R.string.app_name),
                 style = MaterialTheme.typography.headlineSmall,
             )
-            ShareSection(paired = paired, signedIn = authTokens != null)
-            HorizontalDivider()
+            Column(
+                modifier = Modifier.fillMaxWidth().glass(strong = true).padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                ShareSection(paired = paired, signedIn = authTokens != null)
+            }
 
             // --- Account (Auth0) ---------------------------------------------
             Text("Account", style = MaterialTheme.typography.titleMedium)
@@ -1185,16 +1198,12 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             val (dot, headline) = when {
                 !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
                 !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
-                session != null -> Color(0xFF2E7D32) to "Connected"
-                wanted || connecting -> Color(0xFFF9A825) to "Connecting…"
+                session != null -> IsekaiColors.Ok to "Connected"
+                wanted || connecting -> IsekaiColors.Pending to "Connecting…"
                 else -> MaterialTheme.colorScheme.outline to "Not connected"
             }
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f),
-            ) {
-                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Box(Modifier.weight(1f).glass(strong = true)) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1329,11 +1338,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 )
             }
             for ((who, text) in chatLog) {
-                Text(
-                    "$who: $text",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (who == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                )
+                ChatBubble(who, text)
             }
         }
 
@@ -1397,6 +1402,51 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             },
             dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
         )
+    }
+}
+
+/**
+ * One chat entry: the person's own messages on the right in teal, the
+ * model's on the left in glass with its service named above, errors in red.
+ */
+@Composable
+private fun ChatBubble(who: String, text: String) {
+    val mine = who == "you"
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        val shape = RoundedCornerShape(
+            topStart = 16.dp,
+            topEnd = 16.dp,
+            bottomStart = if (mine) 16.dp else 4.dp,
+            bottomEnd = if (mine) 4.dp else 16.dp,
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.85f)
+                .wrapContentWidth(if (mine) Alignment.End else Alignment.Start)
+                .then(if (mine) Modifier.ownBubble(shape) else Modifier.glass(shape))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            if (!mine) {
+                Text(
+                    who,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (who == "error") MaterialTheme.colorScheme.error else IsekaiColors.Mint,
+                )
+            }
+            Text(
+                text.ifEmpty { "…" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = when {
+                    who == "error" -> MaterialTheme.colorScheme.error
+                    mine -> IsekaiColors.NavyDeep
+                    else -> MaterialTheme.colorScheme.onSurface
+                },
+            )
+        }
     }
 }
 
