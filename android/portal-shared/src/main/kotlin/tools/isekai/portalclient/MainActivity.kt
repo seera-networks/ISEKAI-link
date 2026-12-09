@@ -40,7 +40,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -1187,6 +1186,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     var tokenDialog by remember { mutableStateOf(false) }
     var idDialog by remember { mutableStateOf(false) }
     var detailsDialog by remember { mutableStateOf(false) }
+    var modelDialog by remember { mutableStateOf(false) }
 
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
@@ -1260,6 +1260,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         onClick = { menuOpen = false; pairDialog = true },
                     )
                     DropdownMenuItem(
+                        text = { Text("Service and model") },
+                        onClick = { menuOpen = false; modelDialog = true },
+                    )
+                    DropdownMenuItem(
                         text = { Text("Connection details") },
                         onClick = { menuOpen = false; detailsDialog = true },
                     )
@@ -1280,45 +1284,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
 
-        // --- Service and model --------------------------------------------
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            for (b in Backend.entries) {
-                FilterChip(
-                    selected = backend == b,
-                    onClick = { backend = b },
-                    label = { Text(b.label) },
-                    // One service per session: pick before Connect, or
-                    // Disconnect first to switch. `wanted`, not `session`:
-                    // between reconnect attempts there is no session, and a
-                    // switch then would quietly change what the retry dials.
-                    enabled = !wanted && !busy,
-                )
-            }
-            if (localPort != null) {
-                var expanded by remember { mutableStateOf(false) }
-                Box(Modifier.weight(1f, fill = false)) {
-                    OutlinedButton(
-                        onClick = { expanded = true },
-                        enabled = models.isNotEmpty() && !busy,
-                    ) { Text(model, maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                    DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                        for (m in models) {
-                            DropdownMenuItem(
-                                text = { Text(m) },
-                                onClick = {
-                                    model = m
-                                    modelPrefs.edit().putString(backend.service, m).apply()
-                                    expanded = false
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-        }
+        // The service and model are chosen under "Service and model" in
+        // the menu; a failure to list models stays on screen.
         modelsError?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
@@ -1333,7 +1300,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         ) {
             if (chatLog.isEmpty()) {
                 Text(
-                    if (localPort == null) "Connect to your server to start chatting." else "Ask something.",
+                    if (localPort == null) "Connect to your server to start chatting." else "Ask $model something.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1389,6 +1356,73 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         )
     }
 
+    if (modelDialog) {
+        AlertDialog(
+            onDismissRequest = { modelDialog = false },
+            title = { Text("Service and model") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Service", style = MaterialTheme.typography.titleSmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (b in Backend.entries) {
+                            FilterChip(
+                                selected = backend == b,
+                                onClick = { backend = b },
+                                label = { Text(b.label) },
+                                // One service per session: pick before
+                                // Connect, or Disconnect first to switch.
+                                // `wanted`, not `session`: between reconnect
+                                // attempts there is no session, and a switch
+                                // then would quietly change what the retry
+                                // dials.
+                                enabled = !wanted && !busy,
+                            )
+                        }
+                    }
+                    if (wanted) {
+                        Text(
+                            "Disconnect to switch service.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text("Model", style = MaterialTheme.typography.titleSmall)
+                    when {
+                        localPort == null -> Text(
+                            "Connect to see the server's models.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        models.isEmpty() -> Text(
+                            modelsError ?: "No models listed.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (modelsError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> Column(Modifier.heightIn(max = 280.dp).verticalScroll(rememberScrollState())) {
+                            for (m in models) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    RadioButton(
+                                        selected = m == model,
+                                        enabled = !busy,
+                                        onClick = {
+                                            model = m
+                                            modelPrefs.edit().putString(backend.service, m).apply()
+                                        },
+                                    )
+                                    Text(m, style = MaterialTheme.typography.bodyMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { modelDialog = false }) { Text("Done") } },
+        )
+    }
+
     if (detailsDialog) {
         AlertDialog(
             onDismissRequest = { detailsDialog = false },
@@ -1408,6 +1442,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Text("Service: ${backend.service}", style = MaterialTheme.typography.bodyMedium)
+                    if (localPort != null) Text("Model: $model", style = MaterialTheme.typography.bodyMedium)
                     if (status.isNotBlank()) {
                         Text(
                             status,
