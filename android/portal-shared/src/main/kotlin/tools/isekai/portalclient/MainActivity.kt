@@ -1112,8 +1112,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     }
 
     if (isCompanionApp) {
-        // The Companion app has one job, and it goes first; account and
-        // pairing follow on the same scrolling page.
+        // The Companion app has one job, and it goes first, as the main glass
+        // card; account and pairing follow in a second one. No heading: the
+        // window's title bar already names the app.
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -1122,10 +1123,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Text(
-                context.getString(R.string.app_name),
-                style = MaterialTheme.typography.headlineSmall,
-            )
             Column(
                 modifier = Modifier.fillMaxWidth().glass(strong = true).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1133,42 +1130,48 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 ShareSection(paired = paired, signedIn = authTokens != null)
             }
 
-            // --- Account (Auth0) ---------------------------------------------
-            Text("Account", style = MaterialTheme.typography.titleMedium)
-            if (authTokens != null) {
-                Text("Signed in with Auth0.", style = MaterialTheme.typography.bodySmall)
-                Button(onClick = { authStore.signOut() }) { Text("Sign out") }
-            } else {
-                Button(
-                    onClick = {
-                        authError = null
-                        scope.launch {
-                            try {
-                                authStore.signIn()
-                            } catch (e: Exception) {
-                                authError = e.message
+            // Account and pairing: the second card, same glass, quieter.
+            Column(
+                modifier = Modifier.fillMaxWidth().glass().padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // --- Account (Auth0) ---------------------------------------------
+                Text("Account", style = MaterialTheme.typography.titleMedium)
+                if (authTokens != null) {
+                    Text("Signed in with Auth0.", style = MaterialTheme.typography.bodySmall)
+                    Button(onClick = { authStore.signOut() }) { Text("Sign out") }
+                } else {
+                    Button(
+                        onClick = {
+                            authError = null
+                            scope.launch {
+                                try {
+                                    authStore.signIn()
+                                } catch (e: Exception) {
+                                    authError = e.message
+                                }
                             }
-                        }
-                    },
-                    enabled = !authWorking,
-                ) { Text(if (authWorking) "Signing in…" else "Sign in with Auth0") }
-                LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
-                    manualToken = it
+                        },
+                        enabled = !authWorking,
+                    ) { Text(if (authWorking) "Signing in…" else "Sign in with Auth0") }
+                    LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
+                        manualToken = it
+                    }
+                    authError?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
                 }
-                authError?.let {
-                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-            }
-            Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
-            LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
-            Button(onClick = { pair() }, enabled = canPair) { Text("Pair") }
+                Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
+                LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
+                Button(onClick = { pair() }, enabled = canPair) { Text("Pair") }
 
-            if (status.isNotBlank()) {
-                Text(
-                    status,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                if (status.isNotBlank()) {
+                    Text(
+                        status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
         return
