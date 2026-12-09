@@ -11,5 +11,16 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "IsekaiCameraClient"
-include(":app")
+rootProject.name = "IsekaiAndroid"
+
+// One Gradle root for every ISEKAI Android app. Build one app at a time by
+// naming its module (`:camera:assembleDebug`, `:lmchat:assembleRelease`): a bare
+// `assembleDebug` builds all three, and each pulls in a full Rust/msquic
+// cross-compile.
+//
+// - `:camera`        ISEKAI Camera client (isekai-client-ffi)   (tools.isekai.cameraclient)
+// - `:lmchat`        ISEKAI LMChat, the chat app        (tools.isekai.lmchat)
+// - `:companion`     ISEKAI Companion                   (tools.isekai.companion)
+// - `:portal-shared` the code both Portal apps run, and the portal-client-ffi build
+include(":camera")
+include(":portal-shared", ":lmchat", ":companion")

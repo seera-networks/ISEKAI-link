@@ -14,7 +14,7 @@ plugins {
 /// Where `uniffi-bindgen` writes, and where Kotlin compilation reads from.
 val uniffiOutputDir = layout.buildDirectory.dir("generated/uniffi")
 
-/// The workspace root, two directories up from `android/app`.
+/// The workspace root, two directories up from `android/camera`.
 val rustDir = rootProject.file("../rust")
 
 /// Build the FFI crate **for the host** and generate the Kotlin bindings from
@@ -50,7 +50,7 @@ val generateUniFfiBindings by tasks.registering(Exec::class) {
 /// `cargo-ndk`, and a developer who only wants the app to compile does not.
 val generateJniLibs by tasks.registering(Exec::class) {
     group = "build"
-    description = "Cross-compile isekai-client-ffi into app/src/main/jniLibs"
+    description = "Cross-compile isekai-client-ffi into camera/src/main/jniLibs"
     workingDir = rustDir
     commandLine(
         "cargo", "ndk",
@@ -74,7 +74,7 @@ val generateJniLibs by tasks.registering(Exec::class) {
         // rather than linking it statically, and libisekai_client_ffi.so
         // dlopens that at runtime -- confirmed the hard way by a `library
         // "libmsquic.so" not found` UnsatisfiedLinkError crashing the app on
-        // launch. Same fix as android-portal/app/build.gradle.kts's
+        // launch. Same fix as android/portal-shared/build.gradle.kts's
         // generateJniLibs task; mirrored here since this workspace-level
         // build shares rustDir's target/ directly rather than a per-crate one.
         val libmsquic = fileTree("$rustDir/target/aarch64-linux-android/debug/build") {

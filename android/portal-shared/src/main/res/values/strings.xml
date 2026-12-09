@@ -1,0 +1,8 @@
+<resources>
+    <!-- Defaults. Each app module (`:lmchat`, `:companion`) overrides both in its
+         own res/values; an app's resources win over a library's. -->
+    <string name="app_name">ISEKAI LMChat</string>
+    <!-- Which of the two apps this is. A resource rather than BuildConfig: this
+         module is a library, and a library's BuildConfig is the same in both. -->
+    <bool name="is_companion">false</bool>
+</resources>

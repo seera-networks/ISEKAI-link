@@ -1,16 +1,22 @@
+// The code both Portal apps run -- ISEKAI LMChat (`:lmchat`) and ISEKAI
+// Companion (`:companion`) -- and the one build of the Rust core they share.
+// The two app modules are thin: an applicationId, a name, signing. Which app
+// is running is read at runtime from `R.bool.is_companion`, which each app
+// overrides (a library's BuildConfig is fixed, so it cannot say).
+
 plugins {
-    id("com.android.application")
+    id("com.android.library")
     id("org.jetbrains.kotlin.android")
 }
 
 // ── The Rust core, and the bindings onto it ──────────────────────────────────
-// Mirrors android/app/build.gradle.kts's two-task pattern exactly, pointed at
+// Mirrors android/camera/build.gradle.kts's two-task pattern exactly, pointed at
 // the new portal-client-ffi crate instead of isekai-client-ffi. Neither the
 // bindings nor the .so are committed, same reasoning as the camera app.
 
 val uniffiOutputDir = layout.buildDirectory.dir("generated/uniffi")
 
-/** The workspace root, two directories up from `android-portal/app`. */
+/** The workspace root, two directories up from `android/portal-shared`. */
 val rustDir = rootProject.file("../rust")
 
 val generateUniFfiBindings by tasks.registering(Exec::class) {
@@ -52,7 +58,7 @@ val rustTargetOf = mapOf(
  * in hand, and the only way to drive a network change on demand -- therefore
  * means building a second ABI:
  *
- *     ./gradlew -PportalAbis=arm64-v8a,x86_64 assembleDebug
+ *     ./gradlew -PportalAbis=arm64-v8a,x86_64 :lmchat:assembleDebug
  *
  * A property rather than a second hardcoded entry, because each ABI is a full
  * native build of msquic and quictls: paying for both on every phone build
@@ -109,7 +115,7 @@ val portalRustProfileDir = if (portalRustRelease) "release" else "debug"
 
 val generateJniLibs by tasks.registering(Exec::class) {
     group = "build"
-    description = "Cross-compile portal-client-ffi into app/src/main/jniLibs"
+    description = "Cross-compile portal-client-ffi into portal-shared/src/main/jniLibs"
     workingDir = file("$rustDir/portal-client-ffi")
     doFirst {
         // **Sweep the ABIs we are not building.** `src/main/jniLibs` is a
@@ -118,7 +124,7 @@ val generateJniLibs by tasks.registering(Exec::class) {
         // different `-PportalAbis` simply stays and gets packaged.
         //
         // That is not cosmetic. Build both ABIs for an emulator, change the
-        // Rust, then run a plain `./gradlew installDebug` (default
+        // Rust, then run a plain `./gradlew :lmchat:installDebug` (default
         // `arm64-v8a`): the x86_64 pair is left untouched, AGP packages it,
         // and on an x86_64 emulator the loader prefers it -- so the emulator
         // runs the **previous** native build while reporting success. A
@@ -215,16 +221,10 @@ val portalVersionCode: Int = run {
     major * 1_000_000 + minor * 1_000 + patch
 }
 
-/**
- * The release signing key, from the environment, never from the repository.
- *
- * `PORTAL_SIGNING_KEYSTORE` is the path of a keystore file; the release
- * workflow writes it from a secret just before building. With it unset a
- * release build still assembles, unsigned (`app-release-unsigned.apk`), which
- * is what a contributor without the key gets -- and the workflow refuses to
- * publish such an APK rather than attaching something that will not install.
- */
-val portalSigningKeystore: String? = System.getenv("PORTAL_SIGNING_KEYSTORE")?.ifBlank { null }
+// Read by `:lmchat` and `:companion` (after `evaluationDependsOn`), so both
+// apps always carry the same version.
+extra["portalVersionName"] = portalVersionName
+extra["portalVersionCode"] = portalVersionCode
 
 android {
     namespace = "tools.isekai.portalclient"
@@ -236,29 +236,11 @@ android {
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
-        applicationId = "tools.isekai.portalclient"
         minSdk = 29
-        targetSdk = 34
-        versionCode = portalVersionCode
-        versionName = portalVersionName
-    }
-
-    signingConfigs {
-        if (portalSigningKeystore != null) {
-            create("release") {
-                storeFile = file(portalSigningKeystore)
-                storePassword = System.getenv("PORTAL_SIGNING_STORE_PASSWORD")
-                keyAlias = System.getenv("PORTAL_SIGNING_KEY_ALIAS")
-                keyPassword = System.getenv("PORTAL_SIGNING_KEY_PASSWORD")
-            }
-        }
     }
 
     buildTypes {
         getByName("release") {
-            if (portalSigningKeystore != null) {
-                signingConfig = signingConfigs.getByName("release")
-            }
             // Off on purpose: R8 would have to be taught to keep JNA and the
             // generated UniFFI bindings, which it removes as unused, and the
             // native core is most of the APK anyway.
@@ -321,6 +303,9 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.2")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.2")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    // NotificationCompat/ServiceCompat for ShareService (already pulled in by
+    // activity-compose; named here because the app now uses it directly).
+    implementation("androidx.core:core-ktx:1.13.1")
     // Real Auth0 sign-in (Authorization Code + PKCE via a Custom Tab, plus
     // encrypted storage for the resulting session) -- same versions as the
     // camera app's own build.gradle.kts.

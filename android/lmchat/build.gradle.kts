@@ -1,0 +1,78 @@
+// ISEKAI LMChat, the chat app: a thin app around `:portal-shared`, which holds all the code and
+// the Rust core. This file only says which app it is: applicationId, name
+// (src/main/res/values), signing. `:companion` is the other app; keep the two
+// files in step.
+
+plugins {
+    id("com.android.application")
+}
+
+// The version and the NDK come from `:portal-shared`, so both apps always
+// match: version from the release tag (`-PportalVersion=v0.10.7`) or from
+// portal-client-ffi's Cargo.toml, versionCode derived from it.
+evaluationDependsOn(":portal-shared")
+val shared = project(":portal-shared")
+
+/**
+ * The release signing key, from the environment, never from the repository.
+ *
+ * `PORTAL_SIGNING_KEYSTORE` is the path of a keystore file; the release
+ * workflow writes it from a secret just before building. With it unset a
+ * release build still assembles, unsigned (`lmchat-release-unsigned.apk`),
+ * which is what a contributor without the key gets -- and the workflow
+ * refuses to publish such an APK rather than attaching something that will
+ * not install. Both apps are signed with the same key.
+ */
+val portalSigningKeystore: String? = System.getenv("PORTAL_SIGNING_KEYSTORE")?.ifBlank { null }
+
+android {
+    // Must differ from the library's (`tools.isekai.portalclient`); it only
+    // names this module's own R and BuildConfig, which nothing uses.
+    namespace = "tools.isekai.lmchat"
+    compileSdk = 34
+    // The app is what strips the native libraries when packaging, so it needs
+    // the NDK too (see the comment on ndkVersion in :portal-shared).
+    ndkVersion = shared.extensions.getByType<com.android.build.api.dsl.LibraryExtension>().ndkVersion
+
+    defaultConfig {
+        // New with the LMChat name (#428). Releases up to v0.10.6 were
+        // `tools.isekai.portalclient` ("Portal Client"), so Android sees this
+        // as a new app: install it, sign in and pair once, uninstall the old.
+        applicationId = "tools.isekai.lmchat"
+        minSdk = 29
+        targetSdk = 34
+        versionCode = shared.extra["portalVersionCode"] as Int
+        versionName = shared.extra["portalVersionName"] as String
+    }
+
+    signingConfigs {
+        if (portalSigningKeystore != null) {
+            create("release") {
+                storeFile = file(portalSigningKeystore)
+                storePassword = System.getenv("PORTAL_SIGNING_STORE_PASSWORD")
+                keyAlias = System.getenv("PORTAL_SIGNING_KEY_ALIAS")
+                keyPassword = System.getenv("PORTAL_SIGNING_KEY_PASSWORD")
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("release") {
+            if (portalSigningKeystore != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+            // Off on purpose, as in :portal-shared: R8 would remove JNA and
+            // the generated UniFFI bindings as unused.
+            isMinifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    implementation(project(":portal-shared"))
+}
