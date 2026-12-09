@@ -22,18 +22,23 @@ import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -897,43 +902,379 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         }
     }
 
+
+    fun send() {
+        val port = localPort ?: return
+        val userPrompt = prompt
+        // Captured before this turn's placeholder entries go in --
+        // this is what makes Ollama remember earlier turns at all
+        // (see askOllamaChatStream: it's resent as /api/chat's
+        // `messages` array every time, since Ollama itself keeps
+        // no state between requests).
+        val history = chatLog
+        // A placeholder "ollama" entry that gets filled in as tokens
+        // stream back, instead of one entry appended only once the
+        // whole response is done -- this is also what avoids the
+        // long-silent-wait issue that killed non-streamed replies:
+        // stream:true means real bytes keep crossing the tunnel the
+        // whole time, rather than sitting quiet for a minute-plus.
+        val who = backend.service
+        val target = backend
+        val targetModel = model
+        chatLog = chatLog + ("you" to userPrompt) + (who to "")
+        prompt = ""
+        busy = true
+        scope.launch {
+            try {
+                val stream = when (target) {
+                    Backend.OLLAMA -> askOllamaChatStream(port, targetModel, history, userPrompt, systemPrompt)
+                    Backend.LEMONADE -> askLemonadeChatStream(port, targetModel, history, userPrompt, systemPrompt)
+                }
+                stream.collect { delta ->
+                    val last = chatLog.last()
+                    chatLog = chatLog.dropLast(1) + (last.first to last.second + delta)
+                }
+            } catch (e: Exception) {
+                val last = chatLog.last()
+                val soFar = if (last.first == who) last.second else ""
+                Log.w("PortalChat", "chat request failed", e)
+                val networkJustChanged =
+                    SystemClock.elapsedRealtime() - lastNetworkChangeMs < NETWORK_CHANGE_BLAME_MS
+                chatLog = chatLog.dropLast(1) + (who to soFar) + ("error" to chatFailureText(e, networkJustChanged))
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun pair() {
+        status = ""
+        busy = true
+        scope.launch {
+            try {
+                val token = currentAuth0Token()
+                val updated = withContext(Dispatchers.IO) {
+                    pairWithCode(
+                        config = config.copy(auth0Token = token, register = register),
+                        endpointKeyPem = endpointKeyPem,
+                        code = pairingCode.trim(),
+                    )
+                }
+                config = updated
+                register = false
+                paired = true
+                // **Re-pairing is the documented recovery from a
+                // stale pairing, so make it land.** The redialer
+                // may be mid-backoff against the Endpoint that
+                // just got replaced; without this it waits out the
+                // rest of it and then tries the old config once
+                // more, and the "Paired with ..." below is
+                // overwritten by its countdown within a second --
+                // so a re-pair that worked reads on screen as a
+                // continuing failure.
+                wakeRetry++
+                // Written here rather than at connect time: this
+                // is the one moment the Endpoint ID is known to
+                // be the one a Grant was just made for.
+                //
+                // A failure is said out loud rather than
+                // swallowed. The Grant is real either way -- it is
+                // the control plane's, not this file's -- but a
+                // silent failure would promise that the next
+                // launch remembers, and then quietly want a
+                // pairing code again with nothing explaining why.
+                val kept = runCatching {
+                    pairedFile.writeText(updated.expectedEndpoint)
+                }.isSuccess
+                if (!kept) {
+                    // `writeText` truncates when it opens, so a
+                    // failure part-way through leaves an empty
+                    // file and the message below is true. A
+                    // failure to open at all leaves the *previous*
+                    // Endpoint sitting there -- so the next launch
+                    // would restore a pairing this one replaced,
+                    // name it on screen, and offer Connect against
+                    // a server that may no longer exist. Remove it
+                    // rather than let the message be a lie.
+                    runCatching { pairedFile.delete() }
+                }
+                statusIsError = false
+                // A standing grant now -- no listener id to show;
+                // the server's Endpoint ID is what a restart
+                // cannot invalidate.
+                status = "Paired with ${updated.expectedEndpoint}" +
+                    if (kept) "" else " (could not be saved -- this app will ask to pair again next launch)"
+            } catch (e: Exception) {
+                statusIsError = true
+                status = "Pair failed: ${signInMismatchHint(e) ?: e.message}"
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    fun connect() {
+        status = ""
+        // Says what is wanted; the redialer above does it. Waking
+        // it too, so tapping Connect during a backoff tries now
+        // rather than waiting the rest of it out -- and so the tap
+        // does something visible even when `wanted` was already
+        // true.
+        wanted = true
+        wakeRetry++
+    }
+
+    fun disconnect() {
+        // **Before anything else.** This is the one thing that
+        // stops the redialer, and it has to be false before
+        // `session` goes null or it would read that as a session
+        // to recover.
+        wanted = false
+        status = ""
+        val s = session
+        if (s == null) {
+            // Retrying rather than connected. There is nothing to
+            // tear down; clearing `wanted` above is the whole of
+            // it, and saying so is what tells the person it
+            // stopped.
+            statusIsError = false
+            status = "Disconnected"
+            return
+        }
+        busy = true
+        scope.launch {
+            // disconnect() now waits (bounded, up to a few
+            // seconds) for the tunnel to actually report itself
+            // torn down, not just for the cancel signal to be
+            // sent -- run it off the main thread like every other
+            // FFI call here, or this would freeze the UI for that
+            // whole wait.
+            withContext(Dispatchers.IO) { s.disconnect() }
+            session = null
+            localPort = null
+            statusIsError = false
+            status = "Disconnected"
+            busy = false
+        }
+    }
+
+    // When each action is allowed. These were on the buttons themselves; they
+    // are here because LMChat reaches them from a menu and a dialog too.
+    val canPair = !busy && !connecting && canAuthenticate &&
+        pairingCode.isNotBlank() && session == null
+    // **`canAuthenticate` is new here, and it is not new in spirit.**
+    // `paired` could previously only become true by way of a successful Pair,
+    // which is gated on it -- so Connect was unreachable while signed out
+    // without anyone saying so. A remembered pairing removes that accident:
+    // without this the button would be live on a signed-out launch, spend an
+    // attempt, and park on an auth error.
+    val canConnect = !busy && !connecting && paired && canAuthenticate &&
+        session == null
+    // **`wanted` too, and not gated on `connecting`.** While the redialer is
+    // retrying there is no session, so gating on one left the only way to
+    // stop it being to kill the app.
+    val canDisconnect = (session != null || wanted) && !busy
+    val canSend = localPort != null && !busy && prompt.isNotBlank()
+
+    fun signIn() {
+        authError = null
+        scope.launch {
+            try {
+                authStore.signIn()
+            } catch (e: Exception) {
+                authError = e.message
+            }
+        }
+    }
+
+    // Tap anywhere outside a field to drop focus and hide the keyboard. This
+    // Activity has no back stack (singleTop, one Activity total), so BACK is
+    // not a safe way to dismiss the keyboard here -- it can finish() the
+    // Activity instead, and that can happen on a delay that makes it look
+    // like a later, unrelated tap caused the app to exit.
+    val dismissKeyboardOnTap = Modifier.pointerInput(Unit) {
+        detectTapGestures(onTap = {
+            focusManager.clearFocus()
+            keyboardController?.hide()
+        })
+    }
+
+    if (isCompanionApp) {
+        // The Companion app has one job, and it goes first; account and
+        // pairing follow on the same scrolling page.
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(dismissKeyboardOnTap)
+                .verticalScroll(rememberScrollState())
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text(
+                context.getString(R.string.app_name),
+                style = MaterialTheme.typography.headlineSmall,
+            )
+            ShareSection(paired = paired, signedIn = authTokens != null)
+            HorizontalDivider()
+
+            // --- Account (Auth0) ---------------------------------------------
+            Text("Account", style = MaterialTheme.typography.titleMedium)
+            if (authTokens != null) {
+                Text("Signed in with Auth0.", style = MaterialTheme.typography.bodySmall)
+                Button(onClick = { authStore.signOut() }) { Text("Sign out") }
+            } else {
+                Button(
+                    onClick = {
+                        authError = null
+                        scope.launch {
+                            try {
+                                authStore.signIn()
+                            } catch (e: Exception) {
+                                authError = e.message
+                            }
+                        }
+                    },
+                    enabled = !authWorking,
+                ) { Text(if (authWorking) "Signing in…" else "Sign in with Auth0") }
+                LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
+                    manualToken = it
+                }
+                authError?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            }
+            Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
+            LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
+            Button(onClick = { pair() }, enabled = canPair) { Text("Pair") }
+
+            if (status.isNotBlank()) {
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        return
+    }
+
+    // --- ISEKAI LMChat ---------------------------------------------------
+    // The screen is the chat. Above it, one panel says whether there is a
+    // connection and offers the one next step (sign in, pair, connect or
+    // disconnect); everything else -- account, pairing, this phone's Endpoint
+    // ID -- is in the ⋮ menu.
+    var menuOpen by remember { mutableStateOf(false) }
+    var pairDialog by remember { mutableStateOf(false) }
+    var tokenDialog by remember { mutableStateOf(false) }
+    var idDialog by remember { mutableStateOf(false) }
+
+    // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
+    // as a reply streams in, with nothing to recompute per token.
+    val chatScroll = rememberScrollState()
+    LaunchedEffect(chatLog.size) { chatScroll.animateScrollTo(0) }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            // Tap anywhere outside a field to drop focus and hide the
-            // keyboard. This Activity has no back stack (singleTop, one
-            // Activity total), so BACK is not a safe way to dismiss the
-            // keyboard here -- it can finish() the Activity instead, and
-            // that can happen on a delay that makes it look like a later,
-            // unrelated tap caused the app to exit.
-            .pointerInput(Unit) {
-                detectTapGestures(onTap = {
-                    focusManager.clearFocus()
-                    keyboardController?.hide()
-                })
-            }
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .then(dismissKeyboardOnTap)
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Text(
-            context.getString(R.string.app_name),
-            style = MaterialTheme.typography.headlineSmall,
-        )
-
-        // The Companion app has one job, and it goes first.
-        if (isCompanionApp) {
-            ShareSection(paired = paired, signedIn = authTokens != null)
-            HorizontalDivider()
+        // --- Connection status + menu -----------------------------------
+        Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            val (dot, headline) = when {
+                !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
+                !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
+                session != null -> Color(0xFF2E7D32) to "Connected"
+                wanted || connecting -> Color(0xFFF9A825) to "Connecting…"
+                else -> MaterialTheme.colorScheme.outline to "Not connected"
+            }
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.weight(1f),
+            ) {
+                Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(Modifier.size(10.dp).background(dot, CircleShape))
+                        Text(headline, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        when {
+                            !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
+                                Text(if (authWorking) "Signing in…" else "Sign in")
+                            }
+                            !paired -> Button(onClick = { pairDialog = true }) { Text("Pair…") }
+                            session != null || wanted ->
+                                OutlinedButton(onClick = { disconnect() }, enabled = canDisconnect) { Text("Disconnect") }
+                            else -> Button(onClick = { connect() }, enabled = canConnect) { Text("Connect") }
+                        }
+                    }
+                    // **Only while the session it describes is the live one.**
+                    // A route with no session is either stale or about to be,
+                    // and a line that lingers after the tunnel is gone is
+                    // worse than no line -- while a route that arrived before
+                    // its session was adopted is the only one there will be,
+                    // so it is held until this is true rather than dropped.
+                    routeLine(route, rttMs)
+                        ?.takeIf { session != null && newsAttempt == liveAttempt }
+                        ?.let {
+                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    if (status.isNotBlank()) {
+                        Text(
+                            status,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    authError?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+            Box {
+                TextButton(onClick = { menuOpen = true }) {
+                    Text("⋮", style = MaterialTheme.typography.titleLarge)
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    if (authTokens != null) {
+                        DropdownMenuItem(
+                            text = { Text("Sign out") },
+                            onClick = { menuOpen = false; authStore.signOut() },
+                        )
+                    } else {
+                        DropdownMenuItem(
+                            text = { Text("Sign in with Auth0") },
+                            enabled = !authWorking,
+                            onClick = { menuOpen = false; signIn() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Use an access token…") },
+                            onClick = { menuOpen = false; tokenDialog = true },
+                        )
+                    }
+                    DropdownMenuItem(
+                        text = { Text("Pair with a code…") },
+                        // Re-pairing replaces the Endpoint a live session is
+                        // using; Disconnect first, as the field always required.
+                        enabled = session == null,
+                        onClick = { menuOpen = false; pairDialog = true },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("This phone's Endpoint ID") },
+                        onClick = { menuOpen = false; idDialog = true },
+                    )
+                }
+            }
         }
 
-        if (!isCompanionApp) {
-        Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
-
-        // --- Chat --------------------------------------------------------
-        Text("Chat (via ${backend.label}, tunneled over the P2P portal)", style = MaterialTheme.typography.titleMedium)
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        // --- Service and model --------------------------------------------
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             for (b in Backend.entries) {
                 FilterChip(
                     selected = backend == b,
@@ -946,20 +1287,13 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     enabled = !wanted && !busy,
                 )
             }
-        }
-
-        if (localPort != null) {
-            var expanded by remember { mutableStateOf(false) }
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("Model", style = MaterialTheme.typography.bodyMedium)
-                Box {
+            if (localPort != null) {
+                var expanded by remember { mutableStateOf(false) }
+                Box(Modifier.weight(1f, fill = false)) {
                     OutlinedButton(
                         onClick = { expanded = true },
                         enabled = models.isNotEmpty() && !busy,
-                    ) { Text(model) }
+                    ) { Text(model, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                     DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
                         for (m in models) {
                             DropdownMenuItem(
@@ -974,20 +1308,39 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     }
                 }
             }
-            modelsError?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+        modelsError?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+
+        // --- Chat -----------------------------------------------------------
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(chatScroll, reverseScrolling = true),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (chatLog.isEmpty()) {
+                Text(
+                    if (localPort == null) "Connect to your server to start chatting." else "Ask something.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            for ((who, text) in chatLog) {
+                Text(
+                    "$who: $text",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (who == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
             }
         }
 
-        for ((who, text) in chatLog) {
-            Text(
-                "$who: $text",
-                style = MaterialTheme.typography.bodySmall,
-                color = if (who == "error") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-            )
-        }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             OutlinedTextField(
                 value = prompt,
                 onValueChange = { prompt = it },
@@ -996,250 +1349,54 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 singleLine = true,
                 enabled = localPort != null && !busy,
             )
-            Button(
-                onClick = {
-                    val port = localPort ?: return@Button
-                    val userPrompt = prompt
-                    // Captured before this turn's placeholder entries go in --
-                    // this is what makes Ollama remember earlier turns at all
-                    // (see askOllamaChatStream: it's resent as /api/chat's
-                    // `messages` array every time, since Ollama itself keeps
-                    // no state between requests).
-                    val history = chatLog
-                    // A placeholder "ollama" entry that gets filled in as tokens
-                    // stream back, instead of one entry appended only once the
-                    // whole response is done -- this is also what avoids the
-                    // long-silent-wait issue that killed non-streamed replies:
-                    // stream:true means real bytes keep crossing the tunnel the
-                    // whole time, rather than sitting quiet for a minute-plus.
-                    val who = backend.service
-                    val target = backend
-                    val targetModel = model
-                    chatLog = chatLog + ("you" to userPrompt) + (who to "")
-                    prompt = ""
-                    busy = true
-                    scope.launch {
-                        try {
-                            val stream = when (target) {
-                                Backend.OLLAMA -> askOllamaChatStream(port, targetModel, history, userPrompt, systemPrompt)
-                                Backend.LEMONADE -> askLemonadeChatStream(port, targetModel, history, userPrompt, systemPrompt)
-                            }
-                            stream.collect { delta ->
-                                val last = chatLog.last()
-                                chatLog = chatLog.dropLast(1) + (last.first to last.second + delta)
-                            }
-                        } catch (e: Exception) {
-                            val last = chatLog.last()
-                            val soFar = if (last.first == who) last.second else ""
-                            Log.w("PortalChat", "chat request failed", e)
-                            val networkJustChanged =
-                                SystemClock.elapsedRealtime() - lastNetworkChangeMs < NETWORK_CHANGE_BLAME_MS
-                            chatLog = chatLog.dropLast(1) + (who to soFar) + ("error" to chatFailureText(e, networkJustChanged))
-                        } finally {
-                            busy = false
-                        }
-                    }
-                },
-                enabled = localPort != null && !busy && prompt.isNotBlank(),
-            ) { Text("Send") }
+            Button(onClick = { send() }, enabled = canSend) { Text("Send") }
         }
+    }
 
-        HorizontalDivider()
-        }
+    if (pairDialog) {
+        AlertDialog(
+            onDismissRequest = { pairDialog = false },
+            title = { Text("Pair with a server") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Enter the pairing code from your server.", style = MaterialTheme.typography.bodyMedium)
+                    LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { pairDialog = false; pair() }, enabled = canPair) { Text("Pair") }
+            },
+            dismissButton = { TextButton(onClick = { pairDialog = false }) { Text("Cancel") } },
+        )
+    }
 
-        // --- Account (Auth0) ---------------------------------------------
-        Text("Account", style = MaterialTheme.typography.titleMedium)
-        if (authTokens != null) {
-            Text("Signed in with Auth0.", style = MaterialTheme.typography.bodySmall)
-            Button(onClick = { authStore.signOut() }) { Text("Sign out") }
-        } else {
-            Button(
-                onClick = {
-                    authError = null
-                    scope.launch {
-                        try {
-                            authStore.signIn()
-                        } catch (e: Exception) {
-                            authError = e.message
-                        }
-                    }
-                },
-                enabled = !authWorking,
-            ) { Text(if (authWorking) "Signing in…" else "Sign in with Auth0") }
-            LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
-                manualToken = it
-            }
-            authError?.let {
-                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-            }
-        }
+    if (tokenDialog) {
+        AlertDialog(
+            onDismissRequest = { tokenDialog = false },
+            title = { Text("Access token") },
+            text = {
+                LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
+                    manualToken = it
+                }
+            },
+            confirmButton = { TextButton(onClick = { tokenDialog = false }) { Text("Done") } },
+        )
+    }
 
-        if (isCompanionApp) {
-            Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
-        }
-        LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
-
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Button(
-                onClick = {
-                    status = ""
-                    busy = true
-                    scope.launch {
-                        try {
-                            val token = currentAuth0Token()
-                            val updated = withContext(Dispatchers.IO) {
-                                pairWithCode(
-                                    config = config.copy(auth0Token = token, register = register),
-                                    endpointKeyPem = endpointKeyPem,
-                                    code = pairingCode.trim(),
-                                )
-                            }
-                            config = updated
-                            register = false
-                            paired = true
-                            // **Re-pairing is the documented recovery from a
-                            // stale pairing, so make it land.** The redialer
-                            // may be mid-backoff against the Endpoint that
-                            // just got replaced; without this it waits out the
-                            // rest of it and then tries the old config once
-                            // more, and the "Paired with ..." below is
-                            // overwritten by its countdown within a second --
-                            // so a re-pair that worked reads on screen as a
-                            // continuing failure.
-                            wakeRetry++
-                            // Written here rather than at connect time: this
-                            // is the one moment the Endpoint ID is known to
-                            // be the one a Grant was just made for.
-                            //
-                            // A failure is said out loud rather than
-                            // swallowed. The Grant is real either way -- it is
-                            // the control plane's, not this file's -- but a
-                            // silent failure would promise that the next
-                            // launch remembers, and then quietly want a
-                            // pairing code again with nothing explaining why.
-                            val kept = runCatching {
-                                pairedFile.writeText(updated.expectedEndpoint)
-                            }.isSuccess
-                            if (!kept) {
-                                // `writeText` truncates when it opens, so a
-                                // failure part-way through leaves an empty
-                                // file and the message below is true. A
-                                // failure to open at all leaves the *previous*
-                                // Endpoint sitting there -- so the next launch
-                                // would restore a pairing this one replaced,
-                                // name it on screen, and offer Connect against
-                                // a server that may no longer exist. Remove it
-                                // rather than let the message be a lie.
-                                runCatching { pairedFile.delete() }
-                            }
-                            statusIsError = false
-                            // A standing grant now -- no listener id to show;
-                            // the server's Endpoint ID is what a restart
-                            // cannot invalidate.
-                            status = "Paired with ${updated.expectedEndpoint}" +
-                                if (kept) "" else " (could not be saved -- this app will ask to pair again next launch)"
-                        } catch (e: Exception) {
-                            statusIsError = true
-                            status = "Pair failed: ${signInMismatchHint(e) ?: e.message}"
-                        } finally {
-                            busy = false
-                        }
-                    }
-                },
-                enabled = !busy && !connecting && canAuthenticate &&
-                    pairingCode.isNotBlank() && session == null,
-            ) { Text("Pair") }
-
-            // Connect/Disconnect drive the chat session; the Companion app's
-            // session lives in ShareService instead.
-            if (!isCompanionApp) {
-            Button(
-                onClick = {
-                    status = ""
-                    // Says what is wanted; the redialer above does it. Waking
-                    // it too, so tapping Connect during a backoff tries now
-                    // rather than waiting the rest of it out -- and so the tap
-                    // does something visible even when `wanted` was already
-                    // true.
-                    wanted = true
-                    wakeRetry++
-                },
-                // **`canAuthenticate` is new here, and it is not new in
-                // spirit.** `paired` could previously only become true by way
-                // of a successful Pair, which is gated on it -- so Connect was
-                // unreachable while signed out without anyone saying so. A
-                // remembered pairing removes that accident: without this the
-                // button would be live on a signed-out launch, spend an
-                // attempt, and park on an auth error.
-                enabled = !busy && !connecting && paired && canAuthenticate &&
-                    session == null,
-            ) { Text("Connect") }
-
-            Button(
-                onClick = {
-                    // **Before anything else.** This is the one thing that
-                    // stops the redialer, and it has to be false before
-                    // `session` goes null or it would read that as a session
-                    // to recover.
-                    wanted = false
-                    status = ""
-                    val s = session
-                    if (s == null) {
-                        // Retrying rather than connected. There is nothing to
-                        // tear down; clearing `wanted` above is the whole of
-                        // it, and saying so is what tells the person it
-                        // stopped.
-                        statusIsError = false
-                        status = "Disconnected"
-                        return@Button
-                    }
-                    busy = true
-                    scope.launch {
-                        // disconnect() now waits (bounded, up to a few
-                        // seconds) for the tunnel to actually report itself
-                        // torn down, not just for the cancel signal to be
-                        // sent -- run it off the main thread like every other
-                        // FFI call here, or this would freeze the UI for that
-                        // whole wait.
-                        withContext(Dispatchers.IO) { s.disconnect() }
-                        session = null
-                        localPort = null
-                        statusIsError = false
-                        status = "Disconnected"
-                        busy = false
-                    }
-                },
-                // **`wanted` too, and not gated on `connecting`.** While the
-                // redialer is retrying there is no session, so gating on one
-                // left the only way to stop it being to kill the app.
-                enabled = (session != null || wanted) && !busy,
-            ) { Text("Disconnect") }
-            }
-        }
-
-        if (status.isNotBlank()) {
-            Text(
-                status,
-                style = MaterialTheme.typography.bodySmall,
-                color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        // **Only while the session it describes is the live one.** A route
-        // with no session is either stale or about to be, and a line that
-        // lingers after the tunnel is gone is worse than no line -- while a
-        // route that arrived before its session was adopted is the only one
-        // there will be, so it is held until this is true rather than
-        // dropped.
-        routeLine(route, rttMs)
-            ?.takeIf { session != null && newsAttempt == liveAttempt }
-            ?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+    if (idDialog) {
+        AlertDialog(
+            onDismissRequest = { idDialog = false },
+            title = { Text("This phone's Endpoint ID") },
+            text = { Text(endpointId, style = MaterialTheme.typography.bodySmall) },
+            confirmButton = {
+                TextButton(onClick = {
+                    context.getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
+                    idDialog = false
+                }) { Text("Copy") }
+            },
+            dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
+        )
     }
 }
 
