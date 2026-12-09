@@ -9,7 +9,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -82,19 +81,15 @@ fun Modifier.isekaiBackground(): Modifier = drawBehind {
 
 /**
  * A glass panel: translucent teal over the background, a bright top-left
- * edge fading out, and a soft teal glow. [strong] is for the one panel a
+ * edge fading out. [strong] is for the one panel a
  * screen is about.
  */
 fun Modifier.glass(
     shape: Shape = RoundedCornerShape(16.dp),
     strong: Boolean = false,
 ): Modifier = this
-    .shadow(
-        elevation = if (strong) 14.dp else 6.dp,
-        shape = shape,
-        ambientColor = IsekaiColors.Teal,
-        spotColor = IsekaiColors.Teal,
-    )
+    // No drop shadow: under a translucent panel it shows through as a dark
+    // box. The bright edge below does the lifting instead.
     .clip(shape)
     .background(
         Brush.linearGradient(

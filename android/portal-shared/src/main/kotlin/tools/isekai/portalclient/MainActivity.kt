@@ -278,6 +278,9 @@ class MainActivity : ComponentActivity() {
                 Surface(
                     modifier = Modifier.fillMaxSize().isekaiBackground(),
                     color = Color.Transparent,
+                    // Explicit: a transparent Surface would otherwise hand
+                    // its content the ambient default, black.
+                    contentColor = MaterialTheme.colorScheme.onSurface,
                 ) {
                     val context = LocalContext.current
                     val consent = remember { PrivacyConsentStore(context) }
