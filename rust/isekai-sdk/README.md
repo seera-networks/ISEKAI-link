@@ -59,7 +59,7 @@ download rather than a checkout.
 
 `portal-client` ships as a binary on the
 [Releases page](https://github.com/seera-networks/ISEKAI-link/releases) —
-`portal-windows-latest.zip`, `portal-ubuntu-24.04.zip` (x86-64), `portal-ubuntu-24.04-arm.zip`
+`portal-windows-latest.zip`, `portal-ubuntu-24.04.zip` (x86-64), `portal-ubuntu-22.04-arm.zip`
 (arm64), `portal-macos-15.zip`.
 Extract one and put its directory on your `PATH`. (Building it from this
 repository works too; `docs/Build.md` has that path.)
