@@ -14,10 +14,12 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.graphics.Color as AndroidColor
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -247,10 +249,17 @@ private enum class Attempt {
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // targetSdk 35+ draws every app edge to edge whether it asks or not
-        // (and 36 removes the opt-out), so ask for it here too: the same
-        // look on older Android, and system-bar icons that follow the theme.
-        // The insets themselves are handled by the safeDrawingPadding below.
-        enableEdgeToEdge()
+        // (and 36 removes the opt-out), so ask for it here too, for the same
+        // look on older Android. The insets themselves are handled by the
+        // safeDrawingPadding below.
+        //
+        // The status bar now sits over the window's title bar, which is dark:
+        // the app sets no theme, so it gets the platform default,
+        // DeviceDefault.Light.DarkActionBar. The default style would pick dark
+        // icons whenever the phone is in light mode -- dark on dark -- so ask
+        // for light ones. The navigation bar sits over the app's light content
+        // and keeps the default.
+        enableEdgeToEdge(statusBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT))
         super.onCreate(savedInstanceState)
         handleIfAuthRedirect(intent)
         setContent {
