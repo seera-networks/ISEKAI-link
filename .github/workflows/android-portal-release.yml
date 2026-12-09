@@ -49,7 +49,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ~/.gradle/wrapper/dists
-          key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android-portal/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties') }}
       # **Restore-only, from the entry `android.yml` keeps warm.** A cold
       # release build resolves every plugin and library from Maven Central,
       # and the shared runner IPs get 429 Too Many Requests there (the first
@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ~/.gradle/caches/modules-2
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/*.gradle.kts', 'android/**/*.gradle.kts', 'android-portal/*.gradle.kts', 'android-portal/**/*.gradle.kts', 'android/gradle.properties', 'android-portal/gradle.properties') }}
+          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/*.gradle.kts', 'android/**/*.gradle.kts', 'android/gradle.properties') }}
           restore-keys: gradle-deps-${{ runner.os }}-
       - uses: actions/setup-java@v5
         with:
@@ -76,8 +76,8 @@ jobs:
       # variables point at the NDK the app pins.
       - name: Install the NDK this app pins
         run: |
-          ndk=$(sed -nE 's/.*ndkVersion = "([^"]+)".*/\1/p' android-portal/app/build.gradle.kts)
-          test -n "$ndk" || { echo "::error::no ndkVersion in android-portal/app/build.gradle.kts"; exit 1; }
+          ndk=$(sed -nE 's/.*ndkVersion = "([^"]+)".*/\1/p' android/portal-shared/build.gradle.kts)
+          test -n "$ndk" || { echo "::error::no ndkVersion in android/portal-shared/build.gradle.kts"; exit 1; }
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
@@ -133,6 +133,8 @@ jobs:
       # `workflow_dispatch` from a branch the build falls back to the version
       # in `portal-client-ffi`'s Cargo.toml. A release task on the command line
       # is what makes `generateJniLibs` build the core with `--release`.
+      # The two app modules by name: android/ is one Gradle root for every
+      # Android app, and a bare `assembleRelease` would build the camera app too.
       - name: Assemble
         env:
           PORTAL_SIGNING_STORE_PASSWORD: ${{ secrets.PORTAL_SIGNING_STORE_PASSWORD }}
@@ -147,31 +149,30 @@ jobs:
           # clears it: the 2026-12-02 failure passed on a plain rerun. A real
           # compile error fails all three, at least 3 minutes later than it would.
           for attempt in 1 2 3; do
-            if ./gradlew --no-daemon "${version[@]}" assembleRelease; then exit 0; fi
+            if ./gradlew --no-daemon "${version[@]}" :portal:assembleRelease :companion:assembleRelease; then exit 0; fi
             if [ "$attempt" -lt 3 ]; then
               echo "::warning::assembleRelease failed (attempt $attempt); retrying in $((attempt * 60)) s"
               sleep $((attempt * 60))
             fi
           done
           exit 1
-        working-directory: android-portal
+        working-directory: android
 
       - name: Check and name the APKs
         if: steps.key.outputs.signed == 'true'
         run: |
           set -euo pipefail
-          # Two apps from one codebase, as Gradle flavors: `chat` is ISEKAI
-          # Portal (tools.isekai.portalclient, the asset name it always had) and
+          # Two apps, two modules: `portal` is ISEKAI Portal
+          # (tools.isekai.portalclient, the asset name it always had) and
           # `companion` is ISEKAI Portal Companion (...portalclient.companion).
-          # Flavored builds land in apk/<flavor>/release/, not apk/release/.
           # The certificate is printed so the run log records which key signed
           # each; a mismatch with the last release is the thing to catch here.
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           mkdir -p dist
-          for pair in chat:isekai-portal-android companion:isekai-portal-companion-android; do
-            flavor=${pair%%:*}; base=${pair#*:}
-            apk=android-portal/app/build/outputs/apk/$flavor/release/app-$flavor-release.apk
-            test -f "$apk" || { echo "::error::no signed $flavor APK at $apk"; ls -lR android-portal/app/build/outputs/apk/; exit 1; }
+          for pair in portal:isekai-portal-android companion:isekai-portal-companion-android; do
+            module=${pair%%:*}; base=${pair#*:}
+            apk=android/$module/build/outputs/apk/release/$module-release.apk
+            test -f "$apk" || { echo "::error::no signed $module APK at $apk"; ls -lR "android/$module/build/outputs/apk/"; exit 1; }
             "$apksigner" verify --print-certs "$apk"
             name="$base-${GITHUB_REF_NAME}.apk"
             cp "$apk" "dist/$name"

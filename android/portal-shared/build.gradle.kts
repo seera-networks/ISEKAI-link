@@ -58,7 +58,7 @@ val rustTargetOf = mapOf(
  * in hand, and the only way to drive a network change on demand -- therefore
  * means building a second ABI:
  *
- *     ./gradlew -PportalAbis=arm64-v8a,x86_64 assembleDebug
+ *     ./gradlew -PportalAbis=arm64-v8a,x86_64 :portal:assembleDebug
  *
  * A property rather than a second hardcoded entry, because each ABI is a full
  * native build of msquic and quictls: paying for both on every phone build
@@ -124,7 +124,7 @@ val generateJniLibs by tasks.registering(Exec::class) {
         // different `-PportalAbis` simply stays and gets packaged.
         //
         // That is not cosmetic. Build both ABIs for an emulator, change the
-        // Rust, then run a plain `./gradlew installDebug` (default
+        // Rust, then run a plain `./gradlew :portal:installDebug` (default
         // `arm64-v8a`): the x86_64 pair is left untouched, AGP packages it,
         // and on an x86_64 emulator the loader prefers it -- so the emulator
         // runs the **previous** native build while reporting success. A

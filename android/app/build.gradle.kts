@@ -74,7 +74,7 @@ val generateJniLibs by tasks.registering(Exec::class) {
         // rather than linking it statically, and libisekai_client_ffi.so
         // dlopens that at runtime -- confirmed the hard way by a `library
         // "libmsquic.so" not found` UnsatisfiedLinkError crashing the app on
-        // launch. Same fix as android-portal/app/build.gradle.kts's
+        // launch. Same fix as android/portal-shared/build.gradle.kts's
         // generateJniLibs task; mirrored here since this workspace-level
         // build shares rustDir's target/ directly rather than a per-crate one.
         val libmsquic = fileTree("$rustDir/target/aarch64-linux-android/debug/build") {

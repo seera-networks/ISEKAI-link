@@ -45,11 +45,12 @@ on:
       - 'rust/Cargo.toml'
       - '.cargo/config.toml'
       - 'android/**'
-      # The second Android client and the crates only it pulls in. `portal-core`
-      # and `portal-client-ffi` are not in the camera app's graph, and
-      # `portal-client-ffi` is its own workspace with its own lockfile, so
-      # `cargo check --workspace` never builds it either.
-      - 'android-portal/**'
+      # The Portal apps (`android/portal-shared`, `android/portal`,
+      # `android/companion`) are under `android/**` above since #428; these are
+      # the crates only they pull in. `portal-core` and `portal-client-ffi` are
+      # not in the camera app's graph, and `portal-client-ffi` is its own
+      # workspace with its own lockfile, so `cargo check --workspace` never
+      # builds it either.
       - 'rust/portal-core/**'
       - 'rust/portal-client-ffi/**'
       # `isekai-privacy`, which **both** apps reach -- `portal-core` and
@@ -94,11 +95,12 @@ on:
       - 'rust/Cargo.toml'
       - '.cargo/config.toml'
       - 'android/**'
-      # The second Android client and the crates only it pulls in. `portal-core`
-      # and `portal-client-ffi` are not in the camera app's graph, and
-      # `portal-client-ffi` is its own workspace with its own lockfile, so
-      # `cargo check --workspace` never builds it either.
-      - 'android-portal/**'
+      # The Portal apps (`android/portal-shared`, `android/portal`,
+      # `android/companion`) are under `android/**` above since #428; these are
+      # the crates only they pull in. `portal-core` and `portal-client-ffi` are
+      # not in the camera app's graph, and `portal-client-ffi` is its own
+      # workspace with its own lockfile, so `cargo check --workspace` never
+      # builds it either.
       - 'rust/portal-core/**'
       - 'rust/portal-client-ffi/**'
       # `isekai-privacy`, which **both** apps reach -- `portal-core` and
@@ -181,8 +183,8 @@ jobs:
       # megabytes per entry, per job, against the 10GB the repository shares
       # with the rust-cache and vcpkg stores (`camera-apps.yml` reasons about
       # exactly that quota). Its key is also hashed over every `*.gradle*` in
-      # the tree with no job discriminator, so editing `android-portal`'s build
-      # files would miss `android`'s cache and re-fetch the zip this exists to
+      # the tree with no job discriminator, so editing one app's build files
+      # would miss the other job's cache and re-fetch the zip this exists to
       # stop fetching.
       #
       # So: just the distribution, keyed on the two files that decide which one
@@ -205,7 +207,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.gradle/wrapper/dists
-          key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android-portal/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties') }}
       # **And the dependencies, which is the other half of the same problem.**
       # The step above keeps Gradle itself; without this one, every run of both
       # jobs resolves the whole AGP graph from Maven Central again, and under
@@ -239,7 +241,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.gradle/caches/modules-2
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/*.gradle.kts', 'android/**/*.gradle.kts', 'android-portal/*.gradle.kts', 'android-portal/**/*.gradle.kts', 'android/gradle.properties', 'android-portal/gradle.properties') }}
+          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/*.gradle.kts', 'android/**/*.gradle.kts', 'android/gradle.properties') }}
           restore-keys: gradle-deps-${{ runner.os }}-
       - uses: actions/setup-java@v4
         with:
@@ -275,8 +277,11 @@ jobs:
       # Assembling runs `generateUniFfiBindings` on the way, so a Kotlin file
       # that no longer matches the Rust interface fails here rather than on a
       # phone.
+      # `:app:` and not a bare `assembleDebug`: android/ is one Gradle root
+      # for every Android app since #428, and a bare task would build the
+      # Portal apps too (another NDK, another full native build).
       - name: Assemble
-        run: ./gradlew --no-daemon assembleDebug
+        run: ./gradlew --no-daemon :app:assembleDebug
         working-directory: android
       - uses: actions/upload-artifact@v4
         with:
@@ -298,7 +303,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.gradle/wrapper/dists
-          key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties', 'android-portal/gradle/wrapper/gradle-wrapper.properties') }}
+          key: gradle-dist-${{ runner.os }}-${{ hashFiles('android/gradle/wrapper/gradle-wrapper.properties') }}
       # **And the dependencies, which is the other half of the same problem.**
       # The step above keeps Gradle itself; without this one, every run of both
       # jobs resolves the whole AGP graph from Maven Central again, and under
@@ -332,7 +337,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.gradle/caches/modules-2
-          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/*.gradle.kts', 'android/**/*.gradle.kts', 'android-portal/*.gradle.kts', 'android-portal/**/*.gradle.kts', 'android/gradle.properties', 'android-portal/gradle.properties') }}
+          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/*.gradle.kts', 'android/**/*.gradle.kts', 'android/gradle.properties') }}
           restore-keys: gradle-deps-${{ runner.os }}-
       - uses: actions/setup-java@v4
         with:
@@ -342,15 +347,15 @@ jobs:
       # **This job does install an NDK, unlike `app` above, and for the reason
       # that one gives for not installing one.** The hazard there is two NDKs,
       # with cargo-ndk compiling against one while quictls configures against
-      # the other. `android-portal` pins `ndkVersion = 29.0.14206865` -- it has
+      # the other. `android/portal-shared` pins `ndkVersion = 29.0.14206865` -- it has
       # to, or AGP has no `llvm-strip` and packages a ~200MB unstripped `.so`
       # -- so AGP will use that one whatever the runner ships. Installing it
       # and pointing both NDK variables at it is what makes the two halves
       # agree; leaving the runner's default in place is what would split them.
       - name: Install the NDK this app pins
         run: |
-          ndk=$(sed -nE 's/.*ndkVersion = "([^"]+)".*/\1/p' android-portal/app/build.gradle.kts)
-          test -n "$ndk" || { echo "::error::no ndkVersion in android-portal/app/build.gradle.kts"; exit 1; }
+          ndk=$(sed -nE 's/.*ndkVersion = "([^"]+)".*/\1/p' android/portal-shared/build.gradle.kts)
+          test -n "$ndk" || { echo "::error::no ndkVersion in android/portal-shared/build.gradle.kts"; exit 1; }
           echo "pinned NDK: $ndk"
           # No --channel: 29.0.14206865 is the stable r29, and sdkmanager's
           # default channel has it. The r29 rc builds are the *lower* version
@@ -386,18 +391,19 @@ jobs:
       # doubles a full native build of msquic and quictls, which is not worth
       # paying for on every push.
       - name: Cross-compile the core
-        run: ./gradlew --no-daemon :app:generateJniLibs
-        working-directory: android-portal
+        run: ./gradlew --no-daemon :portal-shared:generateJniLibs
+        working-directory: android
       # Assembling runs `generateUniFfiBindings` on the way, so a Kotlin file
       # that no longer matches the Rust interface fails here rather than on a
       # phone.
       - name: Assemble
-        run: ./gradlew --no-daemon assembleDebug
-        working-directory: android-portal
+        run: ./gradlew --no-daemon :portal:assembleDebug :companion:assembleDebug
+        working-directory: android
       - uses: actions/upload-artifact@v4
         with:
           name: IsekaiPortalClient-debug-apk
-          # Two flavors (chat, companion), so each debug APK is under
-          # apk/<flavor>/debug/. The old apk/debug/ path matches nothing now.
-          path: android-portal/app/build/outputs/apk/*/debug/*.apk
+          # Two apps since #428: ISEKAI Portal and ISEKAI Portal Companion.
+          path: |
+            android/portal/build/outputs/apk/debug/*.apk
+            android/companion/build/outputs/apk/debug/*.apk
           if-no-files-found: error

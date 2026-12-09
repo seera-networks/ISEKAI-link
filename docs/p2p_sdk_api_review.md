@@ -22,7 +22,7 @@ ISEKAI link p2p を**外部に提供する SDK として使えるようにする
 ## 2. 層の構成
 
 ```
-  Kotlin / Swift アプリ (android/, android-portal/, ios/)
+  Kotlin / Swift アプリ (android/, ios/)
         │  uniffi
   ┌─────┴──────────────────────────────────────────────┐
   │ isekai-client-ffi (1,133 行)  portal-client-ffi (788 行)  ← 事実上の SDK、2 本
