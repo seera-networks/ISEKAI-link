@@ -363,7 +363,7 @@ class ShareService : Service() {
             STOPPED_NOTIFICATION_ID,
             NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_error)
-                .setContentTitle("ISEKAI Portal stopped sharing")
+                .setContentTitle("${getString(R.string.app_name)} stopped sharing")
                 .setContentText("Android stopped it in the background. Tap to open.")
                 .setAutoCancel(true)
                 .setContentIntent(openApp())
@@ -378,7 +378,7 @@ class ShareService : Service() {
         )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle("ISEKAI Portal")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openApp())

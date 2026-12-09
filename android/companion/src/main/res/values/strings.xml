@@ -1,5 +1,5 @@
 <resources>
     <!-- Overrides :portal-shared's defaults. Which app this is. -->
-    <string name="app_name">ISEKAI Portal Companion</string>
+    <string name="app_name">ISEKAI Companion</string>
     <bool name="is_companion">true</bool>
 </resources>

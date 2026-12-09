@@ -1,6 +1,6 @@
-// ISEKAI Portal Companion: a thin app around `:portal-shared`, which holds all the code and
+// ISEKAI Companion: a thin app around `:portal-shared`, which holds all the code and
 // the Rust core. This file only says which app it is: applicationId, name
-// (src/main/res/values), signing. `:portal` is the other app; keep the two
+// (src/main/res/values), signing. `:lmchat` is the other app; keep the two
 // files in step.
 
 plugins {
@@ -28,7 +28,7 @@ val portalSigningKeystore: String? = System.getenv("PORTAL_SIGNING_KEYSTORE")?.i
 android {
     // Must differ from the library's (`tools.isekai.portalclient`); it only
     // names this module's own R and BuildConfig, which nothing uses.
-    namespace = "tools.isekai.portalclient.companion"
+    namespace = "tools.isekai.companion"
     compileSdk = 34
     // The app is what strips the native libraries when packaging, so it needs
     // the NDK too (see the comment on ndkVersion in :portal-shared).
@@ -36,7 +36,7 @@ android {
 
     defaultConfig {
         // Its own app beside the chat app: own sign-in, Endpoint key and pairing.
-        applicationId = "tools.isekai.portalclient.companion"
+        applicationId = "tools.isekai.companion"
         minSdk = 29
         targetSdk = 34
         versionCode = shared.extra["portalVersionCode"] as Int

@@ -90,7 +90,7 @@ private const val TAG = "PortalFFI"
 
 /**
  * Which LLM server on the Jetson the chat goes to. Each is its own entry in
- * portal-server's catalogue (android/portal/demo-catalogue.toml), and a
+ * portal-server's catalogue (android/lmchat/demo-catalogue.toml), and a
  * session forwards exactly one service, so switching means reconnecting --
  * the picker is only enabled while disconnected. Pairing is per Endpoint, not
  * per service, so one pairing covers both.
@@ -153,7 +153,7 @@ private fun signInMismatchHint(e: Throwable): String? =
         Log.w(TAG, "sign-in mismatch, answering with the hint: ${e.message}")
         "this phone was set up with a different sign-in (an organization or a " +
             "personal account). Sign out and sign in the same way as the first " +
-            "time, or clear this app's data (Settings > Apps > Portal Client > " +
+            "time, or clear this app's data (Settings > Apps > this app > " +
             "Storage) to start over."
     } else {
         null
@@ -312,7 +312,7 @@ class MainActivity : ComponentActivity() {
 fun PortalScreen(keyFile: File, pairedFile: File) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // Which app this is: ISEKAI Portal (chat) or ISEKAI Portal Companion.
+    // Which app this is: ISEKAI LMChat (chat) or ISEKAI Companion.
     // Set per app module in res/values; see portal-shared/build.gradle.kts.
     val isCompanionApp = context.resources.getBoolean(R.bool.is_companion)
     val authStore = remember { AuthStore.shared(context) }

@@ -149,7 +149,7 @@ jobs:
           # clears it: the 2026-12-02 failure passed on a plain rerun. A real
           # compile error fails all three, at least 3 minutes later than it would.
           for attempt in 1 2 3; do
-            if ./gradlew --no-daemon "${version[@]}" :portal:assembleRelease :companion:assembleRelease; then exit 0; fi
+            if ./gradlew --no-daemon "${version[@]}" :lmchat:assembleRelease :companion:assembleRelease; then exit 0; fi
             if [ "$attempt" -lt 3 ]; then
               echo "::warning::assembleRelease failed (attempt $attempt); retrying in $((attempt * 60)) s"
               sleep $((attempt * 60))
@@ -162,14 +162,15 @@ jobs:
         if: steps.key.outputs.signed == 'true'
         run: |
           set -euo pipefail
-          # Two apps, two modules: `portal` is ISEKAI Portal
-          # (tools.isekai.portalclient, the asset name it always had) and
-          # `companion` is ISEKAI Portal Companion (...portalclient.companion).
+          # Two apps, two modules: `lmchat` is ISEKAI LMChat
+          # (tools.isekai.lmchat; releases up to v0.10.6 were
+          # isekai-portal-android-*.apk, tools.isekai.portalclient) and
+          # `companion` is ISEKAI Companion (tools.isekai.companion).
           # The certificate is printed so the run log records which key signed
           # each; a mismatch with the last release is the thing to catch here.
           apksigner=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
           mkdir -p dist
-          for pair in portal:isekai-portal-android companion:isekai-portal-companion-android; do
+          for pair in lmchat:isekai-lmchat-android companion:isekai-companion-android; do
             module=${pair%%:*}; base=${pair#*:}
             apk=android/$module/build/outputs/apk/release/$module-release.apk
             test -f "$apk" || { echo "::error::no signed $module APK at $apk"; ls -lR "android/$module/build/outputs/apk/"; exit 1; }

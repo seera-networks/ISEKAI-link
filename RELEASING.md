@@ -107,9 +107,10 @@ and spending the time on a release you think is broken.
 
 - Every workflow started by the tag passed.
 - The release has its 10 assets: `portal-*.zip` and `camera-apps-*.zip` for
-  macOS, Ubuntu and Windows, `isekai-portal-android-vX.Y.Z.apk` (ISEKAI
-  Portal) and `isekai-portal-companion-android-vX.Y.Z.apk` (ISEKAI Portal
-  Companion), each with its `.sha256`.
+  macOS, Ubuntu and Windows, `isekai-lmchat-android-vX.Y.Z.apk` (ISEKAI
+  LMChat) and `isekai-companion-android-vX.Y.Z.apk` (ISEKAI Companion), each
+  with its `.sha256`. (Up to v0.10.6 the chat app was
+  `isekai-portal-android-vX.Y.Z.apk`, package `tools.isekai.portalclient`.)
 - Each APK: `sha256sum -c` passes, `apksigner verify --print-certs` shows
   `CN=Seera Networks` with certificate SHA-256 `d5fa8a89…33e6`, and
   `aapt dump badging` shows the tag's `versionName`.

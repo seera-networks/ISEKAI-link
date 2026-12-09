@@ -1,4 +1,4 @@
-// The code both Portal apps run -- ISEKAI Portal (`:portal`) and ISEKAI Portal
+// The code both Portal apps run -- ISEKAI LMChat (`:lmchat`) and ISEKAI
 // Companion (`:companion`) -- and the one build of the Rust core they share.
 // The two app modules are thin: an applicationId, a name, signing. Which app
 // is running is read at runtime from `R.bool.is_companion`, which each app
@@ -58,7 +58,7 @@ val rustTargetOf = mapOf(
  * in hand, and the only way to drive a network change on demand -- therefore
  * means building a second ABI:
  *
- *     ./gradlew -PportalAbis=arm64-v8a,x86_64 :portal:assembleDebug
+ *     ./gradlew -PportalAbis=arm64-v8a,x86_64 :lmchat:assembleDebug
  *
  * A property rather than a second hardcoded entry, because each ABI is a full
  * native build of msquic and quictls: paying for both on every phone build
@@ -124,7 +124,7 @@ val generateJniLibs by tasks.registering(Exec::class) {
         // different `-PportalAbis` simply stays and gets packaged.
         //
         // That is not cosmetic. Build both ABIs for an emulator, change the
-        // Rust, then run a plain `./gradlew :portal:installDebug` (default
+        // Rust, then run a plain `./gradlew :lmchat:installDebug` (default
         // `arm64-v8a`): the x86_64 pair is left untouched, AGP packages it,
         // and on an x86_64 emulator the loader prefers it -- so the emulator
         // runs the **previous** native build while reporting success. A
@@ -221,7 +221,7 @@ val portalVersionCode: Int = run {
     major * 1_000_000 + minor * 1_000 + patch
 }
 
-// Read by `:portal` and `:companion` (after `evaluationDependsOn`), so both
+// Read by `:lmchat` and `:companion` (after `evaluationDependsOn`), so both
 // apps always carry the same version.
 extra["portalVersionName"] = portalVersionName
 extra["portalVersionCode"] = portalVersionCode

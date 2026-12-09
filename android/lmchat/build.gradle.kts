@@ -1,4 +1,4 @@
-// ISEKAI Portal, the chat app: a thin app around `:portal-shared`, which holds all the code and
+// ISEKAI LMChat, the chat app: a thin app around `:portal-shared`, which holds all the code and
 // the Rust core. This file only says which app it is: applicationId, name
 // (src/main/res/values), signing. `:companion` is the other app; keep the two
 // files in step.
@@ -18,7 +18,7 @@ val shared = project(":portal-shared")
  *
  * `PORTAL_SIGNING_KEYSTORE` is the path of a keystore file; the release
  * workflow writes it from a secret just before building. With it unset a
- * release build still assembles, unsigned (`portal-release-unsigned.apk`),
+ * release build still assembles, unsigned (`lmchat-release-unsigned.apk`),
  * which is what a contributor without the key gets -- and the workflow
  * refuses to publish such an APK rather than attaching something that will
  * not install. Both apps are signed with the same key.
@@ -28,15 +28,17 @@ val portalSigningKeystore: String? = System.getenv("PORTAL_SIGNING_KEYSTORE")?.i
 android {
     // Must differ from the library's (`tools.isekai.portalclient`); it only
     // names this module's own R and BuildConfig, which nothing uses.
-    namespace = "tools.isekai.portalclient.chat"
+    namespace = "tools.isekai.lmchat"
     compileSdk = 34
     // The app is what strips the native libraries when packaging, so it needs
     // the NDK too (see the comment on ndkVersion in :portal-shared).
     ndkVersion = shared.extensions.getByType<com.android.build.api.dsl.LibraryExtension>().ndkVersion
 
     defaultConfig {
-        // Unchanged since the first release, so existing installs upgrade in place.
-        applicationId = "tools.isekai.portalclient"
+        // New with the LMChat name (#428). Releases up to v0.10.6 were
+        // `tools.isekai.portalclient` ("Portal Client"), so Android sees this
+        // as a new app: install it, sign in and pair once, uninstall the old.
+        applicationId = "tools.isekai.lmchat"
         minSdk = 29
         targetSdk = 34
         versionCode = shared.extra["portalVersionCode"] as Int

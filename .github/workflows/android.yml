@@ -45,7 +45,7 @@ on:
       - 'rust/Cargo.toml'
       - '.cargo/config.toml'
       - 'android/**'
-      # The Portal apps (`android/portal-shared`, `android/portal`,
+      # The Portal apps (`android/portal-shared`, `android/lmchat`,
       # `android/companion`) are under `android/**` above since #428; these are
       # the crates only they pull in. `portal-core` and `portal-client-ffi` are
       # not in the camera app's graph, and `portal-client-ffi` is its own
@@ -95,7 +95,7 @@ on:
       - 'rust/Cargo.toml'
       - '.cargo/config.toml'
       - 'android/**'
-      # The Portal apps (`android/portal-shared`, `android/portal`,
+      # The Portal apps (`android/portal-shared`, `android/lmchat`,
       # `android/companion`) are under `android/**` above since #428; these are
       # the crates only they pull in. `portal-core` and `portal-client-ffi` are
       # not in the camera app's graph, and `portal-client-ffi` is its own
@@ -397,13 +397,13 @@ jobs:
       # that no longer matches the Rust interface fails here rather than on a
       # phone.
       - name: Assemble
-        run: ./gradlew --no-daemon :portal:assembleDebug :companion:assembleDebug
+        run: ./gradlew --no-daemon :lmchat:assembleDebug :companion:assembleDebug
         working-directory: android
       - uses: actions/upload-artifact@v4
         with:
           name: IsekaiPortalClient-debug-apk
-          # Two apps since #428: ISEKAI Portal and ISEKAI Portal Companion.
+          # Two apps since #428: ISEKAI LMChat and ISEKAI Companion.
           path: |
-            android/portal/build/outputs/apk/debug/*.apk
+            android/lmchat/build/outputs/apk/debug/*.apk
             android/companion/build/outputs/apk/debug/*.apk
           if-no-files-found: error
