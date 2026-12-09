@@ -107,7 +107,7 @@ and spending the time on a release you think is broken.
 
 - Every workflow started by the tag passed.
 - The release has its 9 assets: `portal-*.zip` for macOS, Ubuntu (x86-64 and
-  arm64, `portal-ubuntu-24.04-arm.zip`) and Windows, `camera-apps-*.zip` for
+  arm64, `portal-ubuntu-22.04-arm.zip`) and Windows, `camera-apps-*.zip` for
   macOS, Ubuntu and Windows, `isekai-portal-android-vX.Y.Z.apk` and its
   `.sha256`.
 - The APK: `sha256sum -c` passes, `apksigner verify --print-certs` shows
