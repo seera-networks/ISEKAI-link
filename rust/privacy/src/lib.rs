@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Bump it whenever the documents change in a way a person would want to know
 /// about. A test keeps it in step with what the documents themselves say.
-pub const VERSION: &str = "2026-10-16";
+pub const VERSION: &str = "2026-12-08";
 
 /// Where the authoritative copy of the Japanese text lives.
 ///
@@ -367,7 +367,7 @@ mod tests {
     fn both_documents_name_the_same_operator() {
         for (name, text) in [("ja", TEXT_JA), ("en", TEXT_EN)] {
             assert!(
-                text.contains("info@seera-networks.com"),
+                text.contains("support@seera-networks.com"),
                 "privacy-policy.{name}.md does not give the contact address",
             );
         }

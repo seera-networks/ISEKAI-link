@@ -106,7 +106,8 @@ and spending the time on a release you think is broken.
 ## 4. Check the release
 
 - Every workflow started by the tag passed.
-- The release has its 10 assets: `portal-*.zip` and `camera-apps-*.zip` for
+- The release has its 11 assets: `portal-*.zip` for macOS, Ubuntu (x86-64 and
+  arm64, `portal-ubuntu-24.04-arm.zip`) and Windows, `camera-apps-*.zip` for
   macOS, Ubuntu and Windows, `isekai-lmchat-android-vX.Y.Z.apk` (ISEKAI
   LMChat) and `isekai-companion-android-vX.Y.Z.apk` (ISEKAI Companion), each
   with its `.sha256`. (Up to v0.10.6 the chat app was
