@@ -21,3 +21,9 @@ app/src/main/jniLibs/**/*.so
 # runtime. iOS generates its Swift bindings the same way and for the same
 # reason. `generateUniFfiBindings` writes them here.
 app/build/generated/uniffi/
+
+# The same two, for the Portal apps' shared module (`portal-shared`), built from
+# `portal-client-ffi`: `libportal_client_ffi.so` plus `libmsquic.so`, which it
+# dlopens at runtime, and their Kotlin bindings.
+portal-shared/src/main/jniLibs/**/*.so
+portal-shared/build/generated/uniffi/

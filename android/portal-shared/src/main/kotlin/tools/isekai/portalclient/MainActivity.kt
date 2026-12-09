@@ -90,7 +90,7 @@ private const val TAG = "PortalFFI"
 
 /**
  * Which LLM server on the Jetson the chat goes to. Each is its own entry in
- * portal-server's catalogue (android-portal/demo-catalogue.toml), and a
+ * portal-server's catalogue (android/portal/demo-catalogue.toml), and a
  * session forwards exactly one service, so switching means reconnecting --
  * the picker is only enabled while disconnected. Pairing is per Endpoint, not
  * per service, so one pairing covers both.
@@ -312,6 +312,9 @@ class MainActivity : ComponentActivity() {
 fun PortalScreen(keyFile: File, pairedFile: File) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // Which app this is: ISEKAI Portal (chat) or ISEKAI Portal Companion.
+    // Set per app module in res/values; see portal-shared/build.gradle.kts.
+    val isCompanionApp = context.resources.getBoolean(R.bool.is_companion)
     val authStore = remember { AuthStore.shared(context) }
 
     // Endpoint key: generated once, persisted in plain internal storage
@@ -893,17 +896,17 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Text(
-            if (BuildConfig.CHAT) "ISEKAI Portal" else "ISEKAI Portal Companion",
+            context.getString(R.string.app_name),
             style = MaterialTheme.typography.headlineSmall,
         )
 
         // The Companion app has one job, and it goes first.
-        if (BuildConfig.COMPANION) {
+        if (isCompanionApp) {
             ShareSection(paired = paired, signedIn = authTokens != null)
             HorizontalDivider()
         }
 
-        if (BuildConfig.CHAT) {
+        if (!isCompanionApp) {
         Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
 
         // --- Chat --------------------------------------------------------
@@ -1050,7 +1053,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             }
         }
 
-        if (BuildConfig.COMPANION) {
+        if (isCompanionApp) {
             Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
         }
         LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
@@ -1128,7 +1131,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 
             // Connect/Disconnect drive the chat session; the Companion app's
             // session lives in ShareService instead.
-            if (BuildConfig.CHAT) {
+            if (!isCompanionApp) {
             Button(
                 onClick = {
                     status = ""

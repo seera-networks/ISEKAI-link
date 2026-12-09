@@ -1,5 +1,11 @@
+// The code both Portal apps run -- ISEKAI Portal (`:portal`) and ISEKAI Portal
+// Companion (`:companion`) -- and the one build of the Rust core they share.
+// The two app modules are thin: an applicationId, a name, signing. Which app
+// is running is read at runtime from `R.bool.is_companion`, which each app
+// overrides (a library's BuildConfig is fixed, so it cannot say).
+
 plugins {
-    id("com.android.application")
+    id("com.android.library")
     id("org.jetbrains.kotlin.android")
 }
 
@@ -10,7 +16,7 @@ plugins {
 
 val uniffiOutputDir = layout.buildDirectory.dir("generated/uniffi")
 
-/** The workspace root, two directories up from `android-portal/app`. */
+/** The workspace root, two directories up from `android/portal-shared`. */
 val rustDir = rootProject.file("../rust")
 
 val generateUniFfiBindings by tasks.registering(Exec::class) {
@@ -215,16 +221,10 @@ val portalVersionCode: Int = run {
     major * 1_000_000 + minor * 1_000 + patch
 }
 
-/**
- * The release signing key, from the environment, never from the repository.
- *
- * `PORTAL_SIGNING_KEYSTORE` is the path of a keystore file; the release
- * workflow writes it from a secret just before building. With it unset a
- * release build still assembles, unsigned (`app-release-unsigned.apk`), which
- * is what a contributor without the key gets -- and the workflow refuses to
- * publish such an APK rather than attaching something that will not install.
- */
-val portalSigningKeystore: String? = System.getenv("PORTAL_SIGNING_KEYSTORE")?.ifBlank { null }
+// Read by `:portal` and `:companion` (after `evaluationDependsOn`), so both
+// apps always carry the same version.
+extra["portalVersionName"] = portalVersionName
+extra["portalVersionCode"] = portalVersionCode
 
 android {
     namespace = "tools.isekai.portalclient"
@@ -236,56 +236,15 @@ android {
     ndkVersion = "29.0.14206865"
 
     defaultConfig {
-        applicationId = "tools.isekai.portalclient"
         minSdk = 29
-        targetSdk = 34
-        versionCode = portalVersionCode
-        versionName = portalVersionName
-    }
-
-    signingConfigs {
-        if (portalSigningKeystore != null) {
-            create("release") {
-                storeFile = file(portalSigningKeystore)
-                storePassword = System.getenv("PORTAL_SIGNING_STORE_PASSWORD")
-                keyAlias = System.getenv("PORTAL_SIGNING_KEY_ALIAS")
-                keyPassword = System.getenv("PORTAL_SIGNING_KEY_PASSWORD")
-            }
-        }
     }
 
     buildTypes {
         getByName("release") {
-            if (portalSigningKeystore != null) {
-                signingConfig = signingConfigs.getByName("release")
-            }
             // Off on purpose: R8 would have to be taught to keep JNA and the
             // generated UniFFI bindings, which it removes as unused, and the
             // native core is most of the APK anyway.
             isMinifyEnabled = false
-        }
-    }
-
-    // Two apps from one codebase (Ying, 2026-11-23): one app doing both jobs
-    // read as confusing. `chat` is the Portal chat (Ollama/Lemonade picker)
-    // and keeps the original applicationId, so existing installs upgrade in
-    // place. `companion` (ISEKAI Portal Companion) only serves one service on
-    // 127.0.0.1 for other apps. Sign-in, pairing and the Rust core are shared;
-    // each app has its own endpoint key, so each pairs on its own.
-    flavorDimensions += "app"
-    productFlavors {
-        create("chat") {
-            dimension = "app"
-            buildConfigField("boolean", "CHAT", "true")
-            buildConfigField("boolean", "COMPANION", "false")
-            resValue("string", "app_name", "ISEKAI Portal")
-        }
-        create("companion") {
-            dimension = "app"
-            applicationIdSuffix = ".companion"
-            buildConfigField("boolean", "CHAT", "false")
-            buildConfigField("boolean", "COMPANION", "true")
-            resValue("string", "app_name", "ISEKAI Portal Companion")
         }
     }
 
@@ -300,7 +259,6 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 
     sourceSets {

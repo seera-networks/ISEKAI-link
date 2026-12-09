@@ -1,0 +1,3 @@
+<!-- Everything (activity, service, permissions) comes from :portal-shared's
+     manifest, merged in. -->
+<manifest />

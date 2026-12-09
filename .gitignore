@@ -21,7 +21,7 @@
 # roots, so every connection died as "connection lost" before pairing could
 # even be attempted.
 !android/app/src/main/assets/cacert.pem
-!android-portal/app/src/main/assets/cacert.pem
+!android/portal-shared/src/main/assets/cacert.pem
 #
 # **Nobody has written down where the bundle came from or as of when.** Both
 # copies are byte-identical (sha256 6d84ab71cb72...); the first arrived with

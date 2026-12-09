@@ -9,7 +9,7 @@
 # up silently by anyone who forgot `--config`, offering this device's real
 # Ollama (no auth of its own) to any paired peer. Pass this file explicitly:
 #
-#   cd rust && portal-server --config ../android-portal/demo-catalogue.toml …
+#   cd rust && portal-server --config ../android/portal/demo-catalogue.toml …
 #
 # See portal-server --example-config, or docs/portal.md §1, for a starter
 # catalogue to build a real one from instead of editing this demo in place.
