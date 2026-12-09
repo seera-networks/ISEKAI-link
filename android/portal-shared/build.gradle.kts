@@ -10,7 +10,7 @@ plugins {
 }
 
 // ── The Rust core, and the bindings onto it ──────────────────────────────────
-// Mirrors android/app/build.gradle.kts's two-task pattern exactly, pointed at
+// Mirrors android/camera/build.gradle.kts's two-task pattern exactly, pointed at
 // the new portal-client-ffi crate instead of isekai-client-ffi. Neither the
 // bindings nor the .so are committed, same reasoning as the camera app.
 
@@ -115,7 +115,7 @@ val portalRustProfileDir = if (portalRustRelease) "release" else "debug"
 
 val generateJniLibs by tasks.registering(Exec::class) {
     group = "build"
-    description = "Cross-compile portal-client-ffi into app/src/main/jniLibs"
+    description = "Cross-compile portal-client-ffi into portal-shared/src/main/jniLibs"
     workingDir = file("$rustDir/portal-client-ffi")
     doFirst {
         // **Sweep the ABIs we are not building.** `src/main/jniLibs` is a

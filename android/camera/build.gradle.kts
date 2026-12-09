@@ -14,7 +14,7 @@ plugins {
 /// Where `uniffi-bindgen` writes, and where Kotlin compilation reads from.
 val uniffiOutputDir = layout.buildDirectory.dir("generated/uniffi")
 
-/// The workspace root, two directories up from `android/app`.
+/// The workspace root, two directories up from `android/camera`.
 val rustDir = rootProject.file("../rust")
 
 /// Build the FFI crate **for the host** and generate the Kotlin bindings from
@@ -50,7 +50,7 @@ val generateUniFfiBindings by tasks.registering(Exec::class) {
 /// `cargo-ndk`, and a developer who only wants the app to compile does not.
 val generateJniLibs by tasks.registering(Exec::class) {
     group = "build"
-    description = "Cross-compile isekai-client-ffi into app/src/main/jniLibs"
+    description = "Cross-compile isekai-client-ffi into camera/src/main/jniLibs"
     workingDir = rustDir
     commandLine(
         "cargo", "ndk",

@@ -156,7 +156,7 @@ jobs:
           path: rust/target/kotlin-bindings/
 
   app:
-    name: Build the app
+    name: Build the camera app
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -272,21 +272,21 @@ jobs:
       # into the process environment, where cargo-ndk and seera-msquic's build
       # script both find it.
       - name: Cross-compile the core
-        run: ./gradlew --no-daemon :app:generateJniLibs
+        run: ./gradlew --no-daemon :camera:generateJniLibs
         working-directory: android
       # Assembling runs `generateUniFfiBindings` on the way, so a Kotlin file
       # that no longer matches the Rust interface fails here rather than on a
       # phone.
-      # `:app:` and not a bare `assembleDebug`: android/ is one Gradle root
+      # `:camera:` and not a bare `assembleDebug`: android/ is one Gradle root
       # for every Android app since #428, and a bare task would build the
       # Portal apps too (another NDK, another full native build).
       - name: Assemble
-        run: ./gradlew --no-daemon :app:assembleDebug
+        run: ./gradlew --no-daemon :camera:assembleDebug
         working-directory: android
       - uses: actions/upload-artifact@v4
         with:
           name: IsekaiCameraClient-debug-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          path: android/camera/build/outputs/apk/debug/*.apk
 
   portal-app:
     name: Build the portal app

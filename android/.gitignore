@@ -10,8 +10,8 @@ captures/
 
 # The native library, cross-compiled from `isekai-client-ffi`. A large build
 # artifact (~200 MB unstripped debug), produced by `cargo ndk` -- see the
-# `generateJniLibs` task in `app/build.gradle.kts`.
-app/src/main/jniLibs/**/*.so
+# `generateJniLibs` task in `camera/build.gradle.kts`.
+camera/src/main/jniLibs/**/*.so
 
 # The Kotlin bindings, generated from the built library by `uniffi-bindgen`.
 #
@@ -20,7 +20,7 @@ app/src/main/jniLibs/**/*.so
 # does not, and nothing says so until an app that compiled fine fails at
 # runtime. iOS generates its Swift bindings the same way and for the same
 # reason. `generateUniFfiBindings` writes them here.
-app/build/generated/uniffi/
+camera/build/generated/uniffi/
 
 # The same two, for the Portal apps' shared module (`portal-shared`), built from
 # `portal-client-ffi`: `libportal_client_ffi.so` plus `libmsquic.so`, which it
