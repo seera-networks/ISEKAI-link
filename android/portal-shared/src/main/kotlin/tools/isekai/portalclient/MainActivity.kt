@@ -18,6 +18,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -245,6 +246,11 @@ private enum class Attempt {
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        // targetSdk 35+ draws every app edge to edge whether it asks or not
+        // (and 36 removes the opt-out), so ask for it here too: the same
+        // look on older Android, and system-bar icons that follow the theme.
+        // The insets themselves are handled by the safeDrawingPadding below.
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         handleIfAuthRedirect(intent)
         setContent {
@@ -258,13 +264,19 @@ class MainActivity : ComponentActivity() {
                     // act on. Nothing behind it runs until then: no sign-in,
                     // no Endpoint key, no connect. Same gate as the camera
                     // app's MainActivity.
-                    if (consent.needsAgreement) {
-                        PrivacyConsentScreen(consent)
-                    } else {
-                        PortalScreen(
-                            keyFile = File(filesDir, "endpoint_key.pem"),
-                            pairedFile = File(filesDir, "paired_endpoint"),
-                        )
+                    // Keep content out from under the status bar, the
+                    // navigation bar, a display cutout and the keyboard. The
+                    // Surface behind still fills the whole window, so the
+                    // bars show the app's own background.
+                    Box(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
+                        if (consent.needsAgreement) {
+                            PrivacyConsentScreen(consent)
+                        } else {
+                            PortalScreen(
+                                keyFile = File(filesDir, "endpoint_key.pem"),
+                                pairedFile = File(filesDir, "paired_endpoint"),
+                            )
+                        }
                     }
                 }
             }
