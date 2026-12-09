@@ -474,12 +474,14 @@ jobs:
       # cannot be compiled against 26.04's FFmpeg 8 at all — and `android.yml`
       # has pinned since before either.
       #
-      # **`ubuntu-24.04-arm` is Linux arm64** (Jetson-class boards, AMD Kria, Arm
-      # servers). Same 24.04 floor as the x86-64 zip, so it needs glibc 2.38+: it
-      # runs on Ubuntu 24.04 and later, and not on JetPack 6 (Ubuntu 22.04), which
-      # still builds from source. The asset is `portal-ubuntu-24.04-arm.zip`.
+      # **`ubuntu-22.04-arm` is Linux arm64** (Jetson-class boards, AMD Kria, Arm
+      # servers), and it is pinned one LTS lower than the x86-64 zip on purpose.
+      # Those boards ship Ubuntu 22.04: JetPack 6, and AMD's Kria robotics stack
+      # (ROS 2 Humble, Vitis AI). Built on 24.04 this zip needed glibc 2.38 and
+      # ran on none of them; built here the floor is glibc 2.35, so the one zip
+      # runs on 22.04 and 24.04 alike. The asset is `portal-ubuntu-22.04-arm.zip`.
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
+        os: [ubuntu-24.04, ubuntu-22.04-arm, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
