@@ -1186,6 +1186,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     var pairDialog by remember { mutableStateOf(false) }
     var tokenDialog by remember { mutableStateOf(false) }
     var idDialog by remember { mutableStateOf(false) }
+    var detailsDialog by remember { mutableStateOf(false) }
 
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
@@ -1200,7 +1201,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         // --- Connection status + menu -----------------------------------
-        Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        // One line: the state and the one next step. The detail behind it
+        // (route, the last status message, the paired server) is under
+        // "Connection details" in the menu.
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             val (dot, headline) = when {
                 !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
                 !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
@@ -1209,43 +1213,21 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 else -> MaterialTheme.colorScheme.outline to "Not connected"
             }
             Box(Modifier.weight(1f).glass(strong = true)) {
-                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Box(Modifier.size(10.dp).background(dot, CircleShape))
-                        Text(headline, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-                        when {
-                            !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
-                                Text(if (authWorking) "Signing in…" else "Sign in")
-                            }
-                            !paired -> Button(onClick = { pairDialog = true }) { Text("Pair…") }
-                            session != null || wanted ->
-                                OutlinedButton(onClick = { disconnect() }, enabled = canDisconnect) { Text("Disconnect") }
-                            else -> Button(onClick = { connect() }, enabled = canConnect) { Text("Connect") }
+                Row(
+                    modifier = Modifier.padding(start = 16.dp, end = 10.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(Modifier.size(10.dp).background(dot, CircleShape))
+                    Text(headline, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                    when {
+                        !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
+                            Text(if (authWorking) "Signing in…" else "Sign in")
                         }
-                    }
-                    // **Only while the session it describes is the live one.**
-                    // A route with no session is either stale or about to be,
-                    // and a line that lingers after the tunnel is gone is
-                    // worse than no line -- while a route that arrived before
-                    // its session was adopted is the only one there will be,
-                    // so it is held until this is true rather than dropped.
-                    routeLine(route, rttMs)
-                        ?.takeIf { session != null && newsAttempt == liveAttempt }
-                        ?.let {
-                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    if (status.isNotBlank()) {
-                        Text(
-                            status,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
-                    authError?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                        !paired -> Button(onClick = { pairDialog = true }) { Text("Pair…") }
+                        session != null || wanted ->
+                            OutlinedButton(onClick = { disconnect() }, enabled = canDisconnect) { Text("Disconnect") }
+                        else -> Button(onClick = { connect() }, enabled = canConnect) { Text("Connect") }
                     }
                 }
             }
@@ -1278,11 +1260,24 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         onClick = { menuOpen = false; pairDialog = true },
                     )
                     DropdownMenuItem(
+                        text = { Text("Connection details") },
+                        onClick = { menuOpen = false; detailsDialog = true },
+                    )
+                    DropdownMenuItem(
                         text = { Text("This phone's Endpoint ID") },
                         onClick = { menuOpen = false; idDialog = true },
                     )
                 }
             }
+        }
+
+        // Errors are not left in the menu: a failure the screen doesn't
+        // mention reads as the app doing nothing.
+        if (statusIsError && status.isNotBlank()) {
+            Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+        authError?.let {
+            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
 
         // --- Service and model --------------------------------------------
@@ -1391,6 +1386,43 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 }
             },
             confirmButton = { TextButton(onClick = { tokenDialog = false }) { Text("Done") } },
+        )
+    }
+
+    if (detailsDialog) {
+        AlertDialog(
+            onDismissRequest = { detailsDialog = false },
+            title = { Text("Connection details") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // **Only while the session it describes is the live one.**
+                    // A route with no session is either stale or about to be,
+                    // and a line that lingers after the tunnel is gone is
+                    // worse than no line -- while a route that arrived before
+                    // its session was adopted is the only one there will be,
+                    // so it is held until this is true rather than dropped.
+                    val live = routeLine(route, rttMs)
+                        ?.takeIf { session != null && newsAttempt == liveAttempt }
+                    Text(
+                        "Path: " + (live ?: "not connected"),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text("Service: ${backend.service}", style = MaterialTheme.typography.bodyMedium)
+                    if (status.isNotBlank()) {
+                        Text(
+                            status,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        if (config.expectedEndpoint.isNotEmpty()) "Server: ${config.expectedEndpoint}" else "Server: not paired",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { detailsDialog = false }) { Text("Close") } },
         )
     }
 
