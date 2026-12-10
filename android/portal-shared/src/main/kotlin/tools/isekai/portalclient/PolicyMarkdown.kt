@@ -142,7 +142,7 @@ private fun inline(text: String, linkColor: androidx.compose.ui.graphics.Color):
                     if (end > close) {
                         // The address stays visible: this text is only shown, not tapped.
                         withStyle(SpanStyle(color = linkColor)) { append(text.substring(i + 1, close)) }
-                        append(" (").append(text.substring(close + 2, end)).append(")")
+                        append(" (" + text.substring(close + 2, end) + ")")
                         i = end + 1
                     } else {
                         append(text[i])
