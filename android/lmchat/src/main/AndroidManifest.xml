@@ -1,3 +1,8 @@
-<!-- Everything (activity, service, permissions) comes from :portal-shared's
-     manifest, merged in. -->
-<manifest />
+<!-- Everything else (activity, service, permissions, label) comes from
+     :portal-shared's manifest, merged in. The launcher icon is per app, so it
+     is set here. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round" />
+</manifest>

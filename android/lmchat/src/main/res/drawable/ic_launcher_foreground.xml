@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Chat app: a mint pill (your prompt) over three lines (the answer).
+     Source: ~/ISEKAI/brand/logo/lmchat/ic_launcher_foreground.svg (final 2026-12-09).
+     Drawn on a 200-unit viewport (the brand SVG's own), scaled 0.62 about the
+     centre into the adaptive-icon safe zone, like the SVG's transform. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="200"
+    android:viewportHeight="200">
+    <group
+        android:pivotX="100"
+        android:pivotY="100"
+        android:scaleX="0.62"
+        android:scaleY="0.62">
+        <path
+            android:pathData="M90,46 H156 A14,14 0 0 1 170,60 V60 A14,14 0 0 1 156,74 H90 A14,14 0 0 1 76,60 V60 A14,14 0 0 1 90,46 Z"
+            android:fillColor="#A9E8C9" />
+        <path
+            android:pathData="M36,108 H152"
+            android:strokeColor="#CFEFE0"
+            android:strokeWidth="6"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M36,130 H152"
+            android:strokeColor="#CFEFE0"
+            android:strokeWidth="6"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M36,152 H104"
+            android:strokeColor="#CFEFE0"
+            android:strokeWidth="6"
+            android:strokeLineCap="round" />
+    </group>
+</vector>
