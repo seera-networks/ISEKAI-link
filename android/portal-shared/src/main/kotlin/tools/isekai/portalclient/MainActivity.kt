@@ -339,7 +339,7 @@ class MainActivity : ComponentActivity() {
      */
     private fun handleIfAuthRedirect(intent: Intent?) {
         val uri: Uri = intent?.data ?: return
-        if (uri.scheme == Auth0Config.CALLBACK_SCHEME) {
+        if (uri.scheme == Auth0Config.callbackScheme(this)) {
             Auth0CallbackBroker.handleRedirect(uri)
         }
     }
