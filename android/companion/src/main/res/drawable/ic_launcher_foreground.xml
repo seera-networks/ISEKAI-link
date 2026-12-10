@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- ISEKAI Companion: an outlined app window behind, a solid mint one in front.
+     Source: ~/ISEKAI/brand/logo/companion/ic_launcher_foreground.svg (final 2026-12-09).
+     Drawn on a 200-unit viewport (the brand SVG's own), scaled 0.62 about the
+     centre into the adaptive-icon safe zone, like the SVG's transform. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="200"
+    android:viewportHeight="200">
+    <group
+        android:pivotX="100"
+        android:pivotY="100"
+        android:scaleX="0.62"
+        android:scaleY="0.62">
+        <path
+            android:pathData="M54,34 H98 A14,14 0 0 1 112,48 V132 A14,14 0 0 1 98,146 H54 A14,14 0 0 1 40,132 V48 A14,14 0 0 1 54,34 Z"
+            android:strokeColor="#CFEFE0"
+            android:strokeWidth="6"
+            android:strokeAlpha="0.55" />
+        <path
+            android:pathData="M50,54 A8,8 0 1 0 66,54 A8,8 0 1 0 50,54 Z"
+            android:fillColor="#7AD67F" />
+        <path
+            android:pathData="M102,56 H146 A14,14 0 0 1 160,70 V154 A14,14 0 0 1 146,168 H102 A14,14 0 0 1 88,154 V70 A14,14 0 0 1 102,56 Z"
+            android:fillColor="#A9E8C9"
+            android:strokeColor="#16201F"
+            android:strokeWidth="8" />
+    </group>
+</vector>
