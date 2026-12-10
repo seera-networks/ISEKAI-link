@@ -1,6 +1,6 @@
 # ISEKAI link Privacy Policy
 
-Version: 2026-12-08
+Version: 2026-12-11
 
 ## 1. Who we are
 
@@ -24,7 +24,9 @@ they both connect to.
 - **ISEKAI portal** — the server that offers a service (portal-server) and the
   client that maps a local port onto it (portal-client), including the
   unattended uses of them: a CI job that enrols with a key, and an agent run
-  authorised by an entitlement.
+  authorised by an entitlement. This includes ISEKAI Companion, the Android
+  app that keeps a connection to your portal server open so that other apps
+  on the phone can reach a service on it.
 
 Where something below applies to only one of the two, it says so.
 
