@@ -41,6 +41,14 @@ android {
         targetSdk = 36
         versionCode = shared.extra["portalVersionCode"] as Int
         versionName = shared.extra["portalVersionName"] as String
+        // Auth0 redirect: Its own scheme (the applicationId), so a sign-in started here can only come
+        // back here, even with the chat app or a camera app installed.
+        // Must be listed in the Auth0 application's Allowed Callback URLs as
+        // "<scheme>://callback". One value feeds both the manifest's
+        // intent-filter and the redirect_uri the app sends (Auth0Config.kt).
+        val authCallbackScheme = "tools.isekai.companion"
+        manifestPlaceholders["authCallbackScheme"] = authCallbackScheme
+        resValue("string", "auth_callback_scheme", authCallbackScheme)
         // Package native code only for the ABIs the Rust core and msquic are
         // built for (`-PportalAbis`, arm64-v8a by default). Without this, JNA's
         // AAR adds libjnidispatch.so for seven other ABIs that could never run
