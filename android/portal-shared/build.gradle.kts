@@ -225,10 +225,12 @@ val portalVersionCode: Int = run {
 // apps always carry the same version.
 extra["portalVersionName"] = portalVersionName
 extra["portalVersionCode"] = portalVersionCode
+// The apps filter what they package to these ABIs (see `abiFilters` there).
+extra["portalAbis"] = portalAbis
 
 android {
     namespace = "tools.isekai.portalclient"
-    compileSdk = 34
+    compileSdk = 36
     // Without this AGP has no NDK to find `llvm-strip` in and packages
     // libportal_client_ffi.so exactly as cargo-ndk wrote it -- a debug build
     // statically linking OpenSSL/quictls, ~200MB unstripped. That size is

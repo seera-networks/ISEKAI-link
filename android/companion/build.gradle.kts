@@ -29,7 +29,7 @@ android {
     // Must differ from the library's (`tools.isekai.portalclient`); it only
     // names this module's own R and BuildConfig, which nothing uses.
     namespace = "tools.isekai.companion"
-    compileSdk = 34
+    compileSdk = 36
     // The app is what strips the native libraries when packaging, so it needs
     // the NDK too (see the comment on ndkVersion in :portal-shared).
     ndkVersion = shared.extensions.getByType<com.android.build.api.dsl.LibraryExtension>().ndkVersion
@@ -38,9 +38,16 @@ android {
         // Its own app beside the chat app: own sign-in, Endpoint key and pairing.
         applicationId = "tools.isekai.companion"
         minSdk = 29
-        targetSdk = 34
+        targetSdk = 36
         versionCode = shared.extra["portalVersionCode"] as Int
         versionName = shared.extra["portalVersionName"] as String
+        // Package native code only for the ABIs the Rust core and msquic are
+        // built for (`-PportalAbis`, arm64-v8a by default). Without this, JNA's
+        // AAR adds libjnidispatch.so for seven other ABIs that could never run
+        // the app anyway, and its 4 KB-aligned x86_64 copy fails Google Play's
+        // 16 KB page-size check for apps targeting Android 15+.
+        @Suppress("UNCHECKED_CAST")
+        ndk { abiFilters += shared.extra["portalAbis"] as List<String> }
     }
 
     signingConfigs {
