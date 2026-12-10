@@ -135,6 +135,8 @@ jobs:
       # is what makes `generateJniLibs` build the core with `--release`.
       # The two app modules by name: android/ is one Gradle root for every
       # Android app, and a bare `assembleRelease` would build the camera app too.
+      # `:companion:bundleRelease` is the Play upload (an Android App Bundle,
+      # signed with the same key); only Companion goes to Play for now.
       - name: Assemble
         env:
           PORTAL_SIGNING_STORE_PASSWORD: ${{ secrets.PORTAL_SIGNING_STORE_PASSWORD }}
@@ -149,7 +151,7 @@ jobs:
           # clears it: the 2026-12-02 failure passed on a plain rerun. A real
           # compile error fails all three, at least 3 minutes later than it would.
           for attempt in 1 2 3; do
-            if ./gradlew --no-daemon "${version[@]}" :lmchat:assembleRelease :companion:assembleRelease; then exit 0; fi
+            if ./gradlew --no-daemon "${version[@]}" :lmchat:assembleRelease :companion:assembleRelease :companion:bundleRelease; then exit 0; fi
             if [ "$attempt" -lt 3 ]; then
               echo "::warning::assembleRelease failed (attempt $attempt); retrying in $((attempt * 60)) s"
               sleep $((attempt * 60))
@@ -180,6 +182,23 @@ jobs:
             (cd dist && sha256sum "$name" > "$name.sha256")
           done
           ls -l dist
+
+      # The Play bundle goes to its own artifact, not into dist/: the release
+      # job attaches everything in portal-android to the GitHub release, and
+      # an .aab is no use to anyone but Play Console. jarsigner prints its
+      # certificate for the same reason apksigner does above.
+      - name: Check and name the Play bundle
+        if: steps.key.outputs.signed == 'true'
+        run: |
+          set -euo pipefail
+          aab=android/companion/build/outputs/bundle/release/companion-release.aab
+          test -f "$aab" || { echo "::error::no signed Companion bundle at $aab"; ls -lR android/companion/build/outputs/; exit 1; }
+          jarsigner -verify -certs "$aab" | tail -n 20
+          mkdir -p play
+          name="isekai-companion-play-${GITHUB_REF_NAME}.aab"
+          cp "$aab" "play/$name"
+          (cd play && sha256sum "$name" > "$name.sha256")
+          ls -l play
       # Its own step so it runs when Assemble fails too: otherwise the decoded
       # keystore stays on the runner for the rest of the job.
       - name: Remove the signing key
@@ -190,6 +209,12 @@ jobs:
         with:
           name: portal-android
           path: dist/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v6
+        if: steps.key.outputs.signed == 'true'
+        with:
+          name: companion-play-bundle
+          path: play/*
           if-no-files-found: error
     outputs:
       signed: ${{ steps.key.outputs.signed }}
