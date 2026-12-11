@@ -169,13 +169,12 @@ pub mod agent {
     pub use isekai_p2p_core::proxy::{
         bound_to, pairing_code_from_input, pairing_code_in_uri, pairing_uri, proxy_authority,
         redact_secrets, secret_prefix, ticket_from_transfer, ticket_is_for, ticket_transfer,
-        BindingView, Bound, Candidate, CandidateType, Capability, CertBundle,
-        ConnectionStateFilter, Grant, ListenerConnections, ListenerEvent, Made, PairingCode,
-        PeerConnection, ProvisioningBinding, ProvisioningBounds, ProvisioningKey,
-        ProvisioningKeyRecord, ProvisioningRedemption, ReachableListener, RedeemedProvisioningKey,
-        RedeemedTicket, Ticket, TicketBounds, TicketListener, TicketRecord, TicketRedemption,
-        TicketTransfer, ENROLLMENT_KEY_PREFIX, PROVISIONING_KEY_PREFIX, TICKET_PREFIX,
-        TICKET_TRANSFER_PREFIX,
+        BindingView, Bound, Candidate, CandidateType, Capability, ConnectionStateFilter, Grant,
+        ListenerConnections, ListenerEvent, Made, PairingCode, PeerConnection, ProvisioningBinding,
+        ProvisioningBounds, ProvisioningKey, ProvisioningKeyRecord, ProvisioningRedemption,
+        ReachableListener, RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds,
+        TicketListener, TicketRecord, TicketRedemption, TicketTransfer, ENROLLMENT_KEY_PREFIX,
+        PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
     };
     // `Problem` among them: it is the type of a field of `ProxyError::Problem`,
     // a public variant, and without it no caller outside this crate can name

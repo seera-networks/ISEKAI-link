@@ -468,26 +468,6 @@ pub struct RelayLease {
     pub lease_expires_at: String,
 }
 
-/// A per-endpoint relay TLS certificate downloaded from the proxy
-/// (`GET /v1/peer/certificate`). The listener presents it on the video QUIC so
-/// the initiator, dialing the matching [`PeerConnection::video_host`] FQDN, can
-/// validate it instead of skipping certificate checks.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct CertBundle {
-    /// The FQDN the certificate is issued for (resolves to loopback).
-    pub hostname: String,
-    /// PEM-encoded certificate chain.
-    pub cert_pem: String,
-    /// PEM-encoded private key.
-    pub key_pem: String,
-    /// Base64 (standard) PKCS#12 bundle, for platforms (Windows/Schannel) that
-    /// load credentials from a PKCS#12 blob rather than PEM. Empty when absent.
-    #[serde(default)]
-    pub pkcs12: String,
-}
-
-crate::redacted_debug!(CertBundle { hostname, cert_pem } redacting { key_pem, pkcs12 });
-
 /// What the proxy needs from a caller before it will issue a certificate, and
 /// what it currently holds for this Endpoint (spec §8.6.1).
 #[derive(Debug, Clone, Deserialize)]
@@ -2904,26 +2884,12 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
             .await
     }
 
-    /// `GET /v1/peer/certificate` — download this Endpoint's per-endpoint relay
-    /// TLS certificate. Returns `Ok(None)` when the proxy has relay certificates
-    /// disabled (HTTP 404), so the caller can fall back to a dev certificate.
-    pub async fn get_certificate(&self) -> Result<Option<CertBundle>, ProxyError> {
-        let resp = self.send("GET", "/v1/peer/certificate", Vec::new()).await?;
-        match resp.status {
-            404 => Ok(None),
-            s if (200..300).contains(&s) => serde_json::from_slice(&resp.body)
-                .map(Some)
-                .map_err(ProxyError::Decode),
-            _ => Err(problem_error(&resp)),
-        }
-    }
-
     /// `GET /v1/peer/certificate/parameters` (spec §8.6.1).
     ///
     /// `None` when the proxy issues no certificates at all (no
     /// `--p2p-cert-domain`), and also what an older proxy answers by not
     /// knowing the route. Either way the caller falls back to a dev
-    /// certificate or to [`get_certificate`](Self::get_certificate).
+    /// certificate.
     ///
     /// Touches no CA, so it is cheap to call before every issuance.
     pub async fn certificate_parameters(
@@ -4338,33 +4304,6 @@ mod tests {
         let calls = client.transport.calls.lock().unwrap();
         assert_eq!(calls[0].0, "DELETE");
         assert_eq!(calls[0].1, "/v1/peer-listeners/pl_1");
-    }
-
-    #[tokio::test]
-    async fn get_certificate_parses_bundle() {
-        let resp = r#"{"hostname":"e0123.relay.example","cert_pem":"-CERT-",
-            "key_pem":"-KEY-","pkcs12":"AAAA"}"#;
-        let (client, _key) = client(MockTransport::with_response(200, resp));
-        let bundle = client
-            .get_certificate()
-            .await
-            .unwrap()
-            .expect("Some bundle");
-        assert_eq!(bundle.hostname, "e0123.relay.example");
-        assert_eq!(bundle.cert_pem, "-CERT-");
-        assert_eq!(bundle.key_pem, "-KEY-");
-        let calls = client.transport.calls.lock().unwrap();
-        assert_eq!(calls[0].0, "GET");
-        assert_eq!(calls[0].1, "/v1/peer/certificate");
-    }
-
-    #[tokio::test]
-    async fn get_certificate_maps_404_to_none() {
-        let (client, _key) = client(MockTransport::with_response(
-            404,
-            "relay certificates not configured",
-        ));
-        assert!(client.get_certificate().await.unwrap().is_none());
     }
 
     /// What a QR holds has to come back out of the field it is scanned into,

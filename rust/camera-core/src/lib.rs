@@ -51,7 +51,7 @@ pub use video::{
 };
 
 /// Re-exports of the P2P types the camera apps build on.
-pub use isekai_p2p::agent::{CertBundle, EndpointToken, ObservedAddressWatch, RelayOptions};
+pub use isekai_p2p::agent::{EndpointToken, ObservedAddressWatch, RelayOptions};
 /// Signing in to Auth0 and staying signed in — what keeps a camera's Endpoint
 /// Token renewable for longer than one access token's lifetime.
 pub use isekai_p2p::{auth0, AssertionSource, Auth0TokenSource, Credential, StaticAuth0Token};

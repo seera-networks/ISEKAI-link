@@ -127,6 +127,26 @@ pub fn endpoint_id_from_jwk(jwk: &Value) -> String {
     format!("{ENDPOINT_ID_PREFIX}{}", hex_encode(&digest))
 }
 
+/// Whether `id` is an Endpoint ID in full: `ep:` and 64 lowercase hex digits.
+///
+/// **What [`EndpointKey::endpoint_id`] produces, and the only form anything is
+/// published under.** Identity registers only this form, but rows registered
+/// before that rule may still carry a prefix of it (`ep:` and 6 to 63 digits),
+/// and a token issued for such a row names that prefix. The proxy refuses an
+/// attestation or a key history published under one (`400
+/// attestation-invalid` / `400 key-log-invalid`): its state is kept per
+/// presented ID, and a truncated ID would be a second place for the same
+/// Endpoint, one with no history, where a key rotated away from would be the
+/// pin again (#470).
+pub fn is_full_endpoint_id(id: &str) -> bool {
+    id.strip_prefix(ENDPOINT_ID_PREFIX).is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
 /// Whether `signature_b64` is `jwk`'s signature over `message`.
 ///
 /// The counterpart to [`EndpointKey::sign_b64url`]: base64url of an ASN.1 DER
@@ -217,6 +237,29 @@ mod tests {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         );
         assert_eq!(key.endpoint_id(), id); // deterministic
+    }
+
+    /// Only the form this side derives counts as full. A prefix, one digit
+    /// too many, uppercase (Identity refuses it), or no `ep:` is not.
+    #[test]
+    fn only_the_derived_form_is_a_full_endpoint_id() {
+        let id = EndpointKey::generate().endpoint_id();
+        assert!(is_full_endpoint_id(&id));
+        let hex = &id[3..];
+        for truncated in [6, 8, 32, 63] {
+            assert!(
+                !is_full_endpoint_id(&format!("ep:{}", &hex[..truncated])),
+                "{truncated}"
+            );
+        }
+        assert!(!is_full_endpoint_id(&format!("{id}0")));
+        assert!(!is_full_endpoint_id(&format!(
+            "ep:{}",
+            hex.to_ascii_uppercase()
+        )));
+        assert!(!is_full_endpoint_id(hex));
+        assert!(!is_full_endpoint_id(&format!("ep:{}g", &hex[..63])));
+        assert!(!is_full_endpoint_id(""));
     }
 
     /// **The identity the proxy already knows.**

@@ -767,18 +767,40 @@ impl EndpointToken {
     /// for explaining a refusal to the person holding it, and a forged claim
     /// changes what they are told rather than what they may do.
     pub fn principal(&self) -> Option<Principal> {
-        let claims: Value = self
-            .endpoint_token
-            .split('.')
-            .nth(1)
-            .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+        let claims = token_claims(&self.endpoint_token)?;
         Some(Principal {
             kind: claims.get("principal_kind")?.as_str()?.to_owned(),
             // **Only a guest carries one**, so its absence is not a fault.
             not_after: claims.get("principal_not_after").and_then(|v| v.as_i64()),
         })
     }
+}
+
+/// The `endpoint_id` claim of an Endpoint Token, read without checking the
+/// signature.
+///
+/// **This is the ID the proxy acts under**, and it can differ from the one this
+/// side derives from its key: Identity puts the registered ID in the token, and
+/// an Endpoint registered before Identity required the full form may be
+/// registered under a prefix of it. See [`crate::endpoint::is_full_endpoint_id`]
+/// for why that matters.
+///
+/// `None` when the token is not a JWT or carries no such claim. Like
+/// [`EndpointToken::principal`], this explains and withholds; it never grants.
+pub fn endpoint_id_claim(endpoint_token: &str) -> Option<String> {
+    token_claims(endpoint_token)?
+        .get("endpoint_id")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The payload of a JWT, decoded but **not verified**.
+fn token_claims(endpoint_token: &str) -> Option<Value> {
+    endpoint_token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
 /// The subject a token was issued to (spec §15.1.1).
@@ -1897,6 +1919,30 @@ mod tests {
             ..token("{}")
         };
         assert!(opaque.principal().is_none());
+    }
+
+    /// The claim is read as issued, whatever form it is in: deciding whether
+    /// it is full is the caller's, so that a truncated one can be named.
+    #[test]
+    fn the_endpoint_id_claim_is_read_as_issued() {
+        let jwt = |claims: &str| {
+            format!(
+                "header.{}.signature",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+            )
+        };
+        let full = format!("ep:{}", "ab".repeat(32));
+        assert_eq!(
+            super::endpoint_id_claim(&jwt(&format!(r#"{{"endpoint_id":"{full}"}}"#))),
+            Some(full)
+        );
+        assert_eq!(
+            super::endpoint_id_claim(&jwt(r#"{"endpoint_id":"ep:f4d9c3"}"#)).as_deref(),
+            Some("ep:f4d9c3")
+        );
+        assert_eq!(super::endpoint_id_claim(&jwt(r#"{"sub":"x"}"#)), None);
+        assert_eq!(super::endpoint_id_claim(&jwt(r#"{"endpoint_id":7}"#)), None);
+        assert_eq!(super::endpoint_id_claim("not-a-jwt"), None);
     }
 }
 
