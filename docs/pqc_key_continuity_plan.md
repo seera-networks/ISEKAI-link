@@ -147,9 +147,18 @@ P0 下準備 ──> P1 鍵と ID の分離 ──┬─> P2 initiator: 履歴�
   `400 key-log-invalid` を返す。#470 Addendum 1）。その理由をログと状態に出す。
   Identity 仕様の例（`ep:f4d9c3`）は切り詰め表記なので、**実際に発行されているトークンの
   形を一度確かめる**。
+  → **確認済み（Identity のソース, `94ccb2a`）**: クレートは登録済みの ID をそのまま載せる
+  （`tokens.rs` の `endpoint.endpoint_id`）。登録は正規形（`ep:` + 小文字 64 桁）だけを
+  受け付けるので、切り詰めた ID のトークンはこの規則より前に登録された行にだけ出る。
+  このクライアントは常に正規形で登録している。実装: `endpoint::is_full_endpoint_id`、
+  `identity::endpoint_id_claim`、`endpoint_cert::attestation_withheld`（切り詰めた ID なら
+  言明を付けずに発行し、理由を返す）。
 - **試験ベクトルを Proxy と共有する。** 回転の言明の 6 行、`next_digest`、封印の関連データ、
   AKP の thumbprint について、同じ入力から同じバイト列が出ることを両リポジトリの試験で
   固定する（どちらかが作って、もう一方へ持ち込む）。
+  → **こちらで作成**: `rust/isekai-p2p-core/tests/vectors/key_continuity_v1.json`（Python の
+  独立実装で計算）と `isekai_p2p_core::key_log`。Proxy の `key_log.rs`（`7136bc6`）には固定の
+  バイト列の試験が無く、AKP の thumbprint も未実装なので、このファイルを持ち込んでもらう。
 - D1〜D4・D6〜D8 を決める。
 
 ### P1 鍵と ID の分離（挙動は変えない）

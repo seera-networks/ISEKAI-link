@@ -294,9 +294,19 @@ pub async fn issue(
             step: "format the attestation's expiry",
             explain: e.to_string(),
         })?;
-    let attestation = attest(endpoint_key, &params.hostname, &local, &expires_at);
+    let attestation = match attestation_withheld(&proxy.endpoint_token()) {
+        None => Some(attest(endpoint_key, &params.hostname, &local, &expires_at)),
+        Some(why) => {
+            // Issued without one rather than not issued: the proxy refuses the
+            // whole request over an attestation it cannot store, and this
+            // Endpoint has no attestation obligation under such an ID either.
+            // What is lost is only what an initiator could have pinned.
+            tracing::warn!("issuing without an attestation: {why}");
+            None
+        }
+    };
 
-    let issued = issue_with_retries(proxy, &csr, Some(&attestation))
+    let issued = issue_with_retries(proxy, &csr, attestation.as_ref())
         .await
         .map_err(|answer| CertificateError::Proxy {
             answer,
@@ -504,6 +514,32 @@ pub fn spki_sha256(key: &KeyPair) -> String {
     isekai_p2p_core::certificate::spki_sha256(key)
 }
 
+/// Why this Endpoint must not publish an attestation under `endpoint_token`,
+/// or `None` when it may.
+///
+/// **Only a positively truncated ID withholds.** The token names the ID the
+/// proxy acts under ([`isekai_p2p_core::identity::endpoint_id_claim`]), and the
+/// proxy refuses an attestation under anything but the full form, with `400
+/// attestation-invalid` -- and with it the certificate it was attached to
+/// (#470, Addendum 1). A token this side cannot read is left to the proxy
+/// rather than guessed at: the attestation is optional, and dropping it on a
+/// guess would silently give up the pin.
+///
+/// Public so a caller can show the same reason as a state, not only as a log
+/// line: an Endpoint in this position cannot attest or rotate until it is
+/// registered again under its full ID.
+pub fn attestation_withheld(endpoint_token: &str) -> Option<String> {
+    let id = isekai_p2p_core::identity::endpoint_id_claim(endpoint_token)?;
+    if isekai_p2p_core::endpoint::is_full_endpoint_id(&id) {
+        return None;
+    }
+    Some(format!(
+        "the Endpoint Token names {id}, not a full Endpoint ID (ep: and 64 hex digits). The \
+         proxy accepts an attestation or a key history only under the full ID, so this \
+         Endpoint cannot attest or rotate its key until it is registered again under it"
+    ))
+}
+
 /// The SPKI digest of a certificate, in the form the attestation names.
 ///
 /// The same value [`spki_sha256`] computes for a key, arrived at from the other
@@ -592,6 +628,46 @@ fn pkcs12_bundle(cert_pem: &str, key_pem: &str) -> anyhow::Result<Option<String>
 #[cfg(not(windows))]
 fn pkcs12_bundle(_cert_pem: &str, _key_pem: &str) -> anyhow::Result<Option<String>> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod attestation_tests {
+    use super::attestation_withheld;
+    use base64::Engine as _;
+
+    fn jwt(claims: &str) -> String {
+        format!(
+            "header.{}.signature",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+        )
+    }
+
+    /// A token for a row registered under a prefix of the ID: publishing would
+    /// cost the certificate it rides on (`400 attestation-invalid`).
+    #[test]
+    fn a_truncated_endpoint_id_withholds_the_attestation_and_says_why() {
+        let why = attestation_withheld(&jwt(r#"{"endpoint_id":"ep:f4d9c3"}"#))
+            .expect("a prefix is withheld");
+        assert!(why.contains("ep:f4d9c3"), "{why}");
+        assert!(why.contains("full Endpoint ID"), "{why}");
+    }
+
+    #[test]
+    fn a_full_endpoint_id_attests() {
+        let full = format!("ep:{}", "0123456789abcdef".repeat(4));
+        assert_eq!(
+            attestation_withheld(&jwt(&format!(r#"{{"endpoint_id":"{full}"}}"#))),
+            None
+        );
+    }
+
+    /// Not knowing is not the same as knowing it is truncated: the
+    /// attestation goes, and the proxy decides.
+    #[test]
+    fn a_token_without_a_readable_claim_attests() {
+        assert_eq!(attestation_withheld(&jwt(r#"{"sub":"x"}"#)), None);
+        assert_eq!(attestation_withheld("opaque"), None);
+    }
 }
 
 #[cfg(test)]
