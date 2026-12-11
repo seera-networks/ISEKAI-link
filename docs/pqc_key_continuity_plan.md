@@ -1,0 +1,454 @@
+---
+title: PQC 対応 — 鍵の継続と ML-DSA への移行（ISEKAI-link 側の実装計画）
+status: draft
+related: "#470, Identity 仕様 §4 / §8.12 / §15.1.0, Proxy 仕様 §8.6.5 / §8.6.6 / §13"
+---
+
+# PQC 対応 — 鍵の継続と ML-DSA への移行
+
+Endpoint の鍵を **ECDSA P-256（ES256）から ML-DSA へ移す**には、鍵を**差し替えられる**
+ことが要る。差し替えると「Endpoint ID は鍵から導出される」が成り立たなくなり、
+今のピン留め（`isekai_p2p_core::attestation`）の根拠が消える。そこで仕様は、ピンを
+Identity の登録簿ではなく、**Endpoint 自身が署名した回転の言明の連なり（鍵の履歴）**
+に従わせることにした（Proxy 仕様 §8.6.6）。
+
+この文書は、その **ISEKAI-link 側の実装**を、PR の大きさのフェーズ（P0〜P8）に
+分けて計画する。
+
+## 0. 根拠と読み方
+
+| 呼び方 | 文書 | 版 |
+| --- | --- | --- |
+| **#470** | ISEKAI-link issue #470「Key continuity」 | 本文と Addendum |
+| **Identity 仕様** | ISEKAI-identity `docs/p2p_connect_spec.md` | `origin/main` `94ccb2a`（添付の `p2p_connect_spec_9.md` と同一）|
+| **Proxy 仕様** | ISEKAI-link-server `docs/p2p_connect_spec.md` | `origin/main` `7136bc6`（#354）|
+| **identity#105** | ISEKAI-identity issue #105（Identity 側の鍵の継続） | OPEN。仕様の差分は作業ブランチ `feat/key-log` にあり、**未マージ** |
+
+> **節番号の読み方。** 両仕様とも §8.x の番号を使い、内容は別である（Identity 仕様
+> §8.6 は Public Listener、Proxy 仕様 §8.6 は Endpoint 証明書）。**この文書では必ず
+> 「Identity 仕様 §…」「Proxy 仕様 §…」と書き、この文書自身の節は「本書 §…」と書く。**
+> 番号だけのものは無い。
+
+### 0.1 範囲
+
+| 含む | 含まない |
+| --- | --- |
+| 鍵の履歴（回転の言明）の作成・保存・公開・検証・適用 | witness（第三者の受領記録）— Proxy 仕様 §8.6.6 が範囲外とした |
+| 次の鍵のパスワード封印（方法 1）と、owner 端末での保管（方法 2）| 履歴の無い Endpoint を期限で止めること — 今は行わない（決定済み）|
+| initiator の頭・固定の粘着・分岐の検出・複数運び手の併合 | **TLS の鍵交換の PQC 化**（X25519MLKEM768 など）— どちらの仕様にも無い。今の `tls_group` の表示（#448）はそのまま使える |
+| QR による起点の強化 | Identity・Proxy のサーバ側実装 |
+| Endpoint 鍵の ML-DSA 化（生成・署名・PoP・差し替え）| |
+
+## 1. 何が変わるのか（要約）
+
+| | 今 | この計画の後 |
+| --- | --- | --- |
+| Endpoint ID | 現在の鍵から毎回導出する | **初回の鍵から一度だけ導出し、保存する**（Identity 仕様 §4.2）|
+| 鍵の型 | P-256 固定 | ES256 / ML-DSA-65 / ML-DSA-87 |
+| ピンの鍵 | 言明の `jwk` から導出した ID が相手の ID と一致すること | **鍵の履歴の頭**（`jkt` で比べる）。頭が seq 0 なら今と同じ導出 |
+| 言明が無いとき | 名前の検証だけで続ける | **一度固定した相手なら中止する**（粘着）|
+| 相手の ID の出所 | camera 系はペアリング時の記録、portal 系は Proxy の `peer_endpoint` | **ペアリング時に保存した ID**（QR なら Proxy も信頼しない）|
+| target の義務 | 証明書の発行時に言明を付ける | 加えて **seq 1 の発行（義務）**、次の鍵の封印、回転、履歴の公開 |
+
+## 2. 現状のコード（調べた事実）
+
+行番号は `7b41ddd`（#469）のもの。
+
+- **鍵は P-256 固定。** `EndpointKey` は `p256::ecdsa::SigningKey` を 1 つ持つだけ
+  （`rust/isekai-p2p-core/src/endpoint.rs:33`）で、保存は PKCS#8 PEM。署名
+  （`sign_b64url`, `:112`）も検証（`verify_b64url`, `:135`）も P-256 だけを扱う。
+- **ID は現在の鍵から導出している。** `EndpointKey::endpoint_id()`（`endpoint.rs:101`）を
+  呼ぶ行は **54 行 / 19 ファイル**（`tests/` を除き、ファイル内の `#[cfg(test)]` は含む）。
+  そのうち **差し替えで確実に壊れるのは比較の 2 か所**で、登録済み ID と鍵から導いた ID を
+  突き合わせている（`rust/isekai-p2p/src/config.rs:409` と `:519`）。
+- **thumbprint は EC のメンバしか組まない。** `jwk_thumbprint`（`endpoint.rs:178`）は
+  `crv` / `kty` / `x` / `y` を `unwrap_or_default()` で読むので、AKP の JWK を渡すと
+  **空文字から組んだ thumbprint を黙って返す**。Proxy 側の `isekai-util` にも同じ欠けがある
+  （Proxy 仕様 §13「§5.2 ML-DSA の PoP 署名検証」）。
+- **言明の検証は導出に依っている。** `attestation::verify` は `jwk` から ID を導出して
+  `peer_endpoint` と比べる（`rust/isekai-p2p-core/src/attestation.rs:129`）。
+- **固定するかどうかは、その接続の応答だけで決まる。** `AttestedPeer::from_connection` は
+  言明が無ければ `NoStatement` を返して名前の検証だけで続ける
+  （`rust/isekai-p2p/src/peer.rs:395`）。「一度固定した相手」の記録は無い。
+- **相手の ID との突き合わせは camera 系にしか無い。** camera 系はペアリングした ID の
+  集合を持ち、応答の `peer_endpoint` と照合する（`camera_core::paired::check`,
+  `rust/camera-core/src/paired.rs:190`。呼ぶのは `camera-client` と `isekai-client-ffi:976`）。
+  portal 系は応答の `peer_endpoint` でそのまま固定しており
+  （`rust/portal-core/src/session.rs:780`）、同等の照合は見当たらない。
+  `portal-client-ffi` は `expected_endpoint` を接続先の指定に使う（`:753`）。
+- **Proxy・Identity のクライアントに履歴の口が無い。** `known_key_seq` / `video_key_log` /
+  `POST /v1/peer/key-log` / Identity の差し替え API / `GET …/key-log` のどれも未実装。
+- **非推奨の `GET /v1/peer/certificate` を呼ぶ関数が残っている**
+  （`ProxyClient::get_certificate`, `rust/isekai-p2p-core/src/proxy.rs:2910`）。呼び出し元は
+  同じファイルの試験だけ。言明の義務を負う Endpoint には Proxy が `400` を返すようになった。
+- **言明は発行のたびに付けている**（`rust/isekai-p2p/src/endpoint_cert.rs:297`）。署名する鍵を
+  「現在の鍵」から「頭の鍵」へ読み替えれば、更新時の義務（#470 Target 5）はほぼ満たす。
+- **ペアリングの QR は `isekai://pair?code=<code>`**（`proxy.rs:1470`）。読み取り側の
+  `pairing_code_in_uri` は `&` と `#` で切るので、`&ep=…` を足しても**今のスキャナは
+  コードだけを読んで動く**。表示は `camera-server`（`main.rs:1278`）と
+  `portal-server`（`main.rs:1598`）。
+- **秘密の書き込みは揃っている。** `isekai_p2p::secret::write_secret`
+  （`rust/isekai-p2p/src/secret.rs:29`）は 0600 で作ってから書き、原子的に置き換える。
+  Proxy 仕様の `secure_fs` に当たる。**Windows では ACL を絞らない**（同ファイルの冒頭の注記）。
+- **依存。**
+  - `aws-lc-rs 1.19.0` は main workspace の lockfile にある（`rustls` 経由）。
+    `signature::ML_DSA_65` / `ML_DSA_65_SIGNING` が**安定 API**で出ている（`unstable` 不要）。
+  - `rust/portal-client-ffi/Cargo.lock`（Android）には **aws-lc-rs が無く ring だけ**。
+  - `chacha20poly1305 0.10.1` は main の lockfile にだけある。`argon2` はどちらにも無い。
+- **SDK の公開面に `EndpointKey` が出ている**（`rust/isekai-sdk/src/lib.rs:98`）。鍵の型が
+  変われば `isekai-sdk` の面が変わる。
+
+## 3. 決めること（着手前・着手中）
+
+| # | 何を | 状況 | 提案 | 決める者 |
+| --- | --- | --- | --- | --- |
+| **D1** | Identity 仕様 §4.5 段階 2「SDK が起動時に ES256 の鍵を**自動で**差し替える」 | **Proxy 仕様 §8.6.6「無人での自動回転は、この方式では提供しない」と両立しない。** ES256 → ML-DSA も回転なので言明が要り、言明は次の鍵の保管（パスワード）を要する。seq 1 で直接 ML-DSA へ替えても、鍵を替えない seq 1 の後の seq 2 で替えても同じ | 段階 2 を「対話的な端末では起動時に差し替えを**促す**、無人の端末では owner の操作を待つ（方法 2）」と読み替え、Identity 仕様を改める | 仕様（Identity）|
+| **D2** | Identity の差し替え API が言明をどう受け取るか | identity#105 で方針は決定（言明をバイト列のまま保存、鍵を替えない差し替えを受理、言明の無い自己差し替えを拒否）。**作業ブランチ**では Identity 仕様 §8.12.2 の本文に `rotation_statement`、応答に `key_log: {seq, stored}`、`400 key-log-required` / `409 key-log-conflict`。**`origin/main` の Identity 仕様では、鍵を替えない差し替えは Identity 仕様 §4.4.5（使用済みの鍵 → `409 key-already-used`）と Identity 仕様 §4.4.6（`ES256` → `ES256` 不可）に当たって通らない** | #105 のマージで形を確定させてから P4 の Identity 運搬を書く。それまでは「未達として保持し、後で再送」（#470 が許している） | Identity |
+| **D3** | 次の鍵の封印ファイルの形式 | 仕様が決めているのは Argon2id・AEAD・関連データ・0600 まで。**AEAD の算法、nonce、salt、パラメータの符号化、平文の表現、外枠は未定**。仕様は「別のビルドが開くので、解釈が分かれてはならない」と言う | 本書 §5.4 の案で決め、Proxy 仕様 §8.6.6「次の鍵の保管」へ書き戻す | ISEKAI-link（仕様へ還元）|
+| **D4** | ML-DSA の実装 | aws-lc-rs は desktop の木に既にあり、仕様の前提（pure、`ctx` 空）とも合う。**Android の木には無い**（ring のみ）。iOS の `isekai-client-ffi` は main workspace の一員だが、iOS のビルドで aws-lc が実際に組まれているかは未確認 | P6 の最初に Android（arm64）と iOS で aws-lc-sys が組めるかを試す。通れば aws-lc-rs、通らなければ RustCrypto の `ml-dsa`（pure Rust）。**aws-lc-rs が seed（RFC 9964 の `priv`、32 B）からの鍵生成と seed の書き出しを公開しているかも確認する** — 封印の平文を seed にするかがこれで決まる | ISEKAI-link |
+| **D5** | 相手 Endpoint からの直接の履歴受け取り（Proxy 仕様 §8.6.6「運ぶ者は信頼しない」の 3 つ目）| 運び方が未定（#470 も「not specified yet」）| P7 で別文書として設計する | ISEKAI-link |
+| **D6** | 相手ごとの状態をどこに置くか | camera 系は `camera_core::paired`、portal 系は各アプリの設定の `expected_endpoint`（Android は `pairedFile`）| `isekai-p2p` に共通の `PeerStore` を置き、両方をそこへ移す（本書 P2）| ISEKAI-link |
+| **D7** | 分岐（再ペアリングが要る）を `Outcome` のどこに写すか | 既存の腕は「呼び出し側に何ができるか」で切ってある | 新しい腕を足すか `Rejected` に寄せるかを P2 で決める。SDK の面に響く | ISEKAI-link |
+| **D8** | 方法 2 で「owner の端末」をどれにするか | 無人の Endpoint（`portal-server` のサービス運用、Enrollment Key で登録したもの）に要る | まず desktop の `portal-client` から。モバイルは P8 | ISEKAI-link |
+
+**サーバ側の待ち（決めることではなく、順序の制約）:**
+
+- **ML-DSA を含む言明は Proxy が `400 key-log-invalid` で拒否する**（Proxy 仕様 §8.6.6、
+  Proxy 仕様 §13）。Proxy の ML-DSA の PoP 検証と AKP の thumbprint は未実装。`POST /v1/peer/key-log`
+  の本文の上限も当面 64 KiB（ML-DSA の検証とともに 256 KiB）。
+- **Identity の `cnf.jkt` と鍵の引き当て（Identity 仕様 §8.12.4）**: Identity 側は引き当てを
+  実装済み（Identity 仕様 §4.5 段階 0 の行が「Identity 側は済」と書く。`94ccb2a`, #104）だが、
+  Proxy 仕様 §13 はまだ「Identity 側の引き当て API はまだ無い」と書いている。`cnf.jkt` を
+  実際に載せるのはまだ（Identity 仕様 §4.5 段階 0 の残り）。
+- **出す順序は Proxy・Identity が先、ISEKAI-link が後**（Proxy 仕様 §8.6.6）。Proxy 側は
+  **実装済み**（Proxy 仕様 §13）。**本番に配備されているかは書かれていない**ので、P2 を出す前に
+  `known_key_seq` を付けた接続で確かめる。
+
+→ **EC だけの履歴（鍵を替えない seq 1 と、その検証・適用）は今すぐ作って試せる。
+ML-DSA への回転は P6 で、サーバの待ちが解けてから。**
+
+## 4. フェーズ
+
+```text
+P0 下準備 ──> P1 鍵と ID の分離 ──┬─> P2 initiator: 履歴・頭・粘着 ──> P5 Identity からの定期取得
+                                  ├─> P3 QR の起点強化
+                                  └─> P4 target: seq 1・封印・回転 ──> P6 ML-DSA
+                                         P7 相手からの直接受け取り（P2 の後、設計から）
+                                         P8 アプリの UI（P3 / P4 / P6 と並行）
+```
+
+各フェーズは単独でマージでき、**前のフェーズだけで出荷しても壊れない**ように切る。
+
+### P0 下準備（サーバ待ちなし）
+
+- `ProxyClient::get_certificate`（非推奨の `GET /v1/peer/certificate`）と、その試験を消す。
+- **完全な Endpoint ID の検査。** トークンの `endpoint_id` クレームが `ep:` + 64 桁の 16 進で
+  なければ、言明も履歴も公開しない（Proxy は `400 attestation-invalid` /
+  `400 key-log-invalid` を返す。#470 Addendum 1）。その理由をログと状態に出す。
+  Identity 仕様の例（`ep:f4d9c3`）は切り詰め表記なので、**実際に発行されているトークンの
+  形を一度確かめる**。
+- **試験ベクトルを Proxy と共有する。** 回転の言明の 6 行、`next_digest`、封印の関連データ、
+  AKP の thumbprint について、同じ入力から同じバイト列が出ることを両リポジトリの試験で
+  固定する（どちらかが作って、もう一方へ持ち込む）。
+- D1〜D4・D6〜D8 を決める。
+
+### P1 鍵と ID の分離（挙動は変えない）
+
+- `EndpointKey` に `alg` を持たせる（この段では `ES256` だけ）。`jkt()` を足す。
+- `jwk_thumbprint` を `kty` で分岐させ、**知らない `kty` やメンバの欠けはエラーにする**
+  （空文字で組まない）。
+- **保存した Endpoint ID を持つ型**（仮称 `EndpointIdentity`: 保存した ID + 現在の鍵）を
+  導入し、ID はファイルに保存する。無ければ初回起動で鍵から一度だけ導出して書く
+  （= seq 0）。読みは後方互換、書きは一方向。
+- `.endpoint_id()` の 54 行を 1 行ずつ仕分ける。**保存した ID を読むべき所**（名乗り・PoP・
+  比較）は置き換え、**鍵から導出すべき所**（初回登録、seq 0 の検証）と試験は残す。
+  `config.rs:409` / `:519` の比較は保存した ID と行う。
+- **FFI とモバイル**: Android / iOS では鍵はホストアプリの保管庫にあり、PEM の文字列で FFI を
+  渡る。`endpoint_id_of(pem)`（`portal-client-ffi/src/lib.rs:126`、
+  `isekai-client-ffi/src/lib.rs:852`）は鍵から ID を導出しており、Kotlin / Swift はこれで
+  自分を名乗っている（例: `android/camera/…/ViewerModel.kt:189`、
+  `ios/IsekaiCameraClient/App/ViewerModel.swift:247` / `:501`）。**FFI は保存した ID を
+  ホストアプリから受け取る**形にし、`endpoint_id_of` は「初回に保存する値を作る（seq 0）」
+  専用と明記する。ID の保存先はホストアプリの保管庫（鍵と同じ場所）。
+- 公開面が変わるので **`isekai-sdk` は 0.2.0** にする（`docs/p2p_sdk_design.md` §4.3 の
+  独自の版の線）。
+- 完了条件: 既存の鍵ファイルだけを持つ端末が、更新後に**同じ ID で**登録・接続できる。
+
+### P2 initiator: 履歴の適用・頭へのピン・固定の粘着（EC）
+
+Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめれば、サーバ待ちなしで出せる。
+相手がまだ seq 1 を出していなければ、履歴は空で頭は seq 0 — **今と同じ導出のピンになる**
+ので、先に出して困ることは無い。
+
+- **`isekai_p2p_core::key_log`（新設、I/O なしの純関数）**
+  - 言明の型。6 行の正規化は**署名側と検証側で 1 つの関数**にする（`attestation.rs` の
+    `canonical_string` と同じ流儀）。
+  - `next_digest = b64url(SHA-256("isekai-endpoint-next-key-v1\n" || thumbprint))`。
+  - 根（Endpoint ID の導出）からの検証。seq 1 は `prev_signature` と `new_signature`、
+    seq ≥ 2 は直前の `next_digest` との一致と `new_signature` だけ。
+  - **拒否するもの**: seq ≥ 2 の `prev_jwk` / `prev_signature`（#470 Addendum 2。Proxy・
+    Identity と同じ規則）、自分の `new_jwk` へコミットした `next_digest`、名乗りの `new_jkt`
+    （必ず再計算する）、上限 32 件を超える履歴。
+  - 適用: 頭（`seq`・鍵・`next_digest`）と、受け入れた各言明の SHA-256（最大 32 件）を
+    更新する。頭以下の `seq` に違う言明 → **分岐**。頭より短い履歴は異常ではない。
+  - 併合: 複数の履歴が**どの `seq` でも食い違わない**ときだけ最長を採る。
+    **「検証の通る最長」を無条件に採らない**。
+- **Proxy クライアント**: `POST /v1/peer/connect` に `known_key_seq`、応答の
+  `video_key_log` を読む（`PeerConnection`）。
+- **検証の置き換え**: `attestation::verify` の「導出した ID = 相手の ID」を、
+  「`jwk` の `jkt` = 頭の鍵の `jkt`（頭が seq 0 なら今の導出）」に替える。
+  **頭より古い鍵の言明は受け入れない。**
+- **署名文字列に入れる ID も替える。** 今は `attest` が鍵から導出した ID を
+  （`attestation.rs:83`）、`verify` が `jwk` から導出した `signer` を（`:137`）
+  `canonical_string` に入れている。回転後は両方とも Endpoint ID と食い違うので、**どちらも
+  保存した Endpoint ID**（target は自分の保存した ID、initiator はペアリング時の ID）を入れる。
+  seq 0 では保存した ID = 導出した ID なので、P1 で `attest` 側だけ先に変えても今の `verify`
+  と互換。回転済みの鍵の場合を共有試験ベクトル（P0）に入れる。
+  更新していない initiator は回転した相手を `WrongEndpoint` で拒否する — 回転は P2 を
+  入れたクライアントが行き渡ってから、と利用者向けに書く。
+- **相手の ID はペアリング時に保存したもの**を使い、応答の `peer_endpoint` と食い違えば
+  中止する。portal 系にもこの照合を入れる（本書 §2 の欠け）。
+- **相手を名指さない接続。** portal 系は `expected_endpoint` が空なら `peer: None` で接続する
+  （`portal-client-ffi/src/lib.rs:753`、`portal-client/src/main.rs:833`）。このとき応答の
+  `peer_endpoint` を知らない相手として受け入れると、悪意の Proxy が別の Endpoint を返すだけで
+  粘着を素通りできる。**`PeerStore` に粘着した相手がいれば名指しを必須にする**（1 件ならそれを
+  名指す。複数なら利用者に選ばせる）。名指しなしの接続は、粘着した相手が 1 件も無いときだけ。
+- **`PeerStore`（D6）**: 相手ごとに、ペアリング時の ID、頭、ダイジェスト、`sticky`。
+  頭が進んだら**その場で永続化**する（握手を待たない）。`write_secret` で原子的に。
+- **粘着**: 初めて固定に成功したら `sticky = true`。`sticky` の相手で言明が無い／通らない
+  ときは中止する。**これは `require_something_to_check`（`peer.rs:450`）に入れず、別の関門に
+  する。** あちらは `verify || pinned` なら通し（ホスト名の証明書が通るだけで足りる）、
+  `ISEKAI_INSECURE_SKIP_VERIFY` でも通る。粘着の関門はどちらでも外れてはならない。
+  旗の名を `sticky` にするのも、あちらの `pinned`（「この接続に言明が付いている」）と
+  混ざらないため。
+  **既存の利用者の相手は `sticky = false` から始める**（遡って固定済みにしない）。
+- **分岐の表示**: 「相手の鍵が食い違っている。再ペアリングが必要」。`Outcome` への写し方は D7。
+- 試験: モックの Proxy（`rust/isekai-p2p-core/tests/identity_flow.rs` と同じ axum の形）で、履歴なし・seq 1・
+  seq 2・分岐（同じ seq に違う言明）・短い履歴・古い鍵の言明・剥がされた言明（粘着）・
+  32 件超。
+
+### P3 QR による起点の強化
+
+- URI を `isekai://pair?code=<code>&ep=<ep:64hex>` にする。**ID は全体を載せる**（短い指紋は
+  Proxy が前もって探せるので足りない。Proxy 仕様 §8.6.6「起点の強化」）。
+- 解析は `(code, Option<endpoint_id>)` を返す。`ep` は完全形だけを受け付ける。
+- 読み取った側は `POST /v1/peer/pair` の `owner_endpoint` と照合し、**食い違えば中止**。
+  保存するのは**読み取った値**。
+- 手入力のコードだけのペアリングは今までどおり（Proxy を一度だけ信頼する）。
+- 表示側: `camera-server` と `portal-server`。読み取り側: 各クライアント（モバイルは P8）。
+
+### P4 target: seq 1・次の鍵の封印・回転の状態機械（EC）
+
+- **封印**（本書 §5.4 の形式）: Argon2id のパラメータを端末で約 1 秒に較正して記録する。
+  AEAD の関連データは `isekai-endpoint-next-key-seal-v1` `\n` `<完全な ID>` `\n`
+  `<seq（10 進、先頭 0 なし）>` をバイト単位で固定する。`write_secret`（0600）で書く。
+  **端末の外への書き出しと読み込み**を用意する（SHOULD）。
+- **回転の状態機械（永続）**:
+  1. 次の鍵を生成して封印し、保存する
+  2. **署名済みの言明を保存する**（生の JSON のバイト列で。本書 §5.5）
+  3. それから公開する — Proxy の `POST /v1/peer/key-log`（`statements` と、新しい頭の鍵で
+     署名した `attestation` を一緒に）、次に Identity（D2）
+  4. **再送は保存したバイト列そのまま。** 署名し直さない（同じ seq に 2 つの言明 = 分岐）
+  5. すべての運び手が受け付けるまで、状態・言明・新しい現在の鍵・次の鍵のファイルを保つ
+- **運び手の応答の読み方**: Proxy の `200 {"appended": 0}` は再送の成功。
+  `409 key-log-conflict` は分岐 — 自動で直そうとせず、人に知らせて止める。`404` など
+  （運び手がまだ受け付けない）は保持して後で再送する。
+- **鍵を替えない seq 1** は `attestation` を省略すれば Proxy がいまの言明を引き継ぐ。
+- **seq 1 を出す時期**（Proxy 仕様 §8.6.6）: 対話的な端末は更新後の最初の起動。無人の端末は
+  owner が最初に操作するとき（方法 2 は P8 / D8）。人がいる新規登録は登録と同時。
+  **未発行の間は、未発行であることを状態として出し続ける**（警告。動作は止めない）。
+- `next_digest` は、AKP の thumbprint が計算できるビルドなら次の **ML-DSA** 鍵へ（SHOULD）。
+  P6 より前は EC の次の鍵へコミットし、ML-DSA への移行は回転 1 回ぶん遅れる。
+- **利用者に伝えること**（#470）: パスワードを失えば再ペアリング。乗っ取られている端末での
+  回転は守れない（入力したパスワードが盗まれる）ので、端末を作り直してから書き出した
+  ファイルで回転する。
+- **`write_secret` に親ディレクトリの fsync を足す。** 今は一時ファイルを `sync_all` して
+  `rename` するだけで（`isekai-p2p/src/secret.rs:29`）、`rename` 自体は電源断で消えうる。
+  状態機械の順序の保証も、P6 の「耐久化してから呼ぶ」も、これが前提（Unix。Windows は
+  `MoveFileEx` の `MOVEFILE_WRITE_THROUGH` を検討）。
+- 前提: P0 の完全 ID の検査、P1。
+
+### P5 Identity からの定期取得と併合
+
+- `GET /v1/endpoints/{id}/key-log`（無認証）を、**ペアリング時と定期（例: 1 日 1 回）**に
+  取る。**接続の経路には置かない**（接続をオフラインでも可能に保ち、接続の時刻を Identity に
+  知らせないため）。
+- Proxy の `video_key_log` と P2 の併合関数で突き合わせ、食い違えば分岐として扱う。
+- 前提: identity#105 のマージ。
+
+### P6 ML-DSA
+
+- 鍵型 `ML-DSA-65`（既定）/ `ML-DSA-87`。JWK は RFC 9964 の AKP（`kty`・`alg`・`pub`、
+  **公開鍵に `priv` を入れない**）。thumbprint は `alg`・`kty`・`pub` の 3 つ。署名は pure、
+  `ctx` は空（Identity 仕様 §4.4.3）。ES256 は今のまま **DER**。**`ML-DSA-44` は作らない。**
+- **登録時の `alg` の選択**: 配備の `ENDPOINT_KEY_ALGS` は今 `ES256` だけ（Identity 仕様 §4.1）。
+  `400 key-algorithm-not-allowed` の `detail` が受理する集合を返すので、それに従って作り直す。
+- **EC → ML-DSA の回転**（鍵を替える回転。P4 の状態機械の、鍵を替える場合）:
+  1. 封印した次の鍵を開く（パスワード、人の操作）。これが新しい現在の鍵になる。
+     **新しい現在の鍵を、平文の現在の鍵として耐久化する**（Identity 仕様 §8.12.2。
+     差し替えが通ってから鍵を失うと、その Endpoint は恒久的に使えない）
+  2. 次の次の鍵を生成して封印する
+  3. 回転の言明（seq n、`new_signature` だけ）に署名し、バイト列のまま保存する
+  4. Proxy の `POST /v1/peer/key-log` に、言明と**新しい鍵で署名した `attestation`** を一緒に
+     出す（Proxy 仕様 §8.6.6。トークンはまだ旧鍵のものでよい —「どの鍵のトークンで呼んでも
+     よい」）。Identity より**先**に出すと、言明が配られない窓が生まれない
+  5. Identity 仕様 §8.12.1 / §8.12.2 の差し替え（旧鍵と新鍵の両署名、旧鍵の PoP、
+     `rotation_statement`）
+  - **応答を取り逃したら `key_history` で確かめる**（同じ要求の再送では分からない。Challenge は
+    消費済み）。
+  - **手順 5 が失敗した状態を状態機械の 1 状態として持つ。** 手順 4 で配った言明は取り消せず、
+    initiator の頭はもう新しい鍵にある。一方 Identity が認めるのはまだ旧鍵だけ。この間は
+    **`attestation` は新しい鍵、Identity・Proxy への PoP とトークンの取得は旧鍵**で行い、
+    **旧鍵は期限なしで残す**。`409` / `409 key-already-used` / D2 の拒否は人に知らせて止め、
+    応答の取り逃しは `key_history` で確かめてから再試行する。
+  - 旧鍵を破棄してよいのは、**差し替えが確定してから**（応答または `key_history` で）
+    `pop_accepted_until` を過ぎた後だけ。
+  - 差し替え後の Endpoint Token は応答に入っているものを使う（Identity 仕様 §8.2.1 で取り
+    直すと絞りが外れる。Identity 仕様 §4.4.7）。
+- **ヘッダの大きさを自分のクライアントで試す**: `ML-DSA-87` の PoP は単一ヘッダで約 6.2 KB
+  （Identity 仕様 §4.1.1）。Identity（h1 / h2 / h3）と Proxy（制御プレーンと、MASQUE の
+  CONNECT-UDP の署名, `bind.rs` の `sign_connect_udp`）へ通ることを確かめる。
+- 前提: D4、Proxy の ML-DSA の PoP 検証と AKP thumbprint、key-log の本文 256 KiB、
+  Identity の段階 0 の残り（`cnf.jkt`）。
+
+### P7 相手 Endpoint からの直接受け取り
+
+P2P 接続の成立後にアプリケーション層で履歴を受け渡す（Proxy 仕様 §8.6.6、SHOULD）。
+運び方が未定（D5）なので、まず設計文書を書く。P2 の併合関数をそのまま使う。
+
+### P8 アプリの UI
+
+desktop（`portal-client` / `camera-*`）、Android（LMChat / Companion）、iOS:
+パスワードの入力（seq 1 と回転のときだけ）、seq 1 未発行の表示、再ペアリングの案内、
+封印ファイルの書き出し、QR の読み取り（P3）。方法 2 の owner 端末（D8）。
+P3・P4・P6 と並行して進める。
+
+## 5. 設計の要点
+
+### 5.1 ID と鍵を分ける
+
+Endpoint ID は**初回の鍵の thumbprint から一度だけ**作り、以後は保存した値が正
+（Identity 仕様 §4.2）。**ID を見て `alg` を推測しない**（既存の Endpoint は P-256 由来の ID の
+まま ML-DSA へ移る）。鍵から ID を導出するのは、**初回の登録と、履歴の根（seq 0）を検証するときだけ**に
+なる。
+
+### 5.2 2 つの鍵（Proxy 仕様 §8.6.6）
+
+| | 決める者 | 使う所 |
+| --- | --- | --- |
+| **認可の鍵** | Identity の登録簿 | トークンの PoP |
+| **ピンの鍵** | 鍵の履歴（誰の言葉でもない）| initiator の固定 |
+
+正しく回転すれば両者は一致する。ずれるのは Identity が言明なしに鍵を替えた（回復か攻撃）
+ときで、そのときピンは従わない。**クライアントはピンを登録簿から引いてはならない。**
+
+### 5.3 initiator の手順（Proxy 仕様 §8.6.5 の手順 1 を置き換える）
+
+1. `known_key_seq` = 頭の seq を付けて `POST /v1/peer/connect`
+2. `video_key_log` を頭から適用。1 つでも通らなければ中止。分岐なら再ペアリングを求める
+3. 進んだ頭を永続化（握手を待たない）
+4. `video_attestation.jwk` が頭の鍵（`jkt`）。seq 0 なら導出が相手の ID と一致
+5. 署名、`hostname` と `expires_at`、握手での SPKI（今と同じ）
+6. 固定済みの相手で 4〜5 が成り立たなければ中止（粘着）
+
+### 5.4 封印ファイルの形式（D3 の案）
+
+```json
+{
+  "v": 1,
+  "endpoint_id": "ep:<64 hex>",
+  "seq": 1,
+  "kdf": { "alg": "argon2id", "version": 19, "m_kib": 65536, "t": 3, "p": 1, "salt": "<b64url 16 B>" },
+  "aead": "xchacha20poly1305",
+  "nonce": "<b64url 24 B>",
+  "ciphertext": "<b64url>"
+}
+```
+
+- 関連データは仕様の文字列をバイト単位で組む。`endpoint_id` と `seq` は**関連データを組み直す
+  ための写し**で、書き換えれば AEAD が検出する。
+- 平文は**型の付いた鍵の素材**: `{"alg": "ES256", "pkcs8": "<b64url DER>"}` か
+  `{"alg": "ML-DSA-65" | "ML-DSA-87", "seed": "<b64url 32 B>"}`。ML-DSA の seed（RFC 9964 の
+  `priv`）は 65 と 87 で同じ 32 B なので、**`alg` が無いと開いた側が展開の仕方を決められない**。
+  `alg` は次の鍵について明かす情報なので外枠ではなく平文に置く。seed にできるかは D4 の確認次第。
+- **外枠に次の鍵の公開情報（公開鍵・thumbprint）を置かない。** 次の鍵は使われるまで
+  誰の目にも触れないことが事前コミットの意味である。開いたあとで `next_digest` を
+  組み直して照合する。
+- `m_kib` / `t` / `p` は例。端末で約 1 秒に較正して記録する（モバイルのメモリには下限を設ける）。
+- `xchacha20poly1305` は `chacha20poly1305` クレート（main の木にある）の XChaCha20-Poly1305。
+  24 B の nonce を乱数で取れるので、nonce の管理が要らない。
+
+### 5.5 言明はバイト列のまま持つ
+
+Proxy も Identity も「同じバイト列の再送は成功、違えば分岐」で判定する。**署名済みの言明は
+生の JSON として保存し、要求には再直列化せずに埋め込む**（`serde_json::value::RawValue`）。
+**`raw_value` 機能はどのマニフェストも有効にしていない。** 今は `axum`（`isekai-p2p-core` の
+dev-dependency）を通じて試験のときだけ有効になっており、`cargo publish` の検証ビルド・
+`Publishable`・`portal-client-ffi` の木では無効。P2 で `rust/Cargo.toml` と
+`rust/portal-client-ffi/Cargo.toml` の `serde_json` に `features = ["raw_value"]` を足す。
+`Value` を経由すると、キーの順序や数値・文字列のエスケープが変わりうる。
+
+## 6. 試験
+
+- **純関数（`key_log`・封印の関連データ・thumbprint）**: Proxy と共有した試験ベクトル（P0）。
+  分岐の全パターン（同じ seq の別言明、頭より前の別言明、別系統の延長）、seq ≥ 2 の
+  `prev_*`、自己コミット、32 件、名乗りの `new_jkt`。
+- **状態機械**: 各段で落ちる（プロセスを殺す）→ 再起動 → 同じバイト列で再送されることと、
+  分岐を作らないこと。`write_secret` の原子性と耐久性（P4 で足すディレクトリの fsync）に依る。
+  P6 の手順 5 が失敗した状態からの再起動と再試行も試す。
+- **モックのサーバ**: Proxy の `key-log`（`200 appended:0` / `409` / `404`）、`connect` の
+  `known_key_seq` / `video_key_log`、Identity の差し替えと `GET …/key-log`。
+- **本物のサーバ**: 本番の Identity / Proxy で試すときは **実験専用のユーザー**で行う
+  （本番で使っているアカウントで seq 1 や回転を出すと、取り消せない履歴が残る）。
+- **ML-DSA**（P6）: ヘッダの大きさ（h1 / h2 / h3、MASQUE CONNECT-UDP）、Android と iOS の
+  ビルド。
+- **互換性**: 鍵ファイルだけを持つ古い端末の更新、言明を出さない古い target との接続
+  （粘着が始まっていない相手は名前の検証で続く）。
+
+## 7. リリースと互換性
+
+- `isekai-p2p-core` の公開 API が変わる（`EndpointKey`、`attestation::verify`、
+  `PeerConnection`）。0.x の semver では minor が破壊的変更なので、**workspace の版は
+  0.11.0** に上げる（`RELEASING.md` の手順どおり）。**`isekai-sdk` は 0.2.0**。
+- 層をまたぐ変更が続くので、リリースまでの間 `Publishable` が上位のクレートを
+  「兄弟の公開版が古い」として skip し続けるのは想定どおり（#449）。
+- **ディスク上の形式**（保存した ID、`PeerStore`、回転の状態、封印ファイル）はどれも版を
+  持たせ、読みは後方互換、書きは一方向にする。古いビルドに戻すと読めない場合があることを
+  リリースノートに書く。
+- **粘着は遡及しない**: 更新した initiator は、相手ごとに初めて固定に成功した時点から粘着する。
+
+## 8. リスク
+
+| リスク | 起きると | 抑え方 |
+| --- | --- | --- |
+| 分岐の誤検出 | 粘着と合わさって相手と繋がらなくなる | `key_log` を純関数にして網羅試験、Proxy とベクトルを共有 |
+| 署名済みの言明を保存する前に落ちる | 公開した `next_digest` の鍵がどこにも無い | 「封印 → 言明の保存 → 公開」の順を状態機械で強制 |
+| 再送で署名し直す | 同じ seq に 2 つの言明 = 分岐、initiator が拒否 | バイト列のまま再送（本書 §5.5）を型で強制する |
+| 言明は配ったが Identity の差し替えが失敗 | 旧鍵を捨てると Identity に認証できなくなる | 手順 5 の失敗を状態として持ち、確定まで旧鍵を期限なしで保つ（P6）|
+| 電源断で `rename` が消える | 耐久化したはずの新しい鍵が無い | `write_secret` で親ディレクトリも fsync（P4）|
+| パスワードの紛失 | 継続が途切れる（再ペアリング）| 仕様が許容した失敗。UI で書き出しを促す |
+| Argon2id の 1 秒がモバイルで重い・メモリ不足 | seq 1 を出せない | 端末で較正、メモリの下限を決める |
+| Windows で 0600 が効かない | 封印ファイルが他ユーザーに読める | 暗号で守られている（強さはパスワード次第）。既知の限界として書く |
+| aws-lc が Android / iOS で組めない | ML-DSA が出せない | D4 で早めに試す。pure Rust の代替 |
+| 新しい鍵を書き出す前に Identity の差し替えが通る | Endpoint が恒久的に使えない | 耐久化してから呼ぶ、`key_history` で確かめる（P6）|
+
+## 9. 対応表
+
+| 要求 | フェーズ |
+| --- | --- |
+| #470 Target 1 — seq 1 は義務、時期、未発行の表示、ML-DSA へのコミット（SHOULD）| P4（ML-DSA へのコミットは P6 以降）|
+| #470 Target 2 — 次の鍵のパスワード封印、Argon2id、AEAD、0600、書き出し、方法 2 | P4・P8（D3・D8）|
+| #470 Target 3 — 回転の順序、バイト列のままの再送、全運び手まで保持 | P4 |
+| #470 Target 4 — 回転と同時に言明を公開 | P4 |
+| #470 Target 5 — 発行・更新のたびに言明 | P1（頭の鍵で署名）・P0（非推奨 GET の削除）|
+| #470 Initiator 1 — 相手ごとの状態、ペアリング時の ID | P2（D6）|
+| #470 Initiator 2 — `known_key_seq`、適用、分岐、即時の永続化 | P2 |
+| #470 Initiator 3 — 頭へのピン、古い鍵の拒否 | P2 |
+| #470 Initiator 4 — 粘着 | P2 |
+| #470 Initiator 5 — 複数の運び手、Identity の定期取得、相手からの直接 | P2（併合）・P5・P7 |
+| #470 Initiator 6 — QR ペアリング | P3・P8 |
+| #470 Addendum 1 — 完全な ID のトークンでだけ公開 | P0 |
+| #470 Addendum 2 — seq ≥ 2 に `prev_*` を付けない／受け入れない | P2（検証）・P4（作成）|
+| Proxy 仕様 §13 の ISEKAI-link の項（頭と固定済みの記録、履歴の適用と分岐、粘着、Identity からの定期取得、次の鍵の生成と別保管、言明の作成、QR、暗号化保存と書き出し、owner 端末での保管、seq 1 と未発行の表示、言明の保存とバイト列のままの再送）| P2・P3・P4・P5・P8 |
+| Identity 仕様 §4.5 段階 1（新規登録で ML-DSA-65）| P6 |
+| Identity 仕様 §4.5 段階 2（ES256 の自動差し替え）| **D1 で読み替えが要る** |
