@@ -111,6 +111,19 @@ Identity の登録簿ではなく、**Endpoint 自身が署名した回転の言
 | **D7** | 分岐（再ペアリングが要る）を `Outcome` のどこに写すか | 既存の腕は「呼び出し側に何ができるか」で切ってある | 新しい腕を足すか `Rejected` に寄せるかを P2 で決める。SDK の面に響く | ISEKAI-link |
 | **D8** | 方法 2 で「owner の端末」をどれにするか | 無人の Endpoint（`portal-server` のサービス運用、Enrollment Key で登録したもの）に要る | まず desktop の `portal-client` から。モバイルは P8 | ISEKAI-link |
 
+**決定（2026-12-11）:**
+
+- **D1: 無人の端末では自動で差し替えない。** ES256 → ML-DSA を含むすべての回転は、無人の
+  端末では owner の操作を待つ（方法 2、D8）。Proxy 仕様 §8.6.6 に合わせる側で、Identity 仕様
+  §4.5 段階 2 の「起動時に自動で差し替える」は改める必要がある（Identity へ伝える）。
+  対話的な端末の扱い（起動時に差し替えを促す）は上の提案のまま。
+- **D3: 本書 §5.4 の案を採用する。** XChaCha20-Poly1305、Argon2id（v19、約 1 秒に較正）、
+  型の付いた平文（`alg` を含む）、外枠に次の鍵の公開情報を置かない。Proxy 仕様 §8.6.6
+  「次の鍵の保管」へ書き戻す。
+- **D4: ML-DSA は aws-lc-rs で、できれば全プラットフォームを統一する。** P6 の最初に
+  Android（arm64）と iOS で aws-lc-sys が組めるかを試し、組めないプラットフォームがあった
+  ときだけ RustCrypto の `ml-dsa` を検討する。
+
 **サーバ側の待ち（決めることではなく、順序の制約）:**
 
 - **ML-DSA を含む言明は Proxy が `400 key-log-invalid` で拒否する**（Proxy 仕様 §8.6.6、
@@ -159,7 +172,7 @@ P0 下準備 ──> P1 鍵と ID の分離 ──┬─> P2 initiator: 履歴�
   → **こちらで作成**: `rust/isekai-p2p-core/tests/vectors/key_continuity_v1.json`（Python の
   独立実装で計算）と `isekai_p2p_core::key_log`。Proxy の `key_log.rs`（`7136bc6`）には固定の
   バイト列の試験が無く、AKP の thumbprint も未実装なので、このファイルを持ち込んでもらう。
-- D1〜D4・D6〜D8 を決める。
+- D1〜D4・D6〜D8 を決める。→ **D1・D3・D4 は決定**（本書 §3）。残りは D2（identity#105 待ち）と D6〜D8。
 
 ### P1 鍵と ID の分離（挙動は変えない）
 
@@ -360,7 +373,7 @@ Endpoint ID は**初回の鍵の thumbprint から一度だけ**作り、以後�
 5. 署名、`hostname` と `expires_at`、握手での SPKI（今と同じ）
 6. 固定済みの相手で 4〜5 が成り立たなければ中止（粘着）
 
-### 5.4 封印ファイルの形式（D3 の案）
+### 5.4 封印ファイルの形式（D3: 採用）
 
 ```json
 {
