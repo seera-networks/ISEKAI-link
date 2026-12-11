@@ -163,6 +163,13 @@ P0 下準備 ──> P1 鍵と ID の分離 ──┬─> P2 initiator: 履歴�
 - `.endpoint_id()` の 54 行を 1 行ずつ仕分ける。**保存した ID を読むべき所**（名乗り・PoP・
   比較）は置き換え、**鍵から導出すべき所**（初回登録、seq 0 の検証）と試験は残す。
   `config.rs:409` / `:519` の比較は保存した ID と行う。
+- **FFI とモバイル**: Android / iOS では鍵はホストアプリの保管庫にあり、PEM の文字列で FFI を
+  渡る。`endpoint_id_of(pem)`（`portal-client-ffi/src/lib.rs:126`、
+  `isekai-client-ffi/src/lib.rs:852`）は鍵から ID を導出しており、Kotlin / Swift はこれで
+  自分を名乗っている（例: `android/camera/…/ViewerModel.kt:189`、
+  `ios/IsekaiCameraClient/App/ViewerModel.swift:247` / `:501`）。**FFI は保存した ID を
+  ホストアプリから受け取る**形にし、`endpoint_id_of` は「初回に保存する値を作る（seq 0）」
+  専用と明記する。ID の保存先はホストアプリの保管庫（鍵と同じ場所）。
 - 公開面が変わるので **`isekai-sdk` は 0.2.0** にする（`docs/p2p_sdk_design.md` §4.3 の
   独自の版の線）。
 - 完了条件: 既存の鍵ファイルだけを持つ端末が、更新後に**同じ ID で**登録・接続できる。
@@ -191,13 +198,30 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
 - **検証の置き換え**: `attestation::verify` の「導出した ID = 相手の ID」を、
   「`jwk` の `jkt` = 頭の鍵の `jkt`（頭が seq 0 なら今の導出）」に替える。
   **頭より古い鍵の言明は受け入れない。**
+- **署名文字列に入れる ID も替える。** 今は `attest` が鍵から導出した ID を
+  （`attestation.rs:83`）、`verify` が `jwk` から導出した `signer` を（`:137`）
+  `canonical_string` に入れている。回転後は両方とも Endpoint ID と食い違うので、**どちらも
+  保存した Endpoint ID**（target は自分の保存した ID、initiator はペアリング時の ID）を入れる。
+  seq 0 では保存した ID = 導出した ID なので、P1 で `attest` 側だけ先に変えても今の `verify`
+  と互換。回転済みの鍵の場合を共有試験ベクトル（P0）に入れる。
+  更新していない initiator は回転した相手を `WrongEndpoint` で拒否する — 回転は P2 を
+  入れたクライアントが行き渡ってから、と利用者向けに書く。
 - **相手の ID はペアリング時に保存したもの**を使い、応答の `peer_endpoint` と食い違えば
   中止する。portal 系にもこの照合を入れる（本書 §2 の欠け）。
-- **`PeerStore`（D6）**: 相手ごとに、ペアリング時の ID、頭、ダイジェスト、`pinned`。
+- **相手を名指さない接続。** portal 系は `expected_endpoint` が空なら `peer: None` で接続する
+  （`portal-client-ffi/src/lib.rs:753`、`portal-client/src/main.rs:833`）。このとき応答の
+  `peer_endpoint` を知らない相手として受け入れると、悪意の Proxy が別の Endpoint を返すだけで
+  粘着を素通りできる。**`PeerStore` に粘着した相手がいれば名指しを必須にする**（1 件ならそれを
+  名指す。複数なら利用者に選ばせる）。名指しなしの接続は、粘着した相手が 1 件も無いときだけ。
+- **`PeerStore`（D6）**: 相手ごとに、ペアリング時の ID、頭、ダイジェスト、`sticky`。
   頭が進んだら**その場で永続化**する（握手を待たない）。`write_secret` で原子的に。
-- **粘着**: 初めて固定に成功したら `pinned = true`。`pinned` の相手で言明が無い／通らない
-  ときは中止する（`require_something_to_check`, `peer.rs:450` の判断に入れる）。
-  **既存の利用者の相手は `pinned = false` から始める**（遡って固定済みにしない）。
+- **粘着**: 初めて固定に成功したら `sticky = true`。`sticky` の相手で言明が無い／通らない
+  ときは中止する。**これは `require_something_to_check`（`peer.rs:450`）に入れず、別の関門に
+  する。** あちらは `verify || pinned` なら通し（ホスト名の証明書が通るだけで足りる）、
+  `ISEKAI_INSECURE_SKIP_VERIFY` でも通る。粘着の関門はどちらでも外れてはならない。
+  旗の名を `sticky` にするのも、あちらの `pinned`（「この接続に言明が付いている」）と
+  混ざらないため。
+  **既存の利用者の相手は `sticky = false` から始める**（遡って固定済みにしない）。
 - **分岐の表示**: 「相手の鍵が食い違っている。再ペアリングが必要」。`Outcome` への写し方は D7。
 - 試験: モックの Proxy（`rust/isekai-p2p-core/tests/identity_flow.rs` と同じ axum の形）で、履歴なし・seq 1・
   seq 2・分岐（同じ seq に違う言明）・短い履歴・古い鍵の言明・剥がされた言明（粘着）・
@@ -238,6 +262,10 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
 - **利用者に伝えること**（#470）: パスワードを失えば再ペアリング。乗っ取られている端末での
   回転は守れない（入力したパスワードが盗まれる）ので、端末を作り直してから書き出した
   ファイルで回転する。
+- **`write_secret` に親ディレクトリの fsync を足す。** 今は一時ファイルを `sync_all` して
+  `rename` するだけで（`isekai-p2p/src/secret.rs:29`）、`rename` 自体は電源断で消えうる。
+  状態機械の順序の保証も、P6 の「耐久化してから呼ぶ」も、これが前提（Unix。Windows は
+  `MoveFileEx` の `MOVEFILE_WRITE_THROUGH` を検討）。
 - 前提: P0 の完全 ID の検査、P1。
 
 ### P5 Identity からの定期取得と併合
@@ -268,7 +296,13 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
      `rotation_statement`）
   - **応答を取り逃したら `key_history` で確かめる**（同じ要求の再送では分からない。Challenge は
     消費済み）。
-  - 旧鍵は `pop_accepted_until` まで残し、過ぎたら破棄する。
+  - **手順 5 が失敗した状態を状態機械の 1 状態として持つ。** 手順 4 で配った言明は取り消せず、
+    initiator の頭はもう新しい鍵にある。一方 Identity が認めるのはまだ旧鍵だけ。この間は
+    **`attestation` は新しい鍵、Identity・Proxy への PoP とトークンの取得は旧鍵**で行い、
+    **旧鍵は期限なしで残す**。`409` / `409 key-already-used` / D2 の拒否は人に知らせて止め、
+    応答の取り逃しは `key_history` で確かめてから再試行する。
+  - 旧鍵を破棄してよいのは、**差し替えが確定してから**（応答または `key_history` で）
+    `pop_accepted_until` を過ぎた後だけ。
   - 差し替え後の Endpoint Token は応答に入っているものを使う（Identity 仕様 §8.2.1 で取り
     直すと絞りが外れる。Identity 仕様 §4.4.7）。
 - **ヘッダの大きさを自分のクライアントで試す**: `ML-DSA-87` の PoP は単一ヘッダで約 6.2 KB
@@ -333,8 +367,10 @@ Endpoint ID は**初回の鍵の thumbprint から一度だけ**作り、以後�
 
 - 関連データは仕様の文字列をバイト単位で組む。`endpoint_id` と `seq` は**関連データを組み直す
   ための写し**で、書き換えれば AEAD が検出する。
-- 平文は鍵の素材だけ。EC は PKCS#8 DER、ML-DSA は RFC 9964 の `priv`（32 B の seed）
-  — seed にできるかは D4 の確認次第。
+- 平文は**型の付いた鍵の素材**: `{"alg": "ES256", "pkcs8": "<b64url DER>"}` か
+  `{"alg": "ML-DSA-65" | "ML-DSA-87", "seed": "<b64url 32 B>"}`。ML-DSA の seed（RFC 9964 の
+  `priv`）は 65 と 87 で同じ 32 B なので、**`alg` が無いと開いた側が展開の仕方を決められない**。
+  `alg` は次の鍵について明かす情報なので外枠ではなく平文に置く。seed にできるかは D4 の確認次第。
 - **外枠に次の鍵の公開情報（公開鍵・thumbprint）を置かない。** 次の鍵は使われるまで
   誰の目にも触れないことが事前コミットの意味である。開いたあとで `next_digest` を
   組み直して照合する。
@@ -345,8 +381,11 @@ Endpoint ID は**初回の鍵の thumbprint から一度だけ**作り、以後�
 ### 5.5 言明はバイト列のまま持つ
 
 Proxy も Identity も「同じバイト列の再送は成功、違えば分岐」で判定する。**署名済みの言明は
-生の JSON として保存し、要求には再直列化せずに埋め込む**（`serde_json::value::RawValue`。
-`raw_value` 機能は workspace で既に有効）。
+生の JSON として保存し、要求には再直列化せずに埋め込む**（`serde_json::value::RawValue`）。
+**`raw_value` 機能はどのマニフェストも有効にしていない。** 今は `axum`（`isekai-p2p-core` の
+dev-dependency）を通じて試験のときだけ有効になっており、`cargo publish` の検証ビルド・
+`Publishable`・`portal-client-ffi` の木では無効。P2 で `rust/Cargo.toml` と
+`rust/portal-client-ffi/Cargo.toml` の `serde_json` に `features = ["raw_value"]` を足す。
 `Value` を経由すると、キーの順序や数値・文字列のエスケープが変わりうる。
 
 ## 6. 試験
@@ -355,7 +394,8 @@ Proxy も Identity も「同じバイト列の再送は成功、違えば分岐�
   分岐の全パターン（同じ seq の別言明、頭より前の別言明、別系統の延長）、seq ≥ 2 の
   `prev_*`、自己コミット、32 件、名乗りの `new_jkt`。
 - **状態機械**: 各段で落ちる（プロセスを殺す）→ 再起動 → 同じバイト列で再送されることと、
-  分岐を作らないこと。`write_secret` の原子性に依る。
+  分岐を作らないこと。`write_secret` の原子性と耐久性（P4 で足すディレクトリの fsync）に依る。
+  P6 の手順 5 が失敗した状態からの再起動と再試行も試す。
 - **モックのサーバ**: Proxy の `key-log`（`200 appended:0` / `409` / `404`）、`connect` の
   `known_key_seq` / `video_key_log`、Identity の差し替えと `GET …/key-log`。
 - **本物のサーバ**: 本番の Identity / Proxy で試すときは **実験専用のユーザー**で行う
@@ -384,6 +424,8 @@ Proxy も Identity も「同じバイト列の再送は成功、違えば分岐�
 | 分岐の誤検出 | 粘着と合わさって相手と繋がらなくなる | `key_log` を純関数にして網羅試験、Proxy とベクトルを共有 |
 | 署名済みの言明を保存する前に落ちる | 公開した `next_digest` の鍵がどこにも無い | 「封印 → 言明の保存 → 公開」の順を状態機械で強制 |
 | 再送で署名し直す | 同じ seq に 2 つの言明 = 分岐、initiator が拒否 | バイト列のまま再送（本書 §5.5）を型で強制する |
+| 言明は配ったが Identity の差し替えが失敗 | 旧鍵を捨てると Identity に認証できなくなる | 手順 5 の失敗を状態として持ち、確定まで旧鍵を期限なしで保つ（P6）|
+| 電源断で `rename` が消える | 耐久化したはずの新しい鍵が無い | `write_secret` で親ディレクトリも fsync（P4）|
 | パスワードの紛失 | 継続が途切れる（再ペアリング）| 仕様が許容した失敗。UI で書き出しを促す |
 | Argon2id の 1 秒がモバイルで重い・メモリ不足 | seq 1 を出せない | 端末で較正、メモリの下限を決める |
 | Windows で 0600 が効かない | 封印ファイルが他ユーザーに読める | 暗号で守られている（強さはパスワード次第）。既知の限界として書く |
