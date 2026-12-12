@@ -357,6 +357,46 @@ path below needs it by hand.
 `portal-server.pem`: a new key is a new Endpoint ID, and every grant made
 against the old one stops applying.
 
+### Issue its key history, once
+
+A client that has connected to this server pins it to its key. **The key
+history is what lets that key be replaced later** without every client
+refusing the server -- and until it is issued, whoever holds the server's
+original key can write the history instead. The server says so at every start
+until it is done:
+
+```sh
+portal-server --key-log init      # with the same --key as the server
+```
+
+It asks for a password twice, from the terminal and nowhere else. The password
+seals a new **next key**, the one the next replacement will be signed with; it
+is not stored anywhere, so write it down somewhere safe. **Lose it and the
+history cannot be continued: the clients have to pair again.** The server keeps
+running with its current key either way.
+
+`init` then signs in and hands the history to the proxy and to Identity. One
+that is unreachable, or does not take histories yet, is not a failure: the
+history is kept beside the key, and every start of the server sends it again
+until both hold it.
+
+```sh
+portal-server --key-log status                                # where it stands
+portal-server --key-log check                                 # does the password open it?
+portal-server --key-log export-next --key-log-out next-key.json
+```
+
+`export-next` copies the sealed next key; keep the copy **off this machine**,
+so that a new one can continue the history if this one is lost. It opens only
+with the password. Beside the key, `portal-server.pem.key-log.json` holds the
+history and `portal-server.pem.next-key.json` the sealed key; keep both with
+the key.
+
+If a start ever logs that a carrier holds *"a different statement"* or holds
+the history *"past the head kept here"*, somebody other than this server has
+signed with authority over it. That does not go away by restarting: revoke the
+Endpoint and pair the clients again under a new one.
+
 ### Leaving it running, under systemd
 
 The Linux archive ships the unit it needs, at

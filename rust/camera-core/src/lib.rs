@@ -59,6 +59,8 @@ pub use isekai_p2p::{
     issue_endpoint_token, load_endpoint, load_or_generate_endpoint, InitiatorSession, P2pConfig,
 };
 // Named by `P2pConfig`'s own field, so an app that fills it in needs the type.
+/// This Endpoint's own key history (key continuity, P4).
+pub use isekai_p2p::key_continuity;
 pub use isekai_p2p::Narrowing;
 
 /// Open the msquic registration an application should run everything on.
