@@ -1593,13 +1593,19 @@ async fn grant_admin(
             .create_pairing_code(&cfg.protocol, args.pairing_ttl)
             .await
             .context("mint a pairing code")?;
+        // **The URI is what to hand over**: it names this server's Endpoint
+        // beside the code, and the client holds the pairing to it (Proxy spec
+        // §8.6.6). The bare code still pairs, trusting the proxy once.
+        let uri = isekai_p2p::agent::pairing_uri(&code.code, cfg.endpoint_id());
         println!("\npairing code: {}", code.code);
-        println!(
-            "  or the URI: {}",
-            isekai_p2p::agent::pairing_uri(&code.code)
-        );
+        println!("  or the URI: {uri}");
         println!("  expires at: {}", code.expires_at);
-        println!("\nThe peer runs: portal-client --pair {}", code.code);
+        println!("\nThe peer runs: portal-client --pair '{uri}'");
+        println!(
+            "(or --pair {} typed by hand, which trusts the proxy about",
+            code.code
+        );
+        println!("which server the code belongs to)");
         println!("Once redeemed they can reconnect without asking again, and this");
         println!("server can restart without breaking it.");
     }

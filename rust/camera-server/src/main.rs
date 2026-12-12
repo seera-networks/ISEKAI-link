@@ -1262,7 +1262,18 @@ impl MyApp {
     /// way, which is what makes this one-directional exchange work.
     fn pairing_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Add a device");
-        let shown = self.p2p_shared.lock().unwrap().pairing_code.clone();
+        // The QR names this camera's Endpoint beside the code, which a viewer
+        // holds the pairing to (Proxy spec §8.6.6). Empty before the server
+        // has said who it is, and the QR is then the code alone.
+        let (shown, me) = {
+            let shared = self.p2p_shared.lock().unwrap();
+            let me = shared
+                .info
+                .as_ref()
+                .map(|info| info.endpoint_id.to_string())
+                .unwrap_or_default();
+            (shared.pairing_code.clone(), me)
+        };
         match shown {
             Some(code) => match code_remaining(&code.expires_at, OffsetDateTime::now_utc()) {
                 CodeLife::Expired => {
@@ -1276,7 +1287,7 @@ impl MyApp {
                     // the bare code shows a phone user some text and leaves them
                     // to find the app themselves.
                     if self.qr_texture.is_none()
-                        && let Some(image) = qr_image(&camera_core::pairing_uri(&code.code))
+                        && let Some(image) = qr_image(&camera_core::pairing_uri(&code.code, &me))
                     {
                         self.qr_texture = Some(ctx.load_texture(
                             "pairing-qr",
@@ -1633,7 +1644,11 @@ mod tests {
     /// its quiet zone intact — without one, scanners often will not see it.
     #[test]
     fn the_pairing_qr_is_square_and_bordered() {
-        let image = qr_image(&camera_core::pairing_uri("K7M2-QX4P")).expect("encodes");
+        let image = qr_image(&camera_core::pairing_uri(
+            "K7M2-QX4P",
+            &format!("ep:{}", "0123456789abcdef".repeat(4)),
+        ))
+        .expect("encodes");
         assert_eq!(image.size[0], image.size[1]);
         assert_eq!(image.pixels.len(), image.size[0] * image.size[1]);
         // Every corner is inside the quiet zone.

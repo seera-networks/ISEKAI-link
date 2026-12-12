@@ -611,6 +611,11 @@ impl Sdk {
     ///
     /// `label` is what the record will be called in the owner's own listing.
     ///
+    /// **A pairing QR that names its owner's Endpoint is held to it** (Proxy
+    /// spec §8.6.6): a pairing the proxy makes with anybody else is refused as
+    /// [`SdkError::PairedWithAnother`], and one whose ID is cut short is not
+    /// sent ([`SdkError::NotRedeemable`]). So pass the scan as it is.
+    ///
     /// A Provisioning Key with an `oidc` binding needs a workload identity
     /// token, minted here for this call — the proxy checks the binding on every
     /// redemption, which is what stops a leaked key working once the job that
@@ -697,13 +702,26 @@ impl Sdk {
             // say — inventing a shape check here would reject codes a later
             // spec allows.
             None => {
-                let code = p2p::pairing_code_from_input(input);
-                self.call(&reading::PAIRING_REDEEM, |proxy| {
-                    let code = code.clone();
-                    async move { proxy.pair_with_code(&code, label).await }
-                })
-                .await
-                .map(Redeemed::Paired)
+                let read = p2p::PairingInput::parse(input).map_err(|e| match e {
+                    p2p::PairingInputError::NotAnEndpointId(_) => SdkError::NotRedeemable {
+                        what: "a pairing QR whose Endpoint ID is cut short",
+                    },
+                    p2p::PairingInputError::SeveralEndpoints => SdkError::NotRedeemable {
+                        what: "a pairing QR naming more than one Endpoint",
+                    },
+                })?;
+                let grant = self
+                    .call(&reading::PAIRING_REDEEM, |proxy| {
+                        let code = read.code.clone();
+                        async move { proxy.pair_with_code(&code, label).await }
+                    })
+                    .await?;
+                read.check(&grant.owner_endpoint)
+                    .map_err(|other| SdkError::PairedWithAnother {
+                        scanned: other.scanned,
+                        answered: other.answered,
+                    })?;
+                Ok(Redeemed::Paired(grant))
             }
         }
     }
@@ -1246,6 +1264,19 @@ pub enum SdkError {
         /// The authority this handle is configured for.
         configured: String,
     },
+    /// A pairing QR named its owner's Endpoint, and the proxy paired this
+    /// Endpoint with another (Proxy spec §8.6.6).
+    ///
+    /// **The proxy answered for somebody else.** Nothing should be recorded
+    /// or connected to. The Grant it made stays — only its owner may revoke
+    /// one (§8.8.3) — and reaches the Endpoint that is not the one meant.
+    #[non_exhaustive]
+    PairedWithAnother {
+        /// The Endpoint the QR named.
+        scanned: String,
+        /// The Endpoint the proxy paired with.
+        answered: String,
+    },
     /// The session did not come up — either side.
     ///
     /// Read through [`SessionError::outcome`]: its arms say whether the control
@@ -1337,6 +1368,12 @@ impl SdkError {
                      {configured}; nothing was sent"
                 ),
             },
+            // **Refused, not rejected**: the request stood up and the proxy
+            // answered it, wrongly. Sending the code again asks the same
+            // proxy the same question.
+            SdkError::PairedWithAnother { .. } => Outcome::Refused {
+                explain: self.to_string(),
+            },
             // **A new credential is what this needs**, which is what the arm
             // means whether the source refused, failed, or was never the kind
             // that could answer: all three are answered by signing in, or by
@@ -1406,6 +1443,14 @@ impl fmt::Display for SdkError {
                 "this ticket is for {named}, but this handle is configured for {configured}; \
                  nothing was sent"
             ),
+            SdkError::PairedWithAnother { scanned, answered } => write!(
+                f,
+                "{}",
+                isekai_p2p::agent::PairedWithAnother {
+                    scanned: scanned.clone(),
+                    answered: answered.clone()
+                }
+            ),
         }
     }
 }
@@ -1440,6 +1485,7 @@ impl std::error::Error for SdkError {
             SdkError::Credential { .. }
             | SdkError::NotRedeemable { .. }
             | SdkError::AnotherProxy { .. }
+            | SdkError::PairedWithAnother { .. }
             | SdkError::Deadline { .. } => None,
         }
     }
@@ -2693,6 +2739,40 @@ mod tests {
             };
             assert!(what.contains("Enrollment Key"), "{pasted:?}: {what}");
         }
+    }
+
+    /// **A pairing QR whose Endpoint ID is cut short is refused, not sent
+    /// without it** (Proxy spec §8.6.6). Dropping the ID would turn a QR that
+    /// was tampered with into a pairing that trusts the proxy.
+    #[tokio::test]
+    async fn a_pairing_qr_with_a_cut_short_id_is_not_sent() {
+        let sdk = Sdk::open(config());
+        for scanned in [
+            "isekai://pair?code=ABCD-EFGH&ep=ep:0123",
+            "isekai://pair?code=ABCD-EFGH&ep=",
+        ] {
+            let error = sdk.redeem(scanned, None).await.expect_err("refused");
+            let SdkError::NotRedeemable { what } = &error else {
+                panic!("{scanned:?} reached {error:?}");
+            };
+            assert!(what.contains("cut short"), "{scanned:?}: {what}");
+        }
+    }
+
+    /// **A pairing with somebody else is refused**: retrying asks the same
+    /// proxy, so it reads as `Refused`, and the words name both Endpoints.
+    #[test]
+    fn a_pairing_with_another_endpoint_reads_as_refused() {
+        let error = SdkError::PairedWithAnother {
+            scanned: "ep:scanned".into(),
+            answered: "ep:answered".into(),
+        };
+        let said = error.to_string();
+        assert!(
+            said.contains("ep:scanned") && said.contains("ep:answered"),
+            "{said}"
+        );
+        assert!(matches!(error.outcome(), Outcome::Refused { .. }));
     }
 
     /// **And the link form reaches the ticket route**, which is what the

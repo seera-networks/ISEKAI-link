@@ -1301,12 +1301,13 @@ async fn redeem(
 ) -> anyhow::Result<String> {
     // Whatever was scanned, pasted or typed: a URI from a QR, or the eight
     // characters with or without their dash.
-    let code = isekai_p2p::agent::pairing_code_from_input(code);
+    // Passed on as it is: a scanned URI names the server's Endpoint, and
+    // `pair` holds the pairing to it.
     let directory = isekai_p2p::PeerDirectory::open(cfg)
         .await
         .context("open the proxy control plane")?;
     let grant = directory
-        .pair(&code, label)
+        .pair(code, label)
         .await
         .context("redeem the pairing code")?;
     println!("paired with : {}", grant.owner_endpoint);

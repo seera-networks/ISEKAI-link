@@ -380,6 +380,27 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
 - 手入力のコードだけのペアリングは今までどおり（Proxy を一度だけ信頼する）。
 - 表示側: `camera-server` と `portal-server`。読み取り側: 各クライアント（モバイルは P8）。
 
+→ **P3（実装済み）— desktop と Rust。**
+
+- `pairing_uri(code, endpoint_id)` は `isekai://pair?code=<code>&ep=<完全な ID>`。ID が完全形で
+  なければ `ep` を載せない（読み取り側が拒否する QR になるため）。
+- `PairingInput::parse` が `(code, Option<endpoint_id>)` を返す。`ep` は完全形だけ（小文字の
+  16 進 64 桁）。**欠けた ID・空・2 つ以上は拒否する**（落として先へ進むと、改竄された QR が
+  Proxy を信頼するペアリングになる）。他のパラメータは無視し、`ep` は順序を問わない。
+- `PairingInput::check` と `PairedWithAnother`。照合は `PeerDirectory::pair` が行う（入力を
+  そのまま受け取る形に変えた。先にコードだけ取り出すと ID が落ちる）。
+  `Sdk::redeem` も同じ照合をし、`SdkError::PairedWithAnother`（`Outcome::Refused`）。
+  欠けた ID は `SdkError::NotRedeemable`。
+- **食い違ったとき、作られた Grant は initiator からは取り下げられない**（Proxy 仕様 §8.8.3:
+  失効は owner だけ）。記録も接続もしない。残る Grant は、この端末からその Endpoint へ
+  届く権利だけ。
+- 表示側: `camera-server` の QR、`portal-server --pair` の URI（引用符付きの
+  `portal-client --pair '<URI>'` を案内する）。
+- 読み取り側: `camera-client`、`portal-client`、`isekai-client-ffi` の `pair_with_code`
+  （食い違いは `ClientError::WrongPeer`）、`portal-client-ffi`（`Sdk::redeem` 経由）。
+- **モバイルの QR 読み取りはまだ ID を渡さない**: アプリの `pairingCodeInScan` がコードだけを
+  返す。FFI に URI をそのまま渡すのは P8。
+
 ### P4 target: seq 1・次の鍵の封印・回転の状態機械（EC）
 
 - **封印**（本書 §5.4 の形式）: Argon2id のパラメータを端末で約 1 秒に較正して記録する。

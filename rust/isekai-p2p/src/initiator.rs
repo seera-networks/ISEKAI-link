@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use isekai_p2p_core::bind::{open_connect_relay, ConnectRelay, RelayOptions};
 use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
 use isekai_p2p_core::proxy::{
-    Candidate, Grant, PeerConnection, ProxyClient, ProxyError, ReachableListener,
+    Candidate, Grant, PairingInput, PeerConnection, ProxyClient, ProxyError, ReachableListener,
     RedeemedProvisioningKey, RedeemedTicket,
 };
 use isekai_p2p_core::transport::MasqueH3Transport;
@@ -557,8 +557,25 @@ impl PeerDirectory {
     }
 
     /// Redeem a pairing code the listener's owner displayed (spec §8.9.2).
-    pub async fn pair(&self, code: &str, label: Option<&str>) -> anyhow::Result<Grant> {
-        Ok(self.proxy.pair_with_code(code, label).await?)
+    ///
+    /// `input` is **what was scanned, pasted or typed, as it is**: the pairing
+    /// URI or the bare code. When the URI names the owner's Endpoint ID, the
+    /// Grant has to come back for that Endpoint, and a pairing that does not
+    /// is refused as a
+    /// [`PairedWithAnother`](isekai_p2p_core::proxy::PairedWithAnother) in
+    /// the error's chain (Proxy spec §8.6.6). A caller that takes the code
+    /// out first throws that ID away.
+    ///
+    /// The returned Grant's `owner_endpoint` is then the one the QR named,
+    /// which is what to record as paired with.
+    pub async fn pair(&self, input: &str, label: Option<&str>) -> anyhow::Result<Grant> {
+        let read = PairingInput::parse(input)?;
+        if read.code.is_empty() {
+            anyhow::bail!("no pairing code");
+        }
+        let grant = self.proxy.pair_with_code(&read.code, label).await?;
+        read.check(&grant.owner_endpoint)?;
+        Ok(grant)
     }
 
     /// Enrol on a listener of this Endpoint's own account (spec §8.9.3).

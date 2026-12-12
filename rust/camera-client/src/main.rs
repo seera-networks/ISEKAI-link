@@ -717,10 +717,12 @@ impl MyApp {
             ui.text_edit_singleline(&mut self.pairing_code);
             if ui.button("Pair").clicked() {
                 // Whatever a scanner put in the field, or what someone read off
-                // the camera's screen — both arrive here.
-                let code = camera_core::pairing_code_from_input(&self.pairing_code);
-                if !code.is_empty() {
-                    self.pair(code);
+                // the camera's screen — both arrive here, and go on **as they
+                // are**: a scanned URI names the camera's Endpoint, which the
+                // pairing is held to.
+                let input = self.pairing_code.trim().to_owned();
+                if !input.is_empty() {
+                    self.pair(input);
                     self.pairing_code.clear();
                 }
             }
