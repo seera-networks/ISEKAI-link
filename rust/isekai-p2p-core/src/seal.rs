@@ -23,9 +23,12 @@
 //!   leading zero). A file exported from one device is opened by another
 //!   build, so the two must not read it differently. `endpoint_id` and `seq`
 //!   in the file are copies to rebuild it from; changing either fails the AEAD.
-//! - **The plaintext names its algorithm**: `{"alg":"ES256","pkcs8":"<b64url
-//!   DER>"}`. An ML-DSA seed is 32 bytes whatever the parameter set, so a file
-//!   without `alg` could not be opened unambiguously once those arrive (P6).
+//! - **The plaintext names its algorithm**: `{"alg":"ML-DSA-65","seed":"<b64url
+//!   32 B>"}`, or `{"alg":"ES256","pkcs8":"<b64url DER>"}`. An ML-DSA seed is
+//!   32 bytes whatever the parameter set, so a file without `alg` could not be
+//!   opened unambiguously. A new history commits to ML-DSA-65
+//!   ([`crate::ml_dsa`] says why); ES256 is still read, for a history issued
+//!   before that.
 //! - **Nothing about the next key is outside the ciphertext.** Not its public
 //!   key, not its thumbprint: the commitment means nobody sees the key until it
 //!   is used. Whoever opens the file checks it against `next_digest` itself.
@@ -46,6 +49,41 @@ use zeroize::Zeroizing;
 
 use crate::endpoint::{EndpointKey, KeyAlg, is_full_endpoint_id};
 use crate::key_log::seal_associated_data as associated_data;
+use crate::ml_dsa::{ML_DSA_65, MlDsaKey};
+
+/// A key that can be sealed as a next key.
+#[derive(Debug)]
+pub enum NextKey {
+    /// ML-DSA-65: what a new history commits to.
+    MlDsa65(MlDsaKey),
+    /// ES256: what a history issued before ML-DSA committed to. **Identity
+    /// never takes it as a rotation target** (Identity spec §4.4.6), so a
+    /// history committed to one cannot rotate at Identity.
+    Es256(EndpointKey),
+}
+
+impl NextKey {
+    /// A fresh ML-DSA-65 key.
+    pub fn generate() -> Self {
+        NextKey::MlDsa65(MlDsaKey::generate())
+    }
+
+    /// The JOSE `alg`.
+    pub fn alg(&self) -> &'static str {
+        match self {
+            NextKey::MlDsa65(key) => key.alg(),
+            NextKey::Es256(key) => key.alg().as_str(),
+        }
+    }
+
+    /// The public key as a JWK: what a statement's `next_digest` commits to.
+    pub fn public_jwk(&self) -> serde_json::Value {
+        match self {
+            NextKey::MlDsa65(key) => key.public_jwk(),
+            NextKey::Es256(key) => key.public_jwk(),
+        }
+    }
+}
 
 /// The only format version.
 const FORMAT_VERSION: u32 = 1;
@@ -180,18 +218,20 @@ pub struct Kdf {
 
 /// The plaintext: the key, naming its algorithm.
 ///
-/// **Wiped when dropped**: `pkcs8` is the private key, as text.
+/// **Wiped when dropped**: `seed` and `pkcs8` are the private key, as text.
 #[derive(Serialize, Deserialize)]
 struct Plaintext {
     alg: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pkcs8: Option<String>,
 }
 
 impl Drop for Plaintext {
     fn drop(&mut self) {
-        if let Some(pkcs8) = &mut self.pkcs8 {
-            zeroize::Zeroize::zeroize(pkcs8);
+        for secret in [&mut self.seed, &mut self.pkcs8].into_iter().flatten() {
+            zeroize::Zeroize::zeroize(secret);
         }
     }
 }
@@ -212,7 +252,7 @@ fn derive(
 /// Seal `key` as the next key committed to by statement `seq` of
 /// `endpoint_id`'s history.
 pub fn seal(
-    key: &EndpointKey,
+    key: &NextKey,
     endpoint_id: &str,
     seq: u64,
     password: &[u8],
@@ -226,22 +266,29 @@ pub fn seal(
     if seq == 0 {
         return Err(SealError::Seal("no statement has seq 0".into()));
     }
-    let plaintext = match key.alg() {
-        KeyAlg::Es256 => {
-            let der = key
-                .to_pkcs8_der()
-                .map_err(|e| SealError::Seal(e.to_string()))?;
-            let plain = Plaintext {
-                alg: KeyAlg::Es256.as_str().to_owned(),
-                pkcs8: Some(URL_SAFE_NO_PAD.encode(der.as_slice())),
-            };
-            // Room for the whole of it up front, so that growing the buffer
-            // leaves no copy of the key behind in memory that is not wiped.
-            let mut bytes = Zeroizing::new(Vec::with_capacity(512));
-            serde_json::to_writer(&mut *bytes, &plain).expect("the plaintext serializes");
-            bytes
-        }
+    let plain = match key {
+        NextKey::MlDsa65(key) => Plaintext {
+            alg: ML_DSA_65.to_owned(),
+            seed: Some(URL_SAFE_NO_PAD.encode(key.seed())),
+            pkcs8: None,
+        },
+        NextKey::Es256(key) => match key.alg() {
+            KeyAlg::Es256 => {
+                let der = key
+                    .to_pkcs8_der()
+                    .map_err(|e| SealError::Seal(e.to_string()))?;
+                Plaintext {
+                    alg: KeyAlg::Es256.as_str().to_owned(),
+                    seed: None,
+                    pkcs8: Some(URL_SAFE_NO_PAD.encode(der.as_slice())),
+                }
+            }
+        },
     };
+    // Room for the whole of it up front, so that growing the buffer leaves no
+    // copy of the key behind in memory that is not wiped.
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(512));
+    serde_json::to_writer(&mut *plaintext, &plain).expect("the plaintext serializes");
     let mut salt = [0u8; 16];
     let mut nonce = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut salt);
@@ -282,12 +329,7 @@ impl SealedKey {
     /// associated data from what the caller expects, so a file for another
     /// Endpoint or another step fails to open even if its copies were edited
     /// to match. They are compared first only to say so plainly.
-    pub fn open(
-        &self,
-        endpoint_id: &str,
-        seq: u64,
-        password: &[u8],
-    ) -> Result<EndpointKey, SealError> {
+    pub fn open(&self, endpoint_id: &str, seq: u64, password: &[u8]) -> Result<NextKey, SealError> {
         if self.endpoint_id != endpoint_id || self.seq != seq {
             return Err(SealError::NotThisKey {
                 expected: format!("{endpoint_id} seq {seq}"),
@@ -337,14 +379,27 @@ impl SealedKey {
         );
         let plain: Plaintext = serde_json::from_slice(&plaintext)
             .map_err(|e| SealError::Unreadable(format!("the opened key: {e}")))?;
-        match (plain.alg.as_str(), plain.pkcs8.as_deref()) {
-            ("ES256", Some(pkcs8)) => {
+        let unreadable =
+            |e: &dyn std::fmt::Display| SealError::Unreadable(format!("the opened key: {e}"));
+        match (
+            plain.alg.as_str(),
+            plain.seed.as_deref(),
+            plain.pkcs8.as_deref(),
+        ) {
+            (ML_DSA_65, Some(seed), None) => {
+                let seed = Zeroizing::new(b64("the opened key", seed)?);
+                MlDsaKey::from_seed(&seed)
+                    .map(NextKey::MlDsa65)
+                    .map_err(|e| unreadable(&e))
+            }
+            ("ES256", None, Some(pkcs8)) => {
                 let der = Zeroizing::new(b64("the opened key", pkcs8)?);
                 EndpointKey::from_pkcs8_der(&der)
-                    .map_err(|e| SealError::Unreadable(format!("the opened key: {e}")))
+                    .map(NextKey::Es256)
+                    .map_err(|e| unreadable(&e))
             }
-            (alg, _) => Err(SealError::Unreadable(format!(
-                "a key of type {alg}, which this build cannot use yet"
+            (alg, _, _) => Err(SealError::Unreadable(format!(
+                "a key of type {alg}, which this build cannot use"
             ))),
         }
     }
@@ -367,27 +422,45 @@ mod tests {
 
     #[test]
     fn a_sealed_key_opens_with_its_password_only() {
-        let key = EndpointKey::generate();
+        let key = NextKey::generate();
+        assert_eq!(key.alg(), "ML-DSA-65");
         let sealed = seal(&key, &id(), 1, b"correct horse", CHEAP).unwrap();
         let opened = sealed.open(&id(), 1, b"correct horse").unwrap();
-        assert_eq!(opened.jkt(), key.jkt());
+        assert!(matches!(opened, NextKey::MlDsa65(_)));
+        assert_eq!(opened.public_jwk(), key.public_jwk());
         assert!(matches!(
             sealed.open(&id(), 1, b"wrong"),
             Err(SealError::WrongPasswordOrDamaged)
         ));
     }
 
+    /// A history issued before ML-DSA sealed an ES256 key, and it still opens.
+    #[test]
+    fn an_es256_next_key_still_opens() {
+        let key = NextKey::Es256(EndpointKey::generate());
+        let sealed = seal(&key, &id(), 1, b"pw", CHEAP).unwrap();
+        let opened = sealed.open(&id(), 1, b"pw").unwrap();
+        assert_eq!(opened.alg(), "ES256");
+        assert_eq!(opened.public_jwk(), key.public_jwk());
+    }
+
     /// The file says nothing about the key: no public part, no thumbprint.
     #[test]
     fn the_file_shows_nothing_of_the_key() {
-        let key = EndpointKey::generate();
+        let key = NextKey::generate();
         let sealed = seal(&key, &id(), 1, b"pw", CHEAP).unwrap();
         let text = serde_json::to_string(&sealed).unwrap();
         let jwk = key.public_jwk();
+        let thumbprint = URL_SAFE_NO_PAD.encode(crate::endpoint::jwk_thumbprint(&jwk).unwrap());
+        let NextKey::MlDsa65(ml) = &key else {
+            unreachable!()
+        };
+        // Any 16 characters of the public key, and the seed.
         for part in [
-            jwk["x"].as_str().unwrap(),
-            jwk["y"].as_str().unwrap(),
-            &key.jkt(),
+            &jwk["pub"].as_str().unwrap()[100..116],
+            &thumbprint,
+            &URL_SAFE_NO_PAD.encode(ml.seed()),
+            "ML-DSA",
         ] {
             assert!(!text.contains(part), "{text}");
         }
@@ -397,7 +470,7 @@ mod tests {
     /// when the file's copies are edited to match.
     #[test]
     fn a_file_for_another_endpoint_or_step_does_not_open() {
-        let key = EndpointKey::generate();
+        let key = NextKey::generate();
         let sealed = seal(&key, &id(), 1, b"pw", CHEAP).unwrap();
         let other = format!("ep:{}", "f".repeat(64));
         assert!(matches!(
@@ -426,7 +499,7 @@ mod tests {
     /// A cost the file asks for is bounded both ways before anything runs.
     #[test]
     fn a_cost_out_of_bounds_is_refused() {
-        let key = EndpointKey::generate();
+        let key = NextKey::generate();
         let mut sealed = seal(&key, &id(), 1, b"pw", CHEAP).unwrap();
         sealed.kdf.m_kib = MAX_M_KIB + 1;
         assert!(matches!(
@@ -479,7 +552,7 @@ mod tests {
 
     #[test]
     fn sealing_needs_a_full_id_and_a_real_step() {
-        let key = EndpointKey::generate();
+        let key = NextKey::generate();
         assert!(seal(&key, "ep:0123", 1, b"pw", CHEAP).is_err());
         assert!(seal(&key, &id(), 0, b"pw", CHEAP).is_err());
     }

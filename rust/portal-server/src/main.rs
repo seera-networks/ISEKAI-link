@@ -2024,10 +2024,14 @@ async fn key_log(
         }
         KeyLogAction::Check => {
             let password = read_password("Password for the sealed next key: ")?;
-            kept.check_next_key(id, password.as_bytes())?;
+            let checked = kept.check_next_key(id, password.as_bytes())?;
             println!(
-                "The password opens the sealed next key, and it is the key the history commits to."
+                "The password opens the sealed next key, and it is the key the history commits \
+                 to: {checked}."
             );
+            if !checked.rotates_at_identity() {
+                anyhow::bail!("this Endpoint's key history cannot move to a new key");
+            }
         }
         KeyLogAction::ExportNext => {
             let out = args

@@ -123,6 +123,11 @@ Identity の登録簿ではなく、**Endpoint 自身が署名した回転の言
 - **D4: ML-DSA は aws-lc-rs で、できれば全プラットフォームを統一する。** P6 の最初に
   Android（arm64）と iOS で aws-lc-sys が組めるかを試し、組めないプラットフォームがあった
   ときだけ RustCrypto の `ml-dsa` を検討する。
+  **P4c-1 で一部を確認した（2026-12-12）**: aws-lc-rs 1.19 は ML-DSA を `unstable` 機能なしで
+  公開し、`PqdsaKeyPair::from_seed`（32 B の seed から決定的に生成）がある。封印の平文は
+  seed にした。`portal-client-ffi` の木に aws-lc-rs / aws-lc-sys が入り、手元で
+  `cargo ndk -t arm64-v8a -P 29 build --locked --release` が通った。機能は rustls と同じ
+  `aws-lc-sys`・`prebuilt-nasm`（desktop の木では何も増えない）。iOS は CI で確かめる。
 
 **決定（2026-12-12）:**
 
@@ -424,8 +429,8 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
 - **seq 1 を出す時期**（Proxy 仕様 §8.6.6）: 対話的な端末は更新後の最初の起動。無人の端末は
   owner が最初に操作するとき（方法 2 は P8 / D8）。人がいる新規登録は登録と同時。
   **未発行の間は、未発行であることを状態として出し続ける**（警告。動作は止めない）。
-- `next_digest` は、AKP の thumbprint が計算できるビルドなら次の **ML-DSA** 鍵へ（SHOULD）。
-  P6 より前は EC の次の鍵へコミットし、ML-DSA への移行は回転 1 回ぶん遅れる。
+- `next_digest` は次の **ML-DSA-65** 鍵へコミットする（P4c-1 から。当初は「P6 より前は EC の
+  次の鍵へ」としていたが、それは行き止まりになる — 下の「P4c」）。
 - **利用者に伝えること**（#470）: パスワードを失えば再ペアリング。乗っ取られている端末での
   回転は守れない（入力したパスワードが盗まれる）ので、端末を作り直してから書き出した
   ファイルで回転する。
@@ -442,6 +447,30 @@ seq 1 は**明示の操作**（`--key-log init` と GUI のボタン）で出し
 警告する — 起動時にパスワードを求めると、サービスとして動く portal-server が止まるため。
 CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数・ファイルからは受け取らない。
 方法 2（owner の端末、D8）は P8。
+
+### P4c 鍵を替える回転（2026-12-12 改訂）
+
+**EC → EC の回転は作らない。** Identity 仕様 §4.4.6 は差し替え先に `ES256` を選ばせない
+（`ES256` → `ES256` も不可。`ensure_rotatable` が `400 key-algorithm-not-allowed`）。例外は
+鍵を替えない seq 1 だけである。言明の `next_digest` は後から変えられないので、**EC の次の鍵へ
+コミットした履歴は Identity で鍵を替えられない** — その Endpoint の鍵を替えるには、新しい ID で
+ペアリングし直すしかない。P4b までの seq 1 はそうなっていた（0.11.0 は未リリースで、
+本番の Proxy も `video_key_log` を返さないので、影響はテストベッドと main を使った端末だけ）。
+
+そこで（2026-12-12 決定、案 B ＋ C）:
+
+- **P4c-1（0.11.0 のリリース前に必須）**: seq 1 の `next_digest` を ML-DSA-65 の次の鍵へ。
+  `isekai-p2p-core::ml_dsa`（aws-lc-rs、seed から生成、AKP JWK）、`seal::NextKey`
+  （`MlDsa65` / `Es256`。平文は `{"alg":"ML-DSA-65","seed":…}`、ES256 は読むだけ）。
+  `check_next_key` は `CheckedNextKey` を返し、ES256 なら「この履歴は先へ進めない」と言う
+  （portal-server の `--key-log check` は非 0 で終わる）。seq 1 は EC で署名し、ML-DSA は
+  digest としてしか現れないので、ML-DSA を検証できない今の Proxy にも出せる（テストベッドで
+  確かめる）。
+- **P4c-2**: 鍵を替える回転の状態機械（本書 P6 の手順 1〜5、旧鍵の保持、`pop_accepted_until`、
+  手順 5 の失敗状態、`key_history` での確認）を、鍵の型に依らない形で作りモックで試す。
+  実際に回せるのは Proxy が ML-DSA を検証できるようになってから（P6 の前提）。
+- **それまで鍵が漏れても回転では救えない**（A ＝ Identity の例外でも、Identity の変更待ちで
+  同じ）。
 
 **P4a で入れたもの**:
 

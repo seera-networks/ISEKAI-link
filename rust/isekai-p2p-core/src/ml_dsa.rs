@@ -1,0 +1,164 @@
+//! ML-DSA-65 keys, as far as the key history needs them before P6: **a next
+//! key to commit to, and to seal.**
+//!
+//! A statement's `next_digest` names the key the next rotation moves to, and
+//! that key cannot be changed later. Identity refuses `ES256` as a rotation
+//! target (Identity spec §4.4.6: not even `ES256` to `ES256`), so a history
+//! that commits to an EC next key can never rotate there. Its first rotation
+//! has to be to ML-DSA, and so the commitment has to be to ML-DSA from seq 1
+//! on (Proxy spec §8.6.6 makes it a SHOULD; `docs/pqc_key_continuity_plan.md`
+//! P4c).
+//!
+//! What is here is what that needs: a key made from a 32-byte seed (FIPS 204's
+//! ξ, RFC 9964's `priv`), its public key as an AKP JWK, and the seed for
+//! sealing. Signing with it -- the PoP, the attestation, the rotation itself
+//! -- is P6, and so is ML-DSA-87.
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use aws_lc_rs::signature::{KeyPair, ML_DSA_65_SIGNING, PqdsaKeyPair};
+
+/// The JOSE `alg` of the only parameter set made here.
+pub const ML_DSA_65: &str = "ML-DSA-65";
+
+/// The length of a seed, the same for every ML-DSA parameter set.
+pub const SEED_LEN: usize = 32;
+
+/// A seed that does not make a key.
+#[derive(Debug, thiserror::Error)]
+#[error("not an {ML_DSA_65} seed: {0}")]
+pub struct MlDsaError(String);
+
+/// An ML-DSA-65 key, kept as its seed.
+///
+/// **The seed is the private key**: whoever has it has the key. It is wiped
+/// when this is dropped, and never printed.
+pub struct MlDsaKey {
+    seed: Zeroizing<[u8; SEED_LEN]>,
+    public: Vec<u8>,
+}
+
+impl std::fmt::Debug for MlDsaKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsaKey")
+            .field("alg", &ML_DSA_65)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MlDsaKey {
+    /// A fresh key, from a seed out of the system's random source.
+    pub fn generate() -> Self {
+        let mut seed = Zeroizing::new([0u8; SEED_LEN]);
+        aws_lc_rs::rand::fill(seed.as_mut()).expect("the system random source");
+        Self::from_seed(seed.as_ref()).expect("a seed of the right length makes a key")
+    }
+
+    /// The key `seed` makes. The same seed always makes the same key.
+    pub fn from_seed(seed: &[u8]) -> Result<Self, MlDsaError> {
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
+            .map_err(|e| MlDsaError(e.to_string()))?;
+        let mut kept = Zeroizing::new([0u8; SEED_LEN]);
+        kept.copy_from_slice(seed);
+        Ok(Self {
+            seed: kept,
+            public: pair.public_key().as_ref().to_vec(),
+        })
+    }
+
+    /// The seed, for sealing.
+    pub fn seed(&self) -> &[u8; SEED_LEN] {
+        &self.seed
+    }
+
+    /// The JOSE `alg`: `ML-DSA-65`.
+    pub fn alg(&self) -> &'static str {
+        ML_DSA_65
+    }
+
+    /// The raw public key (FIPS 204's encoding, 1952 bytes).
+    pub fn public_key(&self) -> &[u8] {
+        &self.public
+    }
+
+    /// The public key as an AKP JWK (RFC 9964): `kty`, `alg` and `pub`, and
+    /// **never `priv`**.
+    pub fn public_jwk(&self) -> Value {
+        json!({
+            "kty": "AKP",
+            "alg": ML_DSA_65,
+            "pub": URL_SAFE_NO_PAD.encode(&self.public),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::endpoint::jwk_thumbprint;
+    use aws_lc_rs::signature::{ML_DSA_65 as VERIFY_65, UnparsedPublicKey};
+
+    #[test]
+    fn a_seed_makes_the_same_key_every_time() {
+        let key = MlDsaKey::generate();
+        let again = MlDsaKey::from_seed(key.seed()).unwrap();
+        assert_eq!(key.public_key(), again.public_key());
+        assert_eq!(key.public_key().len(), 1952);
+        assert_ne!(MlDsaKey::generate().public_key(), key.public_key());
+    }
+
+    #[test]
+    fn only_a_32_byte_seed_makes_a_key() {
+        assert!(MlDsaKey::from_seed(&[7u8; 31]).is_err());
+        assert!(MlDsaKey::from_seed(&[7u8; 33]).is_err());
+        MlDsaKey::from_seed(&[7u8; 32]).unwrap();
+    }
+
+    /// The public key is the seed's: what the seed signs, it verifies.
+    #[test]
+    fn the_public_key_verifies_what_the_seed_signs() {
+        let key = MlDsaKey::generate();
+        let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, key.seed()).unwrap();
+        let mut signature = vec![0u8; ML_DSA_65_SIGNING.signature_len()];
+        let n = pair.sign(b"message", &mut signature).unwrap();
+        UnparsedPublicKey::new(&VERIFY_65, key.public_key())
+            .verify(b"message", &signature[..n])
+            .unwrap();
+        assert!(
+            UnparsedPublicKey::new(&VERIFY_65, MlDsaKey::generate().public_key())
+                .verify(b"message", &signature[..n])
+                .is_err()
+        );
+    }
+
+    /// An AKP JWK with no private part, whose thumbprint covers `alg`, `kty`
+    /// and `pub` (RFC 9964).
+    #[test]
+    fn the_jwk_is_akp_and_public() {
+        let key = MlDsaKey::generate();
+        let jwk = key.public_jwk();
+        assert_eq!(jwk["kty"], "AKP");
+        assert_eq!(jwk["alg"], "ML-DSA-65");
+        assert!(jwk.get("priv").is_none());
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(jwk["pub"].as_str().unwrap())
+                .unwrap(),
+            key.public_key()
+        );
+        let thumbprint = jwk_thumbprint(&jwk).unwrap();
+        let mut other = jwk.clone();
+        other["alg"] = "ML-DSA-87".into();
+        assert_ne!(jwk_thumbprint(&other).unwrap(), thumbprint);
+    }
+
+    #[test]
+    fn the_seed_is_not_printed() {
+        let key = MlDsaKey::from_seed(&[0xab; 32]).unwrap();
+        let printed = format!("{key:?}");
+        assert!(!printed.contains("ab, ab") && !printed.contains("171"));
+    }
+}

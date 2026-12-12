@@ -314,7 +314,8 @@ can write it instead, and the window and the log say so. Issuing asks for a
 password twice: it seals a new next key, the one a later replacement of the key
 is signed with, and it is not stored anywhere. **Lose it and the history cannot
 be continued, and the viewers have to pair again.** *Check password* confirms
-you still have it; *Export* copies the sealed key, which opens only with the
+you still have it, and says what kind of key it is (ML-DSA-65; an EC key from a
+pre-release build cannot be moved to, and the window says so); *Export* copies the sealed key, which opens only with the
 password, to a new file for keeping off the camera. The history is handed to the proxy and to
 Identity, and sent again each time the camera opens until both hold it --
 except to a carrier that refuses it for good (Identity, for an ephemeral

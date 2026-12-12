@@ -36,11 +36,11 @@
 use std::future::Future;
 use std::path::{Path, PathBuf};
 
-use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointIdentity, EndpointKey};
+use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointIdentity};
 use isekai_p2p_core::identity::IdentityError;
 use isekai_p2p_core::key_log::{KeyHistory, Statement};
 use isekai_p2p_core::proxy::{ControlPlaneTransport, ProxyClient, ProxyError};
-use isekai_p2p_core::seal::{self, SealedKey};
+use isekai_p2p_core::seal::{self, NextKey, SealedKey};
 // In this module's signatures, so a caller names them from here.
 pub use isekai_p2p_core::seal::{KdfParams, SealError};
 use serde::{Deserialize, Serialize};
@@ -243,6 +243,40 @@ pub fn check_password(password: &[u8]) -> Result<(), ContinuityError> {
         return Err(ContinuityError::WeakPassword);
     }
     Ok(())
+}
+
+/// A sealed next key that opened, and is the one the head commits to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CheckedNextKey {
+    /// Its JOSE `alg`: `ML-DSA-65`, or `ES256` for a history issued before
+    /// ML-DSA.
+    pub alg: &'static str,
+}
+
+impl CheckedNextKey {
+    /// Whether Identity will take this key as a rotation target. **Never for
+    /// ES256** (Identity spec §4.4.6), and the commitment cannot be changed:
+    /// such a history ends at its head, and the Endpoint has to be paired
+    /// again under a new ID before its key can be replaced.
+    pub fn rotates_at_identity(&self) -> bool {
+        self.alg != "ES256"
+    }
+}
+
+impl std::fmt::Display for CheckedNextKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.rotates_at_identity() {
+            write!(f, "an {} key", self.alg)
+        } else {
+            write!(
+                f,
+                "an {} key, which Identity never takes as a rotation target: this history \
+                 cannot move to a new key, and replacing this Endpoint's key means pairing \
+                 again under a new ID",
+                self.alg
+            )
+        }
+    }
 }
 
 /// What reading, issuing or exporting the history failed on.
@@ -467,7 +501,11 @@ impl KeyContinuity {
         // process issuing at the same moment must not have its key swapped
         // underneath its statement. The in-process lock does not reach
         // either; an exclusive create does.
-        let next = EndpointKey::generate();
+        //
+        // **ML-DSA-65, not EC.** The commitment cannot be changed later, and
+        // Identity never rotates to ES256 (Identity spec §4.4.6): a history
+        // committed to an EC key could never rotate there.
+        let next = NextKey::generate();
         let sealed = seal::seal(&next, id, 1, password, params)?;
         let created = create_secret(
             &self.next,
@@ -516,12 +554,13 @@ impl KeyContinuity {
     /// key the head commits to.
     ///
     /// For saying, before the day it is needed, that the password written
-    /// down is the right one.
+    /// down is the right one. Says what kind of key it is, since a history
+    /// issued before ML-DSA committed to one that cannot be rotated to.
     pub fn check_next_key(
         &self,
         endpoint_id: &str,
         password: &[u8],
-    ) -> Result<(), ContinuityError> {
+    ) -> Result<CheckedNextKey, ContinuityError> {
         let read = self.read(endpoint_id)?.ok_or(ContinuityError::NotIssued)?;
         let head = read
             .statements
@@ -534,7 +573,7 @@ impl KeyContinuity {
         if isekai_p2p_core::key_log::next_digest(&thumbprint) != head.next_digest {
             return Err(ContinuityError::NextKeyMismatch);
         }
-        Ok(())
+        Ok(CheckedNextKey { alg: next.alg() })
     }
 
     /// Copy the sealed next key to `dest`, for keeping off the device.
@@ -842,6 +881,7 @@ fn identity_refusal(error: &anyhow::Error) -> Handed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isekai_p2p_core::endpoint::EndpointKey;
 
     const CHEAP: KdfParams = KdfParams {
         m_kib: seal::MIN_M_KIB,
@@ -890,7 +930,14 @@ mod tests {
         );
         let read = kept.read(id).unwrap().unwrap();
         assert_eq!(read.statements[0].new_jwk, endpoint.public_jwk());
-        kept.check_next_key(id, b"twelve chars").unwrap();
+        let checked = kept.check_next_key(id, b"twelve chars").unwrap();
+        assert_eq!(checked.alg, "ML-DSA-65");
+        assert!(checked.rotates_at_identity());
+        // The commitment is to an AKP key.
+        let sealed: SealedKey =
+            serde_json::from_slice(&std::fs::read(kept.next_key_path()).unwrap()).unwrap();
+        let next = sealed.open(id, 1, b"twelve chars").unwrap();
+        assert_eq!(next.public_jwk()["kty"], "AKP");
         assert!(matches!(
             kept.check_next_key(id, b"not the password"),
             Err(ContinuityError::Seal(SealError::WrongPasswordOrDamaged))
@@ -922,6 +969,36 @@ mod tests {
             Err(ContinuityError::WeakPassword)
         ));
         check_password(b"twelve chars").unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A history issued before ML-DSA, committed to an EC next key: it still
+    /// opens, and says that it cannot move on.
+    #[test]
+    fn an_ec_commitment_is_said_to_be_a_dead_end() {
+        let (dir, kept) = scratch("ec");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        let origin = endpoint.key();
+        let next = NextKey::Es256(EndpointKey::generate());
+        let sealed = seal::seal(&next, id, 1, b"twelve chars", CHEAP).unwrap();
+        std::fs::write(kept.next_key_path(), serde_json::to_vec(&sealed).unwrap()).unwrap();
+        let thumbprint = jwk_thumbprint(&next.public_jwk()).unwrap();
+        let statement = Statement::sign(id, 1, &origin.jkt(), Some(origin), origin, &thumbprint);
+        let stored = Stored {
+            endpoint_id: id.to_owned(),
+            statements: vec![
+                RawValue::from_string(serde_json::to_string(&statement).unwrap()).unwrap(),
+            ],
+            delivered: Delivered::default(),
+            refused: Delivered::default(),
+        };
+        std::fs::write(kept.log_path(), serde_json::to_vec(&stored).unwrap()).unwrap();
+
+        let checked = kept.check_next_key(id, b"twelve chars").unwrap();
+        assert_eq!(checked.alg, "ES256");
+        assert!(!checked.rotates_at_identity());
+        assert!(checked.to_string().contains("pairing again"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
