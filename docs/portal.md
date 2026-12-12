@@ -386,7 +386,8 @@ portal-server --key-log check                                 # does the passwor
 portal-server --key-log export-next --key-log-out next-key.json
 ```
 
-`export-next` copies the sealed next key; keep the copy **off this machine**,
+`export-next` copies the sealed next key to a new file -- it refuses one that
+already exists; keep the copy **off this machine**,
 so that a new one can continue the history if this one is lost. It opens only
 with the password. Beside the key, `portal-server.pem.key-log.json` holds the
 history and `portal-server.pem.next-key.json` the sealed key; keep both with

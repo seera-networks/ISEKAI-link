@@ -227,6 +227,12 @@ pub enum ContinuityError {
         /// The sealed key.
         path: PathBuf,
     },
+    /// The export destination already exists; it is left as it was.
+    #[error("{} already exists; the sealed next key is written only to a new file", path.display())]
+    ExportExists {
+        /// The destination.
+        path: PathBuf,
+    },
     /// The history has not been issued, so there is nothing to export.
     #[error("this Endpoint's key history is not issued yet")]
     NotIssued,
@@ -481,11 +487,20 @@ impl KeyContinuity {
                 ),
             });
         }
-        write_secret(
+        // **Created, never written over.** The destination is whatever a
+        // person typed, and a slip that names the Endpoint key or its history
+        // would otherwise replace it with this file.
+        let created = create_secret(
             dest,
             &serde_json::to_vec_pretty(&sealed).expect("a sealed key serializes"),
         )
-        .map_err(ContinuityError::Write)
+        .map_err(ContinuityError::Write)?;
+        if !created {
+            return Err(ContinuityError::ExportExists {
+                path: dest.to_path_buf(),
+            });
+        }
+        Ok(())
     }
 
     /// Hand the history to the proxy `proxy` talks to.
@@ -931,6 +946,17 @@ mod tests {
         kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
         kept.export_next_key(id, &out).unwrap();
         let exported: SealedKey = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        // Nothing is written over, least of all the key it belongs to.
+        let key = dir.join("endpoint.pem");
+        std::fs::write(&key, b"the endpoint key").unwrap();
+        for existing in [&out, &key, &kept.log.clone()] {
+            let before = std::fs::read(existing).unwrap();
+            assert!(matches!(
+                kept.export_next_key(id, existing),
+                Err(ContinuityError::ExportExists { .. })
+            ));
+            assert_eq!(std::fs::read(existing).unwrap(), before);
+        }
         assert_eq!(exported, kept.sealed().unwrap());
         assert_eq!(exported.seq, 1);
         let _ = std::fs::remove_dir_all(dir);

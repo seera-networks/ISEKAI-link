@@ -358,6 +358,10 @@ struct P2pShared {
     key_log: KeyLogView,
 }
 
+/// The key history's password fields, by id.
+const KEY_LOG_PASSWORD: &str = "key-log-password";
+const KEY_LOG_AGAIN: &str = "key-log-again";
+
 /// What the window shows of the key history (key continuity, P4).
 #[derive(Default)]
 struct KeyLogView {
@@ -555,7 +559,9 @@ struct MyApp {
     protocol: String,
     register: bool,
     /// The key history's password fields and export path. The passwords are
-    /// wiped as soon as an action has taken them.
+    /// emptied, and the fields' undo history dropped, as soon as an action has
+    /// taken them. Best effort: what the text box copied while it was being
+    /// typed into is freed, not wiped.
     key_log_password: String,
     key_log_again: String,
     key_log_export: String,
@@ -1271,33 +1277,50 @@ impl MyApp {
         for line in &said {
             ui.label(line);
         }
-        let password = |ui: &mut egui::Ui, label: &str, value: &mut String| {
+        let password = |ui: &mut egui::Ui, label: &str, id: &str, value: &mut String| {
             ui.horizontal(|ui| {
                 ui.label(label);
-                ui.add_enabled(!busy, egui::TextEdit::singleline(value).password(true));
+                ui.add_enabled(
+                    !busy,
+                    egui::TextEdit::singleline(value)
+                        .password(true)
+                        // Named, so that its stored state can be dropped.
+                        .id(egui::Id::new(id)),
+                );
             });
         };
+        let ctx = ui.ctx().clone();
         if unissued {
             ui.label(
                 "Issuing seals a new next key under a password that is stored nowhere. Write it \
                  down: without it the history cannot be continued, and continuing means pairing \
                  again. At least 12 characters.",
             );
-            password(ui, "Password:", &mut self.key_log_password);
-            password(ui, "Again:", &mut self.key_log_again);
+            password(
+                ui,
+                "Password:",
+                KEY_LOG_PASSWORD,
+                &mut self.key_log_password,
+            );
+            password(ui, "Again:", KEY_LOG_AGAIN, &mut self.key_log_again);
             if ui
                 .add_enabled(!busy, egui::Button::new("Issue key history"))
                 .clicked()
             {
-                self.issue_key_log(cfg.clone());
+                self.issue_key_log(cfg.clone(), &ctx);
             }
         } else if status.is_some() {
-            password(ui, "Password:", &mut self.key_log_password);
+            password(
+                ui,
+                "Password:",
+                KEY_LOG_PASSWORD,
+                &mut self.key_log_password,
+            );
             if ui
                 .add_enabled(!busy, egui::Button::new("Check password"))
                 .clicked()
             {
-                self.check_key_log(cfg.clone());
+                self.check_key_log(cfg.clone(), &ctx);
             }
             ui.horizontal(|ui| {
                 ui.label("Export sealed next key to:");
@@ -1309,8 +1332,15 @@ impl MyApp {
         }
     }
 
-    /// Take the password fields, wiping them in the window.
-    fn take_passwords(&mut self) -> (zeroize::Zeroizing<String>, zeroize::Zeroizing<String>) {
+    /// Take the password fields: empty them, and drop what the text boxes
+    /// keep of their own -- their undo history holds the text too.
+    fn take_passwords(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> (zeroize::Zeroizing<String>, zeroize::Zeroizing<String>) {
+        for id in [KEY_LOG_PASSWORD, KEY_LOG_AGAIN] {
+            egui::text_edit::TextEditState::default().store(ctx, egui::Id::new(id));
+        }
         (
             zeroize::Zeroizing::new(std::mem::take(&mut self.key_log_password)),
             zeroize::Zeroizing::new(std::mem::take(&mut self.key_log_again)),
@@ -1323,10 +1353,10 @@ impl MyApp {
         s.key_log.busy = false;
     }
 
-    fn issue_key_log(&mut self, cfg: P2pConfig) {
+    fn issue_key_log(&mut self, cfg: P2pConfig, ctx: &egui::Context) {
         use camera_core::key_continuity::{KdfParams, KeyContinuity, SEAL_TARGET};
 
-        let (password, again) = self.take_passwords();
+        let (password, again) = self.take_passwords(ctx);
         if *password != *again {
             self.key_log_said(vec!["The two passwords differ; nothing was issued.".into()]);
             return;
@@ -1366,10 +1396,10 @@ impl MyApp {
         });
     }
 
-    fn check_key_log(&mut self, cfg: P2pConfig) {
+    fn check_key_log(&mut self, cfg: P2pConfig, ctx: &egui::Context) {
         use camera_core::key_continuity::KeyContinuity;
 
-        let (password, _) = self.take_passwords();
+        let (password, _) = self.take_passwords(ctx);
         self.p2p_shared.lock().unwrap().key_log.busy = true;
         let shared = Arc::clone(&self.p2p_shared);
         let kept = KeyContinuity::beside(std::path::Path::new(&self.key_path));

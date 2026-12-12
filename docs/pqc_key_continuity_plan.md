@@ -486,9 +486,13 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
   あれば渡す（サーバと並行に spawn し、邪魔をしない）。分岐と `Ahead` は error で記録する。
 - camera-server: 開いたセッションの下に「Key history」の欄。状態、未発行なら
   パスワード 2 回と「Issue key history」、発行済みなら「Check password」と「Export」。
-  パスワードの欄は操作が受け取った時点で消す。封印（約 1 秒）は `spawn_blocking`。
+  パスワードの欄は操作が受け取った時点で空にし、欄の undo 履歴も捨てる（入力中に
+  文字列が再確保された古い領域は消せないので、最善の努力）。封印（約 1 秒）は `spawn_blocking`。
   開くたびに状態を読み、未受領の運び手へ渡す。
-- `.gitignore` に `*.pem.key-log.json`・`*.pem.next-key.json`・`*-next-key.json`。
+- `.gitignore` に `*.pem.key-log.json`・`*.pem.next-key.json`・`*next-key.json`。
+- 次の鍵の書き出しは**新しいファイルにだけ**書く（`create_secret`。既にあれば
+  `ExportExists`）。書き出し先は人が打つので、Endpoint の鍵や履歴を指す打ち間違いで
+  置き換えないため。
 - `docs/portal.md`（「Issue its key history, once」）と `docs/camera.md` に利用者向けの説明。
 - **まだ確かめていないこと**: 実際の Proxy と Identity との相互運用。テストベッドで、
   Identity `v0.11.0-PRE` を配備して行う。
