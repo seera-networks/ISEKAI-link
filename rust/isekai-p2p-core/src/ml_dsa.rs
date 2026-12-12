@@ -35,9 +35,11 @@ pub struct MlDsaError(String);
 /// An ML-DSA-65 key, kept as its seed.
 ///
 /// **The seed is the private key**: whoever has it has the key. It is wiped
-/// when this is dropped, and never printed.
+/// when this is dropped, and never printed. **It lives on the heap**, so that
+/// moving the key -- into a `NextKey`, out of a function -- copies a pointer
+/// and leaves no copy of the seed behind that is not wiped.
 pub struct MlDsaKey {
-    seed: Zeroizing<[u8; SEED_LEN]>,
+    seed: Box<Zeroizing<[u8; SEED_LEN]>>,
     public: Vec<u8>,
 }
 
@@ -61,7 +63,7 @@ impl MlDsaKey {
     pub fn from_seed(seed: &[u8]) -> Result<Self, MlDsaError> {
         let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, seed)
             .map_err(|e| MlDsaError(e.to_string()))?;
-        let mut kept = Zeroizing::new([0u8; SEED_LEN]);
+        let mut kept = Box::new(Zeroizing::new([0u8; SEED_LEN]));
         kept.copy_from_slice(seed);
         Ok(Self {
             seed: kept,
