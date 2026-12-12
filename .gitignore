@@ -25,6 +25,13 @@
 # The Endpoint ID `load_or_generate_endpoint` stores beside each key. Not a
 # secret, but this machine's state like the key it belongs to.
 *.pem.id
+# Beside each key, its key history and its next key sealed under a password
+# (`isekai_p2p::key_continuity`). The sealed key is key material whatever its
+# password. An exported copy is covered as far as its name ends the way the
+# camera's default and docs/portal.md's example do.
+*.pem.key-log.json
+*.pem.next-key.json
+*next-key.json
 #
 # **Nobody has written down where the bundle came from or as of when.** Both
 # copies are byte-identical (sha256 6d84ab71cb72...); the first arrived with

@@ -228,6 +228,16 @@ struct Args {
     /// to a QUIC stack
     #[argh(option)]
     cert_key: Option<PathBuf>,
+    /// this Endpoint's key history, and exit: `status`; `init` to issue it
+    /// (asks for a password, twice, from the terminal -- it seals the next
+    /// key and is never stored; lose it and continuing means pairing again);
+    /// `check` that the password opens the sealed next key; `export-next`
+    /// to copy that sealed key to --key-log-out, for keeping off this device
+    #[argh(option)]
+    key_log: Option<KeyLogAction>,
+    /// where --key-log export-next writes the sealed next key
+    #[argh(option)]
+    key_log_out: Option<PathBuf>,
     /// path to the service catalogue: what may be reached, and under what
     /// name. See the note below, or --example-config
     #[argh(option, default = "PathBuf::from(DEFAULT_CONFIG)")]
@@ -1925,6 +1935,181 @@ async fn terminate_signal() {
 /// for a file" from "the operator named one that is not there".
 const DEFAULT_CONFIG: &str = "portal-server.toml";
 
+/// What `--key-log` does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyLogAction {
+    Status,
+    Init,
+    Check,
+    ExportNext,
+}
+
+impl std::str::FromStr for KeyLogAction {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "status" => Ok(Self::Status),
+            "init" => Ok(Self::Init),
+            "check" => Ok(Self::Check),
+            "export-next" => Ok(Self::ExportNext),
+            other => Err(format!(
+                "`{other}` is not a key-log action: status, init, check or export-next"
+            )),
+        }
+    }
+}
+
+/// Refuse a `--key-log` run that carries what it will not act on, before
+/// anything is read or sent.
+fn check_key_log_args(args: &Args, administering: bool) -> anyhow::Result<()> {
+    if args.key_log.is_some() && (administering || !args.allow.is_empty()) {
+        anyhow::bail!(
+            "--key-log runs on its own: it exits without serving or administering anything"
+        );
+    }
+    match (args.key_log, &args.key_log_out) {
+        (Some(KeyLogAction::ExportNext), None) => {
+            anyhow::bail!("--key-log export-next needs --key-log-out, the file to write")
+        }
+        (Some(KeyLogAction::ExportNext), Some(_)) | (_, None) => Ok(()),
+        (_, Some(_)) => anyhow::bail!(
+            "--key-log-out is where --key-log export-next writes, and this run exports nothing"
+        ),
+    }
+}
+
+/// A password from the terminal, never echoed. **Never from anywhere else**:
+/// not an argument, not the environment, not a file -- each of those is the
+/// password stored on the device, which is what sealing the next key exists
+/// to avoid.
+fn read_password(prompt: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
+    rpassword::prompt_password(prompt)
+        .map(zeroize::Zeroizing::new)
+        .context("read the password from the terminal (this needs one)")
+}
+
+/// `--key-log`: this Endpoint's own key history (key continuity, P4).
+///
+/// `status`, `check` and `export-next` touch nothing but the files beside
+/// the key. `init` issues seq 1 locally first and only then signs in to hand
+/// it over, so a sign-in that fails costs nothing: the statement is kept, and
+/// the next start of the server sends it.
+async fn key_log(
+    args: &Args,
+    tokens: &std::path::Path,
+    action: KeyLogAction,
+) -> anyhow::Result<()> {
+    use isekai_p2p::key_continuity::{KdfParams, KeyContinuity, Status, SEAL_TARGET};
+
+    // Loaded, never generated: a key history for a key made a moment ago
+    // would be the history of an Endpoint nobody has paired with.
+    let endpoint = isekai_p2p::load_endpoint(&args.key)
+        .with_context(|| format!("no Endpoint key at {}", args.key.display()))?;
+    let id = endpoint.endpoint_id();
+    let kept = KeyContinuity::beside(&args.key);
+    match action {
+        KeyLogAction::Status => {
+            println!("endpoint id : {id}");
+            println!("key history : {}", kept.status(id)?);
+            if kept.next_key_path().exists() {
+                println!("next key    : {} (sealed)", kept.next_key_path().display());
+            }
+        }
+        KeyLogAction::Check => {
+            let password = read_password("Password for the sealed next key: ")?;
+            kept.check_next_key(id, password.as_bytes())?;
+            println!(
+                "The password opens the sealed next key, and it is the key the history commits to."
+            );
+        }
+        KeyLogAction::ExportNext => {
+            let out = args
+                .key_log_out
+                .as_deref()
+                .expect("checked with the arguments");
+            kept.export_next_key(id, out)?;
+            println!(
+                "Wrote the sealed next key to {}. It opens only with the password; keep it \
+                 off this device, so that a new one can continue the history if this one is lost.",
+                out.display()
+            );
+        }
+        KeyLogAction::Init => {
+            // Said before the password is asked for, not after.
+            if let Status::Issued { seq, .. } = kept.status(id)? {
+                anyhow::bail!("this Endpoint's key history is already issued (head at seq {seq})");
+            }
+            println!(
+                "Issuing this Endpoint's key history. A new next key is made and sealed under a \
+                 password, which is not stored anywhere: write it down somewhere safe. Without \
+                 it the history cannot be continued, and continuing means pairing again."
+            );
+            let password = read_password("Password (at least 12 characters): ")?;
+            let again = read_password("The same password again: ")?;
+            if *password != *again {
+                anyhow::bail!("the two passwords differ; nothing was issued");
+            }
+            println!("Sealing the next key (about a second)...");
+            let status = kept.issue_first(
+                &endpoint,
+                password.as_bytes(),
+                KdfParams::calibrate(SEAL_TARGET),
+            )?;
+            println!("key history : {status}");
+            println!("next key    : {} (sealed)", kept.next_key_path().display());
+
+            let cfg = match config(args, tokens).await {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    println!(
+                        "Not handed over yet ({e:#}). It is kept, and the server sends it when \
+                         it next starts."
+                    );
+                    return Ok(());
+                }
+            };
+            let mut attention = false;
+            for (carrier, handed) in kept.hand_to_carriers(&cfg).await? {
+                println!("{carrier:<11} : {handed}");
+                attention |= handed.needs_attention();
+            }
+            if attention {
+                anyhow::bail!("this Endpoint's key history needs a person to look at it");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Say where the key history stands, and hand it to whatever does not hold
+/// it yet. **Spawned beside the server, never in its way**: a carrier that is
+/// down, or one that does not take histories yet, costs a line in the log.
+async fn keep_key_history(cfg: P2pConfig, key: PathBuf) {
+    use isekai_p2p::key_continuity::{KeyContinuity, Status};
+
+    let kept = KeyContinuity::beside(&key);
+    match kept.status(cfg.endpoint.endpoint_id()) {
+        Ok(Status::Unissued) => tracing::warn!(
+            "this Endpoint's key history is not issued: whoever holds its original key can \
+             still write it. Run `portal-server --key-log init` (with the same --key) to issue it"
+        ),
+        Ok(Status::Issued { waiting_for, .. }) if waiting_for.is_empty() => {}
+        Ok(_) => match kept.hand_to_carriers(&cfg).await {
+            Ok(handed) => {
+                for (carrier, handed) in handed {
+                    if handed.needs_attention() {
+                        tracing::error!("key history, {carrier}: {handed}");
+                    } else {
+                        tracing::info!("key history, {carrier}: {handed}");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("key history: {e}"),
+        },
+        Err(e) => tracing::warn!("key history: {e}"),
+    }
+}
+
 /// Everything excluded, from the command line and from the `[network]` section
 /// of `--config`, which is **both** rather than one winning.
 ///
@@ -2092,6 +2277,10 @@ async fn run(args: Args, enrolled: &mut Option<P2pConfig>) -> anyhow::Result<()>
              or --ticket, which need no server"
         );
     }
+    check_key_log_args(&args, administering)?;
+    if let Some(action) = args.key_log {
+        return key_log(&args, &tokens, action).await;
+    }
     if administering {
         return administer_grants(&args, &tokens).await;
     }
@@ -2127,6 +2316,10 @@ async fn run(args: Args, enrolled: &mut Option<P2pConfig>) -> anyhow::Result<()>
     }
 
     let shutdown = CancellationToken::new();
+
+    // Beside the server, for the life of nothing: it says where the key
+    // history stands and hands it over, once, at start.
+    let _key_history = tokio::spawn(keep_key_history(cfg.clone(), args.key.clone()));
 
     // **Spawned rather than awaited.** Following the control plane is a
     // standing task for the life of the server; doing it inline would hold the
@@ -2491,6 +2684,29 @@ mod tests {
     /// The two options that only describe a `--grant` are refused without one,
     /// rather than dropped — a dated access that silently stands until revoked
     /// is discovered by nothing happening.
+    #[test]
+    fn key_log_arguments_are_refused_where_they_would_be_ignored() {
+        let parse = |argv: &[&str]| Args::from_args(&["portal-server"], argv).unwrap();
+        assert!(check_key_log_args(&parse(&["--key-log", "status"]), false).is_ok());
+        assert!(check_key_log_args(&parse(&["--key-log", "status"]), true).is_err());
+        assert!(
+            check_key_log_args(&parse(&["--key-log", "init", "--allow", "ep:x"]), false).is_err()
+        );
+        assert!(check_key_log_args(&parse(&["--key-log", "export-next"]), false).is_err());
+        assert!(check_key_log_args(
+            &parse(&["--key-log", "export-next", "--key-log-out", "n.json"]),
+            false
+        )
+        .is_ok());
+        assert!(check_key_log_args(&parse(&["--key-log-out", "n.json"]), false).is_err());
+        assert!(check_key_log_args(
+            &parse(&["--key-log", "check", "--key-log-out", "n.json"]),
+            false
+        )
+        .is_err());
+        assert!(Args::from_args(&["portal-server"], &["--key-log", "rotate"]).is_err());
+    }
+
     #[test]
     fn grant_options_need_a_grant() {
         let args = |grant: Option<&str>, secs: Option<u64>, label: Option<&str>| Args {

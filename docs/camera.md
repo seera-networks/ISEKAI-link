@@ -299,12 +299,24 @@ Written next to wherever the app was started, and `0600`.
 | `camera-server-endpoint.pem.id` | The camera's Endpoint ID, derived from its first key and kept. Not a secret; keep it with the key. |
 | `camera-server-endpoint-video-tls.pem` | The TLS key for the video connection. **Generated on the device and never sent.** |
 | `camera-server-auth0.json` | The saved sign-in. A refresh token mints access tokens until it is revoked. |
+| `camera-server-endpoint.pem.key-log.json` | The camera's key history, once issued: what lets its key be replaced without every viewer refusing it. |
+| `camera-server-endpoint.pem.next-key.json` | The camera's **next key, sealed under a password** that is stored nowhere. Key material; keep it with the key. |
 | `camera-client-endpoint.pem` | The viewer's Endpoint key. |
 | `camera-client-endpoint.pem.id` | The viewer's Endpoint ID. |
 | `camera-client-auth0.json` | The viewer's saved sign-in. |
 
-`.gitignore` ignores `*.pem` and `*.pem.id`, so none of these can be committed by
-accident.
+`.gitignore` ignores `*.pem`, `*.pem.id` and the two key-history files, so none
+of these can be committed by accident.
+
+**Issue the camera's key history once**, under *Key history* in the window once
+the camera is open. Until it is issued, whoever holds the camera's original key
+can write it instead, and the window and the log say so. Issuing asks for a
+password twice: it seals a new next key, the one a later replacement of the key
+is signed with, and it is not stored anywhere. **Lose it and the history cannot
+be continued, and the viewers have to pair again.** *Check password* confirms
+you still have it; *Export* copies the sealed key, which opens only with the
+password, to a new file for keeping off the camera. The history is handed to the proxy and to
+Identity, and sent again each time the camera opens until both hold it.
 
 The viewer also keeps `camera-peers.json` in the per-user configuration directory, beside
 the privacy consent: the cameras it paired with, how far each camera's key has

@@ -471,6 +471,32 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
 - `write_secret` / `create_secret` は `rename` の後に親ディレクトリを fsync する（Unix、
   失敗は debug ログのみ）。
 
+**P4b で入れたもの**:
+
+- `isekai-p2p` の共有部分: `KeyContinuity::hand_to_carriers`（未受領の運び手へ Proxy →
+  Identity の順に渡す。Proxy 用の Endpoint Token は自分で取り、取れなければ
+  `Handed::Failed`）、`Status` と `Handed` の `Display`、`Handed::needs_attention`
+  （分岐と `Ahead`）、パスワードの下限 `MIN_PASSWORD_CHARS = 12`（文字数。`issue_first` が
+  何も書く前に拒む）、`SEAL_TARGET = 1 秒`。
+- portal-server: `--key-log status|init|check|export-next`（`export-next` は
+  `--key-log-out` が要る。他の管理操作・`--allow` とは併用できない）。`status`・`check`・
+  `export-next` は鍵の隣のファイルだけを読み、ネットワークに触れない。`init` は先に手元で
+  seq 1 を出してから認証して渡すので、認証に失敗しても言明は残り、次の起動で送られる。
+  鍵は生成しない（`load_endpoint`）。起動のたびに、未発行なら警告し、未受領の運び手が
+  あれば渡す（サーバと並行に spawn し、邪魔をしない）。分岐と `Ahead` は error で記録する。
+- camera-server: 開いたセッションの下に「Key history」の欄。状態、未発行なら
+  パスワード 2 回と「Issue key history」、発行済みなら「Check password」と「Export」。
+  パスワードの欄は操作が受け取った時点で空にし、欄の undo 履歴も捨てる（入力中に
+  文字列が再確保された古い領域は消せないので、最善の努力）。封印（約 1 秒）は `spawn_blocking`。
+  開くたびに状態を読み、未受領の運び手へ渡す。
+- `.gitignore` に `*.pem.key-log.json`・`*.pem.next-key.json`・`*next-key.json`。
+- 次の鍵の書き出しは**新しいファイルにだけ**書く（`create_secret`。既にあれば
+  `ExportExists`）。書き出し先は人が打つので、Endpoint の鍵や履歴を指す打ち間違いで
+  置き換えないため。
+- `docs/portal.md`（「Issue its key history, once」）と `docs/camera.md` に利用者向けの説明。
+- **まだ確かめていないこと**: 実際の Proxy と Identity との相互運用。テストベッドで、
+  Identity `v0.11.0-PRE` を配備して行う。
+
 ### P5 Identity からの定期取得と併合
 
 - `GET /v1/endpoints/{id}/key-log`（無認証）を、**ペアリング時と定期（例: 1 日 1 回）**に

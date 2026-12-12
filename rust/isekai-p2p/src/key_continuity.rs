@@ -40,7 +40,9 @@ use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointIdentity, EndpointKey};
 use isekai_p2p_core::identity::IdentityError;
 use isekai_p2p_core::key_log::{KeyHistory, Statement};
 use isekai_p2p_core::proxy::{ControlPlaneTransport, ProxyClient, ProxyError};
-use isekai_p2p_core::seal::{self, KdfParams, SealError, SealedKey};
+use isekai_p2p_core::seal::{self, SealedKey};
+// In this module's signatures, so a caller names them from here.
+pub use isekai_p2p_core::seal::{KdfParams, SealError};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -71,6 +73,16 @@ impl std::fmt::Display for Carrier {
     }
 }
 
+/// The shortest password a next key is sealed under, in characters.
+///
+/// The sealed file can be copied and attacked offline, at whatever pace the
+/// attacker's hardware allows; the derivation cost slows each guess, and the
+/// password is what decides how many guesses there are.
+pub const MIN_PASSWORD_CHARS: usize = 12;
+
+/// How long sealing should take on this device: the plan's "about a second".
+pub const SEAL_TARGET: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Where an Endpoint's history stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Status {
@@ -86,6 +98,31 @@ pub enum Status {
         /// have, an initiator reading from them pins nothing new.
         waiting_for: Vec<Carrier>,
     },
+}
+
+impl std::fmt::Display for Status {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Status::Unissued => f.write_str(
+                "not issued: whoever holds this Endpoint's original key can still write its \
+                 key history",
+            ),
+            Status::Issued { seq, waiting_for } if waiting_for.is_empty() => {
+                write!(
+                    f,
+                    "issued, head at seq {seq}, held by the proxy and Identity"
+                )
+            }
+            Status::Issued { seq, waiting_for } => {
+                let names: Vec<String> = waiting_for.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "issued, head at seq {seq}, not yet held by {}",
+                    names.join(" or ")
+                )
+            }
+        }
+    }
 }
 
 /// What handing the history to a carrier came to.
@@ -120,9 +157,45 @@ pub enum Handed {
     Failed(String),
 }
 
+impl Handed {
+    /// Whether a person has to look: a fork, or a history moved on elsewhere.
+    /// Neither goes away by sending again.
+    pub fn needs_attention(&self) -> bool {
+        matches!(self, Handed::Fork(_) | Handed::Ahead { .. })
+    }
+}
+
+impl std::fmt::Display for Handed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Handed::AlreadyThere => f.write_str("already held"),
+            Handed::Accepted { seq } => write!(f, "accepted (head at seq {seq})"),
+            Handed::NotYet => {
+                f.write_str("does not take key histories yet; kept, and sent again next start")
+            }
+            Handed::Ahead { seq } => write!(
+                f,
+                "holds this history up to seq {seq}, past the head kept here: somebody rotated \
+                 with the sealed next key. If that was not you, this Endpoint has been taken \
+                 over -- revoke it and pair again under a new ID"
+            ),
+            Handed::Fork(why) => write!(
+                f,
+                "holds a different statement for this history ({why}): somebody else holds a \
+                 key with authority over this Endpoint. Initiators that see both will refuse \
+                 it -- pair again under a new ID"
+            ),
+            Handed::Failed(why) => write!(f, "failed ({why}); kept, and sent again next start"),
+        }
+    }
+}
+
 /// What reading, issuing or exporting the history failed on.
 #[derive(Debug, thiserror::Error)]
 pub enum ContinuityError {
+    /// The password is shorter than [`MIN_PASSWORD_CHARS`].
+    #[error("the password has to be at least {MIN_PASSWORD_CHARS} characters")]
+    WeakPassword,
     /// There is a history already; seq 1 is written once.
     #[error("this Endpoint's key history is already issued (head at seq {seq})")]
     AlreadyIssued {
@@ -152,6 +225,12 @@ pub enum ContinuityError {
     )]
     NextKeyWithoutHistory {
         /// The sealed key.
+        path: PathBuf,
+    },
+    /// The export destination already exists; it is left as it was.
+    #[error("{} already exists; the sealed next key is written only to a new file", path.display())]
+    ExportExists {
+        /// The destination.
         path: PathBuf,
     },
     /// The history has not been issued, so there is nothing to export.
@@ -292,6 +371,9 @@ impl KeyContinuity {
         params: KdfParams,
     ) -> Result<Status, ContinuityError> {
         let id = endpoint.endpoint_id();
+        if String::from_utf8_lossy(password).chars().count() < MIN_PASSWORD_CHARS {
+            return Err(ContinuityError::WeakPassword);
+        }
         let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(read) = self.read(id)? {
             return Err(ContinuityError::AlreadyIssued { seq: read.head() });
@@ -405,11 +487,20 @@ impl KeyContinuity {
                 ),
             });
         }
-        write_secret(
+        // **Created, never written over.** The destination is whatever a
+        // person typed, and a slip that names the Endpoint key or its history
+        // would otherwise replace it with this file.
+        let created = create_secret(
             dest,
             &serde_json::to_vec_pretty(&sealed).expect("a sealed key serializes"),
         )
-        .map_err(ContinuityError::Write)
+        .map_err(ContinuityError::Write)?;
+        if !created {
+            return Err(ContinuityError::ExportExists {
+                path: dest.to_path_buf(),
+            });
+        }
+        Ok(())
     }
 
     /// Hand the history to the proxy `proxy` talks to.
@@ -437,6 +528,39 @@ impl KeyContinuity {
             }
         })
         .await
+    }
+
+    /// Hand the history to every carrier that does not hold the head yet:
+    /// the Proxy, then Identity.
+    ///
+    /// For an Endpoint starting up, and right after [`Self::issue_first`].
+    /// Takes an Endpoint Token of its own for the Proxy. A carrier that cannot
+    /// be reached is [`Handed::Failed`] rather than an error, so the other is
+    /// still tried. `Ok(empty)` when nothing is waiting, or nothing is issued.
+    pub async fn hand_to_carriers(
+        &self,
+        cfg: &P2pConfig,
+    ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
+        let id = cfg.endpoint.endpoint_id();
+        let waiting = match self.status(id)? {
+            Status::Unissued => return Ok(Vec::new()),
+            Status::Issued { waiting_for, .. } => waiting_for,
+        };
+        let mut handed = Vec::new();
+        for carrier in waiting {
+            let outcome = match carrier {
+                Carrier::Proxy => match crate::config::issue_endpoint_token(cfg).await {
+                    Err(e) => Handed::Failed(format!("no endpoint token: {e}")),
+                    Ok(token) => match crate::config::proxy_client(cfg, &token.endpoint_token) {
+                        Err(e) => Handed::Failed(format!("{e:#}")),
+                        Ok(proxy) => self.hand_to_proxy(id, &proxy).await?,
+                    },
+                },
+                Carrier::Identity => self.hand_to_identity(cfg).await?,
+            };
+            handed.push((carrier, outcome));
+        }
+        Ok(handed)
     }
 
     /// Hand the head statement to Identity, the way `cfg` authenticates.
@@ -641,7 +765,7 @@ mod tests {
         let (dir, kept) = scratch("issue");
         let endpoint = EndpointIdentity::generate();
         let id = endpoint.endpoint_id();
-        let status = kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        let status = kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
         assert_eq!(
             status,
             Status::Issued {
@@ -651,14 +775,31 @@ mod tests {
         );
         let read = kept.read(id).unwrap().unwrap();
         assert_eq!(read.statements[0].new_jwk, endpoint.public_jwk());
-        kept.check_next_key(id, b"pw").unwrap();
+        kept.check_next_key(id, b"twelve chars").unwrap();
         assert!(matches!(
-            kept.check_next_key(id, b"not it"),
+            kept.check_next_key(id, b"not the password"),
             Err(ContinuityError::Seal(SealError::WrongPasswordOrDamaged))
         ));
         assert!(matches!(
-            kept.issue_first(&endpoint, b"pw", CHEAP),
+            kept.issue_first(&endpoint, b"twelve chars", CHEAP),
             Err(ContinuityError::AlreadyIssued { seq: 1 })
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_short_password_is_refused_before_anything_is_written() {
+        let (dir, kept) = scratch("short");
+        let endpoint = EndpointIdentity::generate();
+        assert!(matches!(
+            kept.issue_first(&endpoint, b"eleven char", CHEAP),
+            Err(ContinuityError::WeakPassword)
+        ));
+        assert!(!kept.next_key_path().exists());
+        // Characters, not bytes.
+        assert!(matches!(
+            kept.issue_first(&endpoint, "パスワード".as_bytes(), CHEAP),
+            Err(ContinuityError::WeakPassword)
         ));
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -671,7 +812,7 @@ mod tests {
         let id = EndpointKey::generate().derive_endpoint_id();
         let replaced = EndpointIdentity::new(id, EndpointKey::generate()).unwrap();
         assert!(matches!(
-            kept.issue_first(&replaced, b"pw", CHEAP),
+            kept.issue_first(&replaced, b"twelve chars", CHEAP),
             Err(ContinuityError::NotTheOrigin { .. })
         ));
         assert!(!kept.next_key_path().exists());
@@ -685,7 +826,7 @@ mod tests {
         let (dir, kept) = scratch("hand");
         let endpoint = EndpointIdentity::generate();
         let id = endpoint.endpoint_id();
-        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
         let on_disk: serde_json::Value =
             serde_json::from_slice(&std::fs::read(kept.log_path()).unwrap()).unwrap();
         let stored: Stored =
@@ -736,12 +877,12 @@ mod tests {
         let (dir, kept) = scratch("lone");
         let endpoint = EndpointIdentity::generate();
         let id = endpoint.endpoint_id();
-        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
         let sealed = std::fs::read(kept.next_key_path()).unwrap();
         std::fs::remove_file(kept.log_path()).unwrap();
         assert_eq!(kept.status(id).unwrap(), Status::Unissued);
         assert!(matches!(
-            kept.issue_first(&endpoint, b"pw", CHEAP),
+            kept.issue_first(&endpoint, b"twelve chars", CHEAP),
             Err(ContinuityError::NextKeyWithoutHistory { .. })
         ));
         assert_eq!(std::fs::read(kept.next_key_path()).unwrap(), sealed);
@@ -755,7 +896,7 @@ mod tests {
         let (dir, kept) = scratch("ahead");
         let endpoint = EndpointIdentity::generate();
         let id = endpoint.endpoint_id();
-        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
         let got = kept
             .hand(id, Carrier::Proxy, |_| async {
                 Handed::Accepted { seq: 2 }
@@ -776,7 +917,7 @@ mod tests {
         let (dir, kept) = scratch("fork");
         let endpoint = EndpointIdentity::generate();
         let id = endpoint.endpoint_id();
-        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
         let got = kept
             .hand(id, Carrier::Identity, |_| async {
                 Handed::Fork("409".into())
@@ -802,9 +943,20 @@ mod tests {
             kept.export_next_key(id, &out),
             Err(ContinuityError::NotIssued)
         ));
-        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
         kept.export_next_key(id, &out).unwrap();
         let exported: SealedKey = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        // Nothing is written over, least of all the key it belongs to.
+        let key = dir.join("endpoint.pem");
+        std::fs::write(&key, b"the endpoint key").unwrap();
+        for existing in [&out, &key, &kept.log.clone()] {
+            let before = std::fs::read(existing).unwrap();
+            assert!(matches!(
+                kept.export_next_key(id, existing),
+                Err(ContinuityError::ExportExists { .. })
+            ));
+            assert_eq!(std::fs::read(existing).unwrap(), before);
+        }
         assert_eq!(exported, kept.sealed().unwrap());
         assert_eq!(exported.seq, 1);
         let _ = std::fs::remove_dir_all(dir);
@@ -815,7 +967,7 @@ mod tests {
     fn another_endpoints_history_is_refused() {
         let (dir, kept) = scratch("other");
         let endpoint = EndpointIdentity::generate();
-        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
         let other = EndpointIdentity::generate();
         assert!(matches!(
             kept.status(other.endpoint_id()),
