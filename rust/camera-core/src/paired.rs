@@ -109,8 +109,9 @@ fn load() -> Record {
 
 /// Remember that this device paired with `endpoint`.
 ///
-/// Called on a successful pairing. Idempotent: pairing with the same camera
-/// again records the same thing.
+/// Called on a successful pairing. Pairing with the same camera again records
+/// the same pairing, **and drops its kept key history and pin**, so that it is
+/// the way out of a fork.
 pub fn remember(endpoint: &str) -> anyhow::Result<()> {
     // The Endpoint is the proxy's JSON. An empty one would go in as an entry
     // that matches the "nothing selected" case, and every hand-carried
@@ -119,9 +120,9 @@ pub fn remember(endpoint: &str) -> anyhow::Result<()> {
     if endpoint.is_empty() {
         anyhow::bail!("the grant named no endpoint, so there is nothing to remember");
     }
-    if paired().contains(endpoint) {
-        return Ok(());
-    }
+    // **Every time, already paired or not**: pairing again starts the
+    // camera's record over, which is the way out of a fork
+    // (`PeerStore::remember_pairing`).
     let store = store()?;
     tracing::info!(
         endpoint,

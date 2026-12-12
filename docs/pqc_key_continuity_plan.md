@@ -332,6 +332,9 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
       相手ごとの `paired`・`sticky`・頭・ダイジェスト。`write_secret` で原子的に書き、
       頭は進んだときだけ（戻さない）。**読めないファイルは空ではなくエラー**（空は「何も
       粘着していない」状態なので、壊れたファイルを空と読むと守りが黙って外れる）。
+      **ペアリングし直すと、その相手の記録（頭・ダイジェスト・`sticky`）を始めからにする**
+      ので、分岐から抜ける道になる。壊れたファイルはペアリングの時だけ `.damaged` へ退けて
+      作り直す。
       保存した頭からの再開は `KeyHistory::resume`（部品が噛み合わなければエラー）。
       置き場所は `config_dir()`（camera の旧 `paired-endpoints.json` と同じ）。旧ファイルは
       読み続け、書かない。
@@ -340,12 +343,16 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
       `anyhow::Error` の中にあり、`PinRefused::find` で取り出す。再ペアリングで直るのは
       `Fork` だけ。
     - `check_peer(connection, store, expected)`: 名指した相手との照合、保存した履歴への
-      適用（**言明が無くても**）、進んだ頭の即時保存、頭へのピン、`sticky` の相手で言明が
+      適用（**言明が無くても**。ただし拒否するのは言明があるか `sticky` の相手のときだけ。
+      どちらでもなければ名前での検証しかしないので、読めない履歴（未知の鍵型など）で
+      止めず、ログに出して頭は動かさない）、進んだ頭の即時保存、頭へのピン、`sticky` の相手で言明が
       無ければ `Stripped`。`require_something_to_check` とは別の関門で、
       `ISEKAI_INSECURE_SKIP_VERIFY` でも外れない。`sticky` は**握手でピンが通ってから**
       立てる（偽の言明だけで相手を粘着させない）。
-    - `name_the_peer`: 名指しなしで、粘着した相手が 1 件ならそれを名指し、複数なら
-      `NameThePeer`。portal の Grant の接続だけに使う（手渡しの capability は対象外）。
+    - `name_the_peer`: 名指しなしで、**ペアリング済みかつ**粘着した相手が 1 件ならそれを
+      名指し、複数なら `NameThePeer`（capability で固定しただけの相手を Grant の接続で
+      名指すと、無い Grant を探しに行く）。portal の Grant の接続だけに使う（手渡しの
+      capability は対象外）。名指しが無くても、**選んだリスナーの持ち主**と応答を照合する。
     - 組み込み: camera-client、portal-core（`connect` に `peers` 引数、`peer_store()`）、
       portal-client（`--pair` でペアリングを記録）。camera の `paired` は `PeerStore` へ。
       SDK は `check_peer`・`name_the_peer`・`PinRefused`・`PeerStore`・`PeerRecord` と

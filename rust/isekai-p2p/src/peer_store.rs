@@ -63,6 +63,13 @@ pub struct PeerStore {
     path: PathBuf,
 }
 
+/// Why the file could not be read: the two want different handling, since
+/// only a file that does not parse is set aside on a pairing.
+enum Unreadable {
+    Io(std::io::Error),
+    Damaged(serde_json::Error),
+}
+
 /// Serializes read-modify-write within this process.
 static WRITING: Mutex<()> = Mutex::new(());
 
@@ -126,12 +133,58 @@ impl PeerStore {
         })
     }
 
-    /// Record that this device paired with `endpoint_id`.
+    /// The peers that were paired with on this device **and** have been
+    /// pinned: what an unnamed connect is narrowed to
+    /// ([`crate::peer::name_the_peer`]). A peer pinned on a capability handed
+    /// over was never chosen as this device's server, and does not count.
+    pub fn paired_pinned_peers(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .load()?
+            .peers
+            .into_iter()
+            .filter(|(_, r)| r.sticky && r.paired)
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// Record that this device paired with `endpoint_id`, **starting its
+    /// record over**: the key history kept and the pin are dropped.
+    ///
+    /// Pairing is the one act that gives this device an Endpoint ID from
+    /// outside the proxy, so it is the trust root, and the way out of a fork
+    /// ([`crate::peer::PinRefused::Fork`]) — which would otherwise be met
+    /// again on the next connect, against the digests kept from the branch
+    /// that was abandoned.
+    ///
+    /// **A store that does not parse is set aside** (renamed with a
+    /// `.damaged` suffix, not deleted) and a new one begun, loudly. Pairing is
+    /// what the user does to put things right, and refusing it over this file
+    /// would leave no way back short of deleting the file by hand.
     pub fn remember_pairing(&self, endpoint_id: &str) -> anyhow::Result<()> {
         if endpoint_id.is_empty() {
             anyhow::bail!("refusing to record a pairing with an empty Endpoint ID");
         }
-        self.update(endpoint_id, |r| r.paired = true)
+        if let Err(Unreadable::Damaged(e)) = self.read() {
+            let aside = self.path.with_extension("json.damaged");
+            std::fs::rename(&self.path, &aside).with_context(|| {
+                format!(
+                    "{} does not parse ({e}) and cannot be set aside",
+                    self.path.display()
+                )
+            })?;
+            tracing::error!(
+                "{} did not parse ({e}); set aside as {} and begun again. Every pin it held \
+                 is gone, and the peers it named are trusted by name until pinned again",
+                self.path.display(),
+                aside.display()
+            );
+        }
+        self.update(endpoint_id, |r| {
+            *r = PeerRecord {
+                paired: true,
+                ..PeerRecord::default()
+            }
+        })
     }
 
     /// Keep `history` as the peer's, **if it is further along** than what is
@@ -176,21 +229,26 @@ impl PeerStore {
     }
 
     fn load(&self) -> anyhow::Result<Stored> {
+        self.read().map_err(|e| match e {
+            Unreadable::Io(e) => {
+                anyhow::Error::from(e).context(format!("failed to read {}", self.path.display()))
+            }
+            Unreadable::Damaged(e) => anyhow::Error::from(e).context(format!(
+                "{} does not parse. It records which peers have been pinned and how far \
+                 their key histories have been followed; pairing again sets it aside, and \
+                 deleting it trusts the proxy again about every peer it lists",
+                self.path.display()
+            )),
+        })
+    }
+
+    fn read(&self) -> Result<Stored, Unreadable> {
         let bytes = match std::fs::read(&self.path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Stored::default()),
-            Err(e) => {
-                return Err(e).with_context(|| format!("failed to read {}", self.path.display()))
-            }
+            Err(e) => return Err(Unreadable::Io(e)),
         };
-        serde_json::from_slice(&bytes).with_context(|| {
-            format!(
-                "{} does not parse. It records which peers have been pinned and how far \
-                 their key histories have been followed; delete it only to trust the proxy \
-                 again about every peer it lists",
-                self.path.display()
-            )
-        })
+        serde_json::from_slice(&bytes).map_err(Unreadable::Damaged)
     }
 }
 
@@ -256,6 +314,46 @@ mod tests {
         let one = KeyHistory::new(&id).apply(&[s1]).unwrap();
         store.save_history(&one).unwrap();
         assert_eq!(store.key_history(&id).unwrap(), two, "not moved back");
+        cleanup(&store);
+    }
+
+    /// Pairing again starts the peer over — the way out of a fork — and
+    /// only a peer both paired and pinned narrows an unnamed connect.
+    #[test]
+    fn pairing_again_starts_the_peer_over() {
+        let store = scratch("repair");
+        store.mark_sticky("ep:a").unwrap();
+        assert!(
+            store.paired_pinned_peers().unwrap().is_empty(),
+            "pinned, not paired"
+        );
+        store.remember_pairing("ep:a").unwrap();
+        assert_eq!(
+            store.record("ep:a").unwrap().unwrap(),
+            PeerRecord {
+                paired: true,
+                ..PeerRecord::default()
+            }
+        );
+        store.mark_sticky("ep:a").unwrap();
+        assert_eq!(store.paired_pinned_peers().unwrap(), ["ep:a"]);
+        cleanup(&store);
+    }
+
+    /// A damaged store is set aside by a pairing, and by nothing else.
+    #[test]
+    fn a_pairing_sets_a_damaged_store_aside() {
+        let store = scratch("aside");
+        store.mark_sticky("ep:a").unwrap();
+        std::fs::write(store.path(), b"{ not json").unwrap();
+        assert!(store.mark_sticky("ep:b").is_err());
+        store.remember_pairing("ep:c").unwrap();
+        assert_eq!(
+            store.records().unwrap().keys().collect::<Vec<_>>(),
+            ["ep:c"]
+        );
+        let aside = store.path().with_extension("json.damaged");
+        assert_eq!(std::fs::read(aside).unwrap(), b"{ not json");
         cleanup(&store);
     }
 

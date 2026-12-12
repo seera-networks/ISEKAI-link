@@ -564,6 +564,11 @@ impl PinRefused {
 /// caller has to choose ([`PinRefused::NameThePeer`]). Only with none pinned
 /// does the connect go unnamed.
 ///
+/// **Only peers paired with on this device count** — paired and pinned
+/// ([`PeerStore::paired_pinned_peers`]). A server pinned on a capability
+/// handed over was never this device's server, and naming it would send a
+/// grant connect looking for a grant that is not there.
+///
 /// For connects that pick their peer from a listing. A capability handed over
 /// names its listener and is not narrowed by this.
 pub fn name_the_peer(
@@ -575,13 +580,13 @@ pub fn name_the_peer(
     }
     let Some(store) = store else { return Ok(None) };
     let mut pinned = store
-        .sticky_peers()
+        .paired_pinned_peers()
         .map_err(|e| PinRefused::Store(format!("{e:#}")))?;
     match pinned.len() {
         0 => Ok(None),
         1 => {
             let only = pinned.remove(0);
-            tracing::info!(peer = %only, "no peer named; naming the one this device has pinned");
+            tracing::info!(peer = %only, "no peer named; naming the one this device paired with and pinned");
             Ok(Some(only))
         }
         _ => Err(PinRefused::NameThePeer { pinned }),
@@ -598,7 +603,9 @@ pub fn name_the_peer(
 /// 2. The response's key history is applied on top of the one kept for the
 ///    peer — **with or without a statement** — and refused if it does not
 ///    verify; a different statement for a step already kept is a
-///    [`PinRefused::Fork`].
+///    [`PinRefused::Fork`]. Refused only where it decides something: with a
+///    statement, or for a peer pinned before. Otherwise it is said and the
+///    connection goes on, validated by name as it would have been.
 /// 3. A history that moved on is kept at once, not after the handshake.
 /// 4. A statement is pinned to the head ([`AttestedPeer`]), and the peer is
 ///    recorded as pinned once a handshake presents its key.
@@ -635,19 +642,35 @@ pub fn check_peer(
     let store_err = |e: anyhow::Error| PinRefused::Store(format!("{e:#}"));
     let record = store.record(peer).map_err(store_err)?.unwrap_or_default();
     let kept = store.key_history(peer).map_err(store_err)?;
-    let history = connection
-        .key_log()
-        .and_then(|log| kept.apply(&log))
-        .map_err(|e| match e {
-            KeyLogError::Fork(seq) => PinRefused::Fork {
+    let pin = AttestedPeer::from_connection(connection);
+    let history = match connection.key_log().and_then(|log| kept.apply(&log)) {
+        Ok(history) => history,
+        // **Refused only where it decides something**: a statement to pin,
+        // or a peer that has to have one. A peer never pinned and with no
+        // statement is validated by name whatever its history says, and
+        // refusing it over a history this build cannot read — a key type it
+        // does not know yet — would break a connection pinning never
+        // protected. The kept head is not moved.
+        Err(e) if pin.is_err() && !record.sticky => {
+            tracing::warn!(
+                peer,
+                "{e}; nothing is pinned on this connection, so going on"
+            );
+            kept.clone()
+        }
+        Err(KeyLogError::Fork(seq)) => {
+            return Err(PinRefused::Fork {
                 peer: peer.to_owned(),
                 seq,
-            },
-            other => PinRefused::BadHistory {
+            })
+        }
+        Err(other) => {
+            return Err(PinRefused::BadHistory {
                 peer: peer.to_owned(),
                 why: other.to_string(),
-            },
-        })?;
+            })
+        }
+    };
     if history.head().seq > kept.head().seq {
         tracing::info!(peer, seq = history.head().seq, "the peer's key moved on");
         if let Err(e) = store.save_history(&history) {
@@ -659,7 +682,7 @@ pub fn check_peer(
             );
         }
     }
-    match AttestedPeer::from_connection(connection) {
+    match pin {
         Ok(mut pin) => {
             pin.keys = Ok(history);
             pin.store = Some(store.clone());
@@ -1787,31 +1810,57 @@ mod tests {
             let other = EndpointKey::generate();
             let next = jwk_thumbprint(&EndpointKey::generate().public_jwk()).unwrap();
             let s1b = Statement::sign(&p.id, 1, &p.origin.jkt(), Some(&p.origin), &other, &next);
+            let fork = PinRefused::Fork {
+                peer: p.id.clone(),
+                seq: 1,
+            };
             let err = check_peer(
-                &response(&p.id, serde_json::json!([s1b]), None),
+                &response(&p.id, serde_json::json!([s1b]), Some(&p.statement)),
                 Some(&store),
                 None,
             )
             .unwrap_err();
-            assert_eq!(
-                err,
-                PinRefused::Fork {
-                    peer: p.id.clone(),
-                    seq: 1
-                }
-            );
+            assert_eq!(err, fork);
+            // Without a statement it decides nothing, for a peer never pinned:
+            // said, and the connection goes on. Once pinned, it is refused.
+            let s1b_log = serde_json::json!([s1b]);
+            assert!(matches!(
+                check_peer(&response(&p.id, s1b_log.clone(), None), Some(&store), None),
+                Ok(None)
+            ));
+            store.mark_sticky(&p.id).unwrap();
+            let err = check_peer(&response(&p.id, s1b_log, None), Some(&store), None).unwrap_err();
+            assert_eq!(err, fork);
 
-            // And a history that does not verify is refused, statement or not.
+            // Pairing again starts the peer over, which is the way out.
+            store.remember_pairing(&p.id).unwrap();
+            let after = check_peer(
+                &response(&p.id, serde_json::json!([s1b]), None),
+                Some(&store),
+                None,
+            );
+            assert!(matches!(after, Ok(None)), "{after:?}");
+            assert_eq!(store.key_history(&p.id).unwrap().head().seq, 1);
+
+            // A history that does not verify is refused where it decides
+            // something — a statement to pin — and only said where it does not.
             let mut forged = p.s1.clone();
             forged.new_signature = forged.prev_signature.clone().unwrap();
             let fresh = scratch("forged");
             let err = check_peer(
-                &response(&p.id, serde_json::json!([forged]), None),
+                &response(&p.id, serde_json::json!([forged]), Some(&p.statement)),
                 Some(&fresh),
                 None,
             )
             .unwrap_err();
             assert!(matches!(err, PinRefused::BadHistory { .. }), "{err}");
+            let unpinned = check_peer(
+                &response(&p.id, serde_json::json!([forged]), None),
+                Some(&fresh),
+                None,
+            );
+            assert!(matches!(unpinned, Ok(None)), "{unpinned:?}");
+            assert_eq!(fresh.key_history(&p.id).unwrap().head().seq, 0, "not moved");
             for s in [store, fresh] {
                 let _ = std::fs::remove_dir_all(s.path().parent().unwrap());
             }
@@ -1843,6 +1892,10 @@ mod tests {
             assert_eq!(name_the_peer(Some(&store), None), Ok(None));
             assert_eq!(name_the_peer(None, None), Ok(None));
             store.remember_pairing("ep:paired-only").unwrap();
+            store.remember_pairing("ep:a").unwrap();
+            store.remember_pairing("ep:b").unwrap();
+            // Pinned on a capability, never paired: not a candidate.
+            store.mark_sticky("ep:capability").unwrap();
             assert_eq!(
                 name_the_peer(Some(&store), None),
                 Ok(None),

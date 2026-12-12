@@ -534,8 +534,12 @@ pub async fn connect(
     let (session, expected) = match reach {
         Reach::Grant { peer, wait } => {
             let named = isekai_p2p::peer::name_the_peer(peers, peer)?;
-            let session = connect_on_a_grant(cfg, named.as_deref(), wait, reg.clone()).await?;
-            (session, named)
+            // Held to the server whose listener was chosen even when none was
+            // named: the listing said whose it was, and the answer has to
+            // agree, or an unnamed connect could be pinned to anybody.
+            let (session, chosen) =
+                connect_on_a_grant(cfg, named.as_deref(), wait, reg.clone()).await?;
+            (session, Some(chosen))
         }
         Reach::Capability {
             capability,
@@ -556,12 +560,15 @@ pub async fn connect(
 /// names a listener, and that id is new after every restart. So the id is
 /// asked for rather than remembered, and what the client holds onto is the
 /// server's Endpoint ID, which does not change.
+///
+/// Returns that Endpoint ID with the session: the server the listener was
+/// chosen as, which the answer is then held to.
 async fn connect_on_a_grant(
     cfg: &P2pConfig,
     peer: Option<&str>,
     wait: Option<Duration>,
     reg: Arc<Registration>,
-) -> anyhow::Result<InitiatorSession> {
+) -> anyhow::Result<(InitiatorSession, String)> {
     let directory = PeerDirectory::open(cfg)
         .await
         .context("open the proxy control plane")?;
@@ -586,6 +593,7 @@ async fn connect_on_a_grant(
         )
         .await
         .context("peer connect")
+        .map(|session| (session, listener.owner_endpoint.clone()))
 }
 
 /// List the listeners this Endpoint can reach, waiting for one to appear.
