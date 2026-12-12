@@ -1427,7 +1427,7 @@ impl MyApp {
                 tokio::task::spawn_blocking(move || kept.check_next_key(&id, password.as_bytes()))
                     .await;
             let line = match checked {
-                Ok(Ok(())) => "The password opens the sealed next key.".to_string(),
+                Ok(Ok(checked)) => format!("The password opens the sealed next key: {checked}."),
                 Ok(Err(e)) => e.to_string(),
                 Err(e) => format!("checking stopped: {e}"),
             };

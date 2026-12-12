@@ -393,6 +393,13 @@ portal-server --key-log export-next --key-log-out next-key.json
 portal-server --key-log send                                  # hand it over now
 ```
 
+`check` also says what kind of key it is: an **ML-DSA-65** key, which the key
+moves to when it is next replaced. A history issued by a build before
+ML-DSA (the pre-release `main` of December 2026) committed to an EC key instead,
+which Identity never takes as a replacement; `check` says so and exits non-zero,
+and such an Endpoint has to be paired again under a new ID before its key can be
+replaced.
+
 `export-next` copies the sealed next key to a new file -- it refuses one that
 already exists; keep the copy **off this machine**,
 so that a new one can continue the history if this one is lost. It opens only

@@ -27,6 +27,7 @@ pub mod hostname;
 pub mod https;
 pub mod identity;
 pub mod key_log;
+pub mod ml_dsa;
 pub mod mtu;
 pub mod outcome;
 pub mod pop;
