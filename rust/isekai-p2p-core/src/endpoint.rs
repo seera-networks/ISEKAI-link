@@ -38,21 +38,25 @@ pub enum EndpointError {
 
 /// The signature algorithm of an Endpoint key, as JOSE names it (`alg`).
 ///
-/// **One today.** ML-DSA-65 and ML-DSA-87 join it when the key can be
-/// replaced by one (`docs/pqc_key_continuity_plan.md`, P6); it is here now so
-/// that what depends on the algorithm asks the key, rather than assuming P-256.
+/// So that what depends on the algorithm asks the key, rather than assuming
+/// P-256. ML-DSA-87 is not here: nothing makes one (`docs/pqc_key_continuity_plan.md`,
+/// P6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KeyAlg {
     /// ECDSA P-256 with SHA-256 (RFC 7518 §3.4).
     Es256,
+    /// ML-DSA-65 (FIPS 204; RFC 9964's AKP JWK). What a key history rotates
+    /// to (#470).
+    MlDsa65,
 }
 
 impl KeyAlg {
-    /// The JOSE `alg` value: `ES256`.
+    /// The JOSE `alg` value: `ES256` or `ML-DSA-65`.
     pub fn as_str(self) -> &'static str {
         match self {
             KeyAlg::Es256 => "ES256",
+            KeyAlg::MlDsa65 => crate::ml_dsa::ML_DSA_65,
         }
     }
 }
@@ -60,6 +64,52 @@ impl KeyAlg {
 impl std::fmt::Display for KeyAlg {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// What signs on an Endpoint's behalf, whichever algorithm it is.
+///
+/// **For what has to sign with a key that may not be the EC one**: the
+/// statement a rotation makes, the declaration Identity takes from the new
+/// key (§8.12.2), and an attestation by a head key that rotated to ML-DSA.
+/// PoP and tokens stay with [`EndpointIdentity`], whose key is EC until P6.
+///
+/// Every signature is base64url without padding, and every one verifies with
+/// [`verify_b64url`] against [`public_jwk`](Self::public_jwk).
+pub trait EndpointSigner {
+    /// The key's signature algorithm.
+    fn alg(&self) -> KeyAlg;
+
+    /// The public key as a JWK, with no private part.
+    fn public_jwk(&self) -> Value;
+
+    /// The RFC 7638 thumbprint of [`public_jwk`](Self::public_jwk), base64url
+    /// without padding.
+    fn jkt(&self) -> String {
+        URL_SAFE_NO_PAD.encode(
+            jwk_thumbprint(&self.public_jwk()).expect("our own JWK has every member it needs"),
+        )
+    }
+
+    /// Sign `message`.
+    fn sign_b64url(&self, message: &[u8]) -> String;
+}
+
+impl EndpointSigner for EndpointKey {
+    fn alg(&self) -> KeyAlg {
+        EndpointKey::alg(self)
+    }
+
+    fn public_jwk(&self) -> Value {
+        EndpointKey::public_jwk(self)
+    }
+
+    fn jkt(&self) -> String {
+        EndpointKey::jkt(self)
+    }
+
+    fn sign_b64url(&self, message: &[u8]) -> String {
+        EndpointKey::sign_b64url(self, message)
     }
 }
 
@@ -313,10 +363,24 @@ pub fn is_full_endpoint_id(id: &str) -> bool {
 
 /// Whether `signature_b64` is `jwk`'s signature over `message`.
 ///
-/// The counterpart to [`EndpointKey::sign_b64url`]: base64url of an ASN.1 DER
-/// ECDSA P-256 signature. Anything it cannot parse is `false` — a signature
-/// that cannot be read is not one that verified.
+/// The counterpart to [`EndpointSigner::sign_b64url`], by the JWK's key type:
+///
+/// - `EC`: base64url of an ASN.1 DER ECDSA P-256 signature
+///   ([`EndpointKey::sign_b64url`]).
+/// - `AKP` with `alg` `ML-DSA-65`: base64url of a pure ML-DSA-65 signature
+///   with an empty context (Identity spec §4.4.3; [`crate::ml_dsa`]).
+///
+/// Anything it cannot parse is `false` — a signature that cannot be read is
+/// not one that verified — and so is any other key type.
 pub fn verify_b64url(jwk: &Value, message: &[u8], signature_b64: &str) -> bool {
+    match jwk.get("kty").and_then(Value::as_str) {
+        Some("EC") => verify_es256(jwk, message, signature_b64),
+        Some("AKP") => crate::ml_dsa::verify_b64url(jwk, message, signature_b64),
+        _ => false,
+    }
+}
+
+fn verify_es256(jwk: &Value, message: &[u8], signature_b64: &str) -> bool {
     use p256::ecdsa::signature::Verifier as _;
 
     let Ok(bytes) = URL_SAFE_NO_PAD.decode(signature_b64) else {

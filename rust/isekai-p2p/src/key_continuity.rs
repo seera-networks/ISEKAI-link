@@ -573,7 +573,9 @@ impl KeyContinuity {
         if isekai_p2p_core::key_log::next_digest(&thumbprint) != head.next_digest {
             return Err(ContinuityError::NextKeyMismatch);
         }
-        Ok(CheckedNextKey { alg: next.alg() })
+        Ok(CheckedNextKey {
+            alg: next.alg().as_str(),
+        })
     }
 
     /// Copy the sealed next key to `dest`, for keeping off the device.

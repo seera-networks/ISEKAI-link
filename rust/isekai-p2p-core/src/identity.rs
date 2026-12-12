@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::endpoint::{EndpointIdentity, EndpointKey};
+use crate::endpoint::{EndpointIdentity, EndpointSigner};
 use crate::pop;
 use crate::proxy::ControlPlaneTransport;
 
@@ -311,6 +311,10 @@ pub struct RotatedKey {
 #[derive(Debug, Clone, Deserialize)]
 pub struct RetiredKey {
     pub thumbprint: String,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub retired_at: Option<String>,
     /// Until when tokens bound to the retired key are still accepted: keep
     /// the key until then, and discard it after.
     pub pop_accepted_until: String,
@@ -960,6 +964,40 @@ pub struct EndpointDetail {
     /// tenant. **These are what keeps working after revoking this one.**
     #[serde(default)]
     pub duplicate_key_siblings: Vec<String>,
+    /// Every key the Endpoint has had (§8.12.5), oldest first. Empty from an
+    /// Identity that predates key rotation.
+    #[serde(default)]
+    pub key_history: Vec<KeyHistoryEntry>,
+}
+
+impl EndpointDetail {
+    /// The thumbprint of the key Identity holds as current: the one entry not
+    /// retired.
+    ///
+    /// **How a rotation whose answer was lost is settled** (§8.12.2): if this
+    /// is the new key's thumbprint the rotation happened, and if not it did
+    /// not. Resending the request cannot say -- its Challenge was spent.
+    /// `None` when there is no history to read, which settles nothing.
+    pub fn current_key_thumbprint(&self) -> Option<&str> {
+        self.key_history
+            .iter()
+            .rev()
+            .find(|entry| entry.retired_at.is_none())
+            .map(|entry| entry.thumbprint.as_str())
+    }
+}
+
+/// One key in [`EndpointDetail::key_history`]. No key material (§8.12.5).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct KeyHistoryEntry {
+    pub thumbprint: String,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub activated_at: Option<String>,
+    /// `None` for the current key.
+    #[serde(default)]
+    pub retired_at: Option<String>,
 }
 
 /// What revoking an Endpoint did (§8.7).
@@ -1792,7 +1830,9 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     /// Identity the rotation statement that says so.
     ///
     /// Signed by the current key as PoP; the declaration (§4.4.3) is signed by
-    /// both keys, which are the same key for a rotation that keeps it.
+    /// both keys, which are the same key for a rotation that keeps it. `new`
+    /// is any [`EndpointSigner`]: the current EC key for that rotation, the
+    /// opened ML-DSA next key for one that replaces it.
     ///
     /// **`statement` is sent as these bytes and no others.** Every carrier
     /// compares what it receives, so a resend has to be the same bytes to read
@@ -1813,7 +1853,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         &self,
         auth: IdentityAuth<'_>,
         current: &EndpointIdentity,
-        new: &EndpointKey,
+        new: &impl EndpointSigner,
         challenge: &Challenge,
         statement: &RawValue,
         narrowing: &Narrowing,
@@ -2152,6 +2192,92 @@ mod tests {
                 body[field].as_str().unwrap()
             ));
         }
+    }
+
+    /// A rotation that replaces the key: the declaration is signed by the EC
+    /// key and by the ML-DSA one, each verifying by its own JWK, and PoP stays
+    /// with the EC key that is still current.
+    #[tokio::test]
+    async fn a_rotation_to_ml_dsa_is_signed_by_both_keys() {
+        let current = EndpointIdentity::generate();
+        let new = crate::ml_dsa::MlDsaKey::generate();
+        let transport = Canned {
+            status: 200,
+            body: r#"{"key":{"thumbprint":"n","alg":"ML-DSA-65","activated_at":"a"},
+                "previous_key":{"thumbprint":"o","alg":"ES256","retired_at":"r",
+                    "pop_accepted_until":"2026-12-05T08:40:03Z"},
+                "key_log":{"seq":2,"stored":true},
+                "endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,
+                "endpoint_id":"ep:x"}"#,
+            sent: Default::default(),
+        };
+        let client = IdentityClient::new(transport);
+        let challenge = Challenge {
+            challenge_id: "ch_2".into(),
+            challenge: "nonce".into(),
+            expires_at: "e".into(),
+        };
+        let raw = RawValue::from_string(r#"{"seq":2}"#.to_owned()).unwrap();
+        let rotated = client
+            .rotate(
+                IdentityAuth::Auth0("at"),
+                &current,
+                &new,
+                &challenge,
+                &raw,
+                &Narrowing::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let previous = rotated.previous_key.unwrap();
+        assert_eq!(previous.pop_accepted_until, "2026-12-05T08:40:03Z");
+        assert_eq!(previous.alg.as_deref(), Some("ES256"));
+
+        let sent = client.transport.sent.lock().unwrap();
+        let (_, headers, body) = &sent[0];
+        let body: Value = serde_json::from_slice(body).unwrap();
+        let declaration = rotation_declaration(
+            "nonce",
+            current.endpoint_id(),
+            &current.key().jkt(),
+            &EndpointSigner::jkt(&new),
+            body["timestamp"].as_str().unwrap(),
+        );
+        let verifies = |jwk: &Value, field: &str| {
+            crate::endpoint::verify_b64url(
+                jwk,
+                declaration.as_bytes(),
+                body[field].as_str().unwrap(),
+            )
+        };
+        assert!(verifies(&current.public_jwk(), "old_key_signature"));
+        assert!(verifies(&new.public_jwk(), "new_key_signature"));
+        assert!(!verifies(&current.public_jwk(), "new_key_signature"));
+        // PoP names the Endpoint and is the EC key's.
+        assert!(
+            headers
+                .iter()
+                .any(|(n, v)| n.eq_ignore_ascii_case("x-endpoint-id") && v == current.endpoint_id())
+        );
+    }
+
+    /// §8.12.5: the current key is the one not retired, which is what settles
+    /// a rotation whose answer was lost.
+    #[test]
+    fn the_key_history_names_the_current_key() {
+        let detail: EndpointDetail = serde_json::from_str(
+            r#"{"endpoint_id":"ep:x","key_history":[
+                {"thumbprint":"old","alg":"ES256","activated_at":"a","retired_at":"r"},
+                {"thumbprint":"new","alg":"ML-DSA-65","activated_at":"r","retired_at":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.current_key_thumbprint(), Some("new"));
+        assert_eq!(detail.key_history[0].alg.as_deref(), Some("ES256"));
+        // An Identity from before rotation answers without a history, which
+        // settles nothing.
+        let older: EndpointDetail = serde_json::from_str(r#"{"endpoint_id":"ep:x"}"#).unwrap();
+        assert_eq!(older.current_key_thumbprint(), None);
     }
 
     /// The Enrollment Key rides in the body of both calls, beside the

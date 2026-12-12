@@ -47,7 +47,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::endpoint::{EndpointKey, KeyAlg, is_full_endpoint_id};
+use crate::endpoint::{EndpointKey, EndpointSigner, KeyAlg, is_full_endpoint_id};
 use crate::key_log::seal_associated_data as associated_data;
 use crate::ml_dsa::{ML_DSA_65, MlDsaKey};
 
@@ -68,11 +68,11 @@ impl NextKey {
         NextKey::MlDsa65(MlDsaKey::generate())
     }
 
-    /// The JOSE `alg`.
-    pub fn alg(&self) -> &'static str {
+    /// The key's algorithm.
+    pub fn alg(&self) -> KeyAlg {
         match self {
-            NextKey::MlDsa65(key) => key.alg(),
-            NextKey::Es256(key) => key.alg().as_str(),
+            NextKey::MlDsa65(_) => KeyAlg::MlDsa65,
+            NextKey::Es256(key) => key.alg(),
         }
     }
 
@@ -81,6 +81,26 @@ impl NextKey {
         match self {
             NextKey::MlDsa65(key) => key.public_jwk(),
             NextKey::Es256(key) => key.public_jwk(),
+        }
+    }
+}
+
+/// **Once opened, the next key is the key a rotation moves to**, and signs as
+/// one: the statement that makes it the head, the declaration Identity takes
+/// from it, and attestations after.
+impl EndpointSigner for NextKey {
+    fn alg(&self) -> KeyAlg {
+        NextKey::alg(self)
+    }
+
+    fn public_jwk(&self) -> serde_json::Value {
+        NextKey::public_jwk(self)
+    }
+
+    fn sign_b64url(&self, message: &[u8]) -> String {
+        match self {
+            NextKey::MlDsa65(key) => key.sign_b64url(message),
+            NextKey::Es256(key) => key.sign_b64url(message),
         }
     }
 }
@@ -272,18 +292,16 @@ pub fn seal(
             seed: Some(URL_SAFE_NO_PAD.encode(key.seed())),
             pkcs8: None,
         },
-        NextKey::Es256(key) => match key.alg() {
-            KeyAlg::Es256 => {
-                let der = key
-                    .to_pkcs8_der()
-                    .map_err(|e| SealError::Seal(e.to_string()))?;
-                Plaintext {
-                    alg: KeyAlg::Es256.as_str().to_owned(),
-                    seed: None,
-                    pkcs8: Some(URL_SAFE_NO_PAD.encode(der.as_slice())),
-                }
+        NextKey::Es256(key) => {
+            let der = key
+                .to_pkcs8_der()
+                .map_err(|e| SealError::Seal(e.to_string()))?;
+            Plaintext {
+                alg: KeyAlg::Es256.as_str().to_owned(),
+                seed: None,
+                pkcs8: Some(URL_SAFE_NO_PAD.encode(der.as_slice())),
             }
-        },
+        }
     };
     // Room for the whole of it up front, so that growing the buffer leaves no
     // copy of the key behind in memory that is not wiped.
@@ -423,7 +441,7 @@ mod tests {
     #[test]
     fn a_sealed_key_opens_with_its_password_only() {
         let key = NextKey::generate();
-        assert_eq!(key.alg(), "ML-DSA-65");
+        assert_eq!(key.alg().as_str(), "ML-DSA-65");
         let sealed = seal(&key, &id(), 1, b"correct horse", CHEAP).unwrap();
         let opened = sealed.open(&id(), 1, b"correct horse").unwrap();
         assert!(matches!(opened, NextKey::MlDsa65(_)));
@@ -440,7 +458,7 @@ mod tests {
         let key = NextKey::Es256(EndpointKey::generate());
         let sealed = seal(&key, &id(), 1, b"pw", CHEAP).unwrap();
         let opened = sealed.open(&id(), 1, b"pw").unwrap();
-        assert_eq!(opened.alg(), "ES256");
+        assert_eq!(opened.alg().as_str(), "ES256");
         assert_eq!(opened.public_jwk(), key.public_jwk());
     }
 

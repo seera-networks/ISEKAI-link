@@ -37,7 +37,8 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use crate::endpoint::{
-    EndpointIdentity, ThumbprintError, endpoint_id_from_jwk, jwk_thumbprint, verify_b64url,
+    EndpointIdentity, EndpointSigner, ThumbprintError, endpoint_id_from_jwk, jwk_thumbprint,
+    verify_b64url,
 };
 use crate::key_log::KeyHistory;
 
@@ -66,7 +67,8 @@ pub struct Attestation {
     /// against it, so a statement may safely outlast the certificate that was
     /// current when it was made.
     pub expires_at: String,
-    /// ES256 over the canonical string, base64url.
+    /// The key's signature over the canonical string, base64url: ES256, or
+    /// ML-DSA-65 once the Endpoint has rotated to it.
     pub signature: String,
 }
 
@@ -96,11 +98,33 @@ pub fn attest(
     spki_sha256: &str,
     expires_at: &str,
 ) -> Attestation {
-    let message = canonical_string(endpoint.endpoint_id(), hostname, spki_sha256, expires_at);
+    attest_with(
+        endpoint.endpoint_id(),
+        endpoint.key(),
+        hostname,
+        spki_sha256,
+        expires_at,
+    )
+}
+
+/// [`attest`] by a key that is not the Endpoint's EC one: **the head of its
+/// key history**, which after a rotation is an ML-DSA key while PoP still
+/// goes out under the EC key Identity has not yet let go of
+/// (`docs/pqc_key_continuity_plan.md` P6, the state where step 5 failed).
+///
+/// `endpoint_id` is the stored ID, for the same reason as in [`attest`].
+pub fn attest_with(
+    endpoint_id: &str,
+    key: &impl EndpointSigner,
+    hostname: &str,
+    spki_sha256: &str,
+    expires_at: &str,
+) -> Attestation {
+    let message = canonical_string(endpoint_id, hostname, spki_sha256, expires_at);
     Attestation {
-        jwk: endpoint.public_jwk(),
+        jwk: key.public_jwk(),
         expires_at: expires_at.to_owned(),
-        signature: endpoint.sign_b64url(message.as_bytes()),
+        signature: key.sign_b64url(message.as_bytes()),
     }
 }
 
@@ -318,6 +342,54 @@ mod tests {
             under_derived.as_bytes(),
             &a.signature
         ));
+    }
+
+    /// After a rotation to ML-DSA the head key attests, and the verifier takes
+    /// it against the history; the EC key it rotated away from no longer can.
+    #[test]
+    fn the_ml_dsa_head_attests_after_a_rotation() {
+        use crate::endpoint::EndpointKey;
+        use crate::key_log::Statement;
+        use crate::ml_dsa::MlDsaKey;
+        let origin = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let second = MlDsaKey::generate();
+        let third = MlDsaKey::generate();
+        let print = |key: &MlDsaKey| jwk_thumbprint(&key.public_jwk()).unwrap();
+        let history = KeyHistory::new(&id)
+            .apply(&[
+                Statement::sign(
+                    &id,
+                    1,
+                    &origin.jkt(),
+                    Some(&origin),
+                    &origin,
+                    &print(&second),
+                ),
+                Statement::sign(&id, 2, &origin.jkt(), None, &second, &print(&third)),
+            ])
+            .unwrap();
+        let a = attest_with(&id, &second, HOST, SPKI, EXPIRES);
+        assert_eq!(a.jwk["kty"], "AKP");
+        assert_eq!(verify(&a, &history, HOST, SPKI, now()), Ok(()));
+
+        let endpoint = EndpointIdentity::first(origin);
+        assert_eq!(
+            verify(
+                &attest(&endpoint, HOST, SPKI, EXPIRES),
+                &history,
+                HOST,
+                SPKI,
+                now()
+            ),
+            Err(AttestationError::NotTheHeadKey { head_seq: 2 }),
+        );
+        let mut forged = a.clone();
+        forged.signature = second.sign_b64url(b"another statement");
+        assert_eq!(
+            verify(&forged, &history, HOST, SPKI, now()),
+            Err(AttestationError::BadSignature),
+        );
     }
 
     /// A key the thumbprint cannot cover is refused as unreadable, rather than

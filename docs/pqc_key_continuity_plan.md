@@ -472,6 +472,27 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
 - **それまで鍵が漏れても回転では救えない**（A ＝ Identity の例外でも、Identity の変更待ちで
   同じ）。
 
+P4c-2 は 2 つに分けた（2026-12-12 決定）。`<key>` ファイルの入れ替えと旧鍵の削除、
+CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず、入口を作っても必ず失敗する）。
+無人の Endpoint が応答を取り逃したときは、`key_history` を読めない（§8.1.4 は Auth0 だけ）
+ので「確認待ち」の状態で両方の鍵を保ち、owner の操作を待つ。
+
+**P4c-2a で入れたもの**（`isekai-p2p-core`）:
+
+- `endpoint::EndpointSigner`（`alg`・`public_jwk`・`jkt`・`sign_b64url`）。`EndpointKey`・
+  `MlDsaKey`・`seal::NextKey` が実装する。`KeyAlg::MlDsa65`。`NextKey::alg` は `KeyAlg` を返す。
+- `MlDsaKey::sign_b64url`（pure、`ctx` は空。署名のたびに seed から展開し、seed 以外に秘密を
+  持たない）。`verify_b64url` は JWK の `kty` で振り分け、AKP の `ML-DSA-65` を検証する。
+  **これで initiator の履歴の検証（`key_log::verifiable`）と attestation の検証が ML-DSA の頭を
+  受け付ける** — 配った後で挙動が変わるのはここだけ。target が回り始める前に、受け取る側が
+  検証できるようにしておく。
+- `Statement::sign` の `new`、`IdentityClient::rotate` の `new` が `impl EndpointSigner` を取る
+  （呼び出し側はそのまま）。起点（seq 1 の `origin`）と PoP は EC のまま。
+- `attestation::attest_with`（任意の `EndpointSigner` と保存した ID で署名する。手順 5 が失敗した
+  状態では、attestation は新しい鍵、PoP は旧鍵になる）。
+- `EndpointDetail::key_history`（§8.12.5）と `current_key_thumbprint`。`RetiredKey` に `alg`・
+  `retired_at`。
+
 **P4a で入れたもの**:
 
 - `isekai_p2p_core::seal` — §5.4 の封印と開封。`KdfParams::calibrate` は 64 MiB に固定し、
