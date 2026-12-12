@@ -471,6 +471,13 @@ const REATTACH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// ride out a relay restart, short enough that a session running on one path
 /// is *reported* as such rather than spending the rest of its life asking.
 const REATTACH_ATTEMPTS: u32 = 8;
+/// How long after a leg dies its relay is reported unreachable to the
+/// attempts replacing it.
+///
+/// Long enough for the first few attempts, which is when the control plane may
+/// still list a relay that has just gone; short enough that one which
+/// restarted is offered again by the later ones.
+const CONDEMN_GONE_RELAY_FOR: Duration = Duration::from_secs(30);
 /// How long [`InitiatorSession::close`] waits for the supervisor to report the
 /// connection closed and wind the leg down.
 ///
@@ -1172,28 +1179,17 @@ async fn attach(
     // Bounded tightly and never fatal: this sits in front of a connection
     // somebody is waiting on. Measuring nothing means the target's
     // measurements decide alone, which is a worse relay and not a failure.
-    let (mut relay_rtt, relay_reach) = crate::relay_rtt::measure_for_connect(
+    // **A replacement says which relay just failed it**, because the round
+    // cannot: a silent relay is cut by its window before it is called
+    // unreachable. Without this the control plane can pick the dead relay
+    // again on the target's last report alone.
+    let (relay_rtt, relay_reach) = crate::relay_rtt::measure_for_replacement(
         proxy,
         &crate::relay_rtt::ProbeOptions::initiator_defaults(),
         listener_id,
+        gone,
     )
     .await;
-    // **A replacement says which relay just failed it**, because the round
-    // above cannot: a silent relay is cut by its window before it is called
-    // unreachable. Without this the control plane can pick the dead relay
-    // again on the target's last report alone.
-    if let Some(dp_id) = gone {
-        crate::relay_rtt::condemn_unless_heard(&mut relay_rtt, dp_id);
-        tracing::info!(
-            listener_id,
-            dp_id,
-            unreachable = relay_rtt
-                .iter()
-                .any(|sample| sample.dp_id == dp_id && sample.rtt_ms.is_none()),
-            "asking for a replacement leg; the relay the last one died on is reported \
-             unreachable from here unless it just answered",
-        );
-    }
     let connection = match auth {
         Authorization::Capability(capability) => proxy
             .peer_connect_measured(
@@ -1412,13 +1408,21 @@ async fn supervise(
         }
         let was = attachment.connection.connection_id.clone();
         let relay_origin = attachment.relay.relay_origin().to_owned();
-        // Which registered relay the dead leg was on, to report it as such
-        // when asking for the next one (`relay_rtt::condemn_unless_heard`).
-        let gone = attachment
-            .connection
-            .relay
-            .as_ref()
-            .and_then(|relay| relay.dp_id.clone());
+        // Which registered relay the dead leg was on, to report it unreachable
+        // when asking for the next one (`relay_rtt::measure_for_replacement`).
+        //
+        // **Only when the leg ended by itself.** A leg the control plane wound
+        // down -- its lease told `connection-not-found` after a proxy restart,
+        // or the far party's lease lapsing, or `relay-elsewhere` -- had its
+        // shutdown asked for, and the relay under it is as healthy as before.
+        let gone = match attachment.relay.shutdown_token().is_cancelled() {
+            true => None,
+            false => attachment
+                .connection
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.dp_id.clone()),
+        };
         let age = stood_up.elapsed();
         if let Some(why) = inputs.refusal() {
             tracing::warn!(
@@ -1564,7 +1568,10 @@ async fn stand_up_again(
                 inputs.local_bind,
                 inputs.opts.clone(),
                 ended,
-                gone,
+                // **Only for a while.** A relay that restarts comes back, and
+                // one too far to answer inside the connect window would stay
+                // condemned for every attempt left.
+                gone.filter(|_| started.elapsed() < CONDEMN_GONE_RELAY_FOR),
             ) => made,
         };
         match made {
