@@ -14,6 +14,14 @@
 //! beside the target and renaming over it means the target is either the old
 //! contents or the new ones.
 //!
+//! **The rename is flushed too.** A rename is a change to the directory, and
+//! until the directory reaches the disk a crash can bring back the old name --
+//! the old contents, after a caller has already acted on the new ones. That
+//! matters most for the key history (`key_continuity`): a statement published
+//! and then lost locally can only be signed again, and a second statement for
+//! the same step is a fork. So the directory is synced after the rename, where
+//! the platform allows it.
+//!
 //! **Windows is not covered by the first part.** `set_permissions` there only
 //! toggles the read-only flag, and restricting the ACL needs the Win32 security
 //! APIs. The file inherits the directory's ACL instead, so on Windows the
@@ -30,6 +38,7 @@ pub fn write_secret(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     let temp = write_temp(path, contents)?;
     std::fs::rename(&temp, path)
         .with_context(|| format!("failed to move {} into place", temp.display()))?;
+    sync_dir(path);
     Ok(())
 }
 
@@ -50,6 +59,7 @@ pub fn create_secret(path: &Path, contents: &[u8]) -> anyhow::Result<bool> {
     match linked {
         Ok(()) => {
             let _ = std::fs::remove_file(&temp);
+            sync_dir(path);
             Ok(true)
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -59,9 +69,33 @@ pub fn create_secret(path: &Path, contents: &[u8]) -> anyhow::Result<bool> {
         Err(_) => {
             std::fs::rename(&temp, path)
                 .with_context(|| format!("failed to move {} into place", temp.display()))?;
+            sync_dir(path);
             Ok(true)
         }
     }
+}
+
+/// Flush the directory `path` is in, so that a rename into it survives a
+/// crash.
+///
+/// **Best effort.** The file itself is already on disk; what a failure here
+/// risks is the old name coming back after a crash, and failing the write over
+/// that would report as lost a value that is in place. Windows cannot open a
+/// directory this way, and does not need to: its rename is journaled with the
+/// file system's metadata.
+fn sync_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        let dir = match path.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir,
+            _ => Path::new("."),
+        };
+        if let Err(e) = std::fs::File::open(dir).and_then(|d| d.sync_all()) {
+            tracing::debug!("could not flush {}: {e}", dir.display());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 /// The contents, written owner-only and flushed to a temporary file beside

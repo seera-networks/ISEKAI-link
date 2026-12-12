@@ -32,6 +32,7 @@ pub mod outcome;
 pub mod pop;
 pub mod proxy;
 mod redact;
+pub mod seal;
 
 /// msquic HTTP/3 transport for the proxy control plane (feature `msquic`).
 #[cfg(feature = "msquic")]

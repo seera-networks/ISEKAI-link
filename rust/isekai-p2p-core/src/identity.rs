@@ -28,12 +28,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::endpoint::EndpointIdentity;
+use crate::endpoint::{EndpointIdentity, EndpointKey};
 use crate::pop;
 use crate::proxy::ControlPlaneTransport;
 
@@ -274,6 +275,91 @@ pub struct Challenge {
     pub challenge_id: String,
     pub challenge: String,
     pub expires_at: String,
+}
+
+/// Response of `POST /v1/endpoints/{id}/keys/rotate` (§8.12.2).
+///
+/// **The new Endpoint Token rides in the same object**, flattened: after a
+/// rotation the old key can no longer get one (§4.4.4), and going to §8.2.1
+/// with the new key would drop the narrowing.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Rotated {
+    /// The key now current.
+    pub key: RotatedKey,
+    /// The key retired. **Absent for a rotation that keeps the key** -- the
+    /// seq 1 that only sets up the commitment, where nothing retired.
+    #[serde(default)]
+    pub previous_key: Option<RetiredKey>,
+    /// What became of the rotation statement.
+    pub key_log: StatementAccepted,
+    /// The Endpoint Token bound to the current key.
+    #[serde(flatten)]
+    pub token: EndpointToken,
+}
+
+/// [`Rotated::key`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct RotatedKey {
+    pub thumbprint: String,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub activated_at: Option<String>,
+}
+
+/// [`Rotated::previous_key`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetiredKey {
+    pub thumbprint: String,
+    /// Until when tokens bound to the retired key are still accepted: keep
+    /// the key until then, and discard it after.
+    pub pop_accepted_until: String,
+}
+
+/// [`Rotated::key_log`].
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub struct StatementAccepted {
+    /// The seq of the statement received.
+    pub seq: u64,
+    /// **`false` is a resend of bytes already held, and a success.**
+    pub stored: bool,
+}
+
+/// The body of `POST /v1/endpoints/{id}/keys/rotate`.
+///
+/// **A struct rather than `json!`** so that the statement goes out as the
+/// bytes it was signed into: `json!` would parse it into a `Value` and write
+/// it again, and Identity keeps and serves what it receives (§8.12.7).
+#[derive(Serialize)]
+struct RotateBody<'a> {
+    challenge_id: &'a str,
+    timestamp: &'a str,
+    old_key_signature: String,
+    new_key_signature: String,
+    rotation_statement: &'a RawValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<i64>,
+    /// The enrolment credential, when that is what authorizes this.
+    #[serde(flatten)]
+    auth: Value,
+}
+
+/// The declaration a key rotation signs, with the old key and the new key
+/// both (identity spec §4.4.3): six lines, no trailing newline.
+///
+/// **Not the rotation statement** (`key_log::signing_input`): that one is for
+/// initiators and outlives Identity; this one authorizes the switch at
+/// Identity, and is bound to its challenge.
+pub fn rotation_declaration(
+    challenge: &str,
+    endpoint_id: &str,
+    old_jkt: &str,
+    new_jkt: &str,
+    timestamp: &str,
+) -> String {
+    format!(
+        "isekai-endpoint-key-rotate-v1\n{challenge}\n{endpoint_id}\n{old_jkt}\n{new_jkt}\n{timestamp}"
+    )
 }
 
 /// Response of `POST /v1/endpoints/register` (§8.1.2).
@@ -1671,6 +1757,85 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         .await
     }
 
+    // ---- §8.12: key rotation ----
+
+    /// §8.12.1 — a challenge for making `new_key` the current key of
+    /// `endpoint_id`.
+    ///
+    /// `new_key` may be the current key itself: that is the rotation that
+    /// keeps the key and only hands Identity a statement -- the seq 1 that
+    /// sets up the commitment -- and the server skips the checks that are
+    /// about a new key (§8.12.1).
+    ///
+    /// Authorized as the owner (Auth0) or, for an unattended Endpoint, by its
+    /// Enrollment Key. The challenge lasts 120 seconds and is bound to the
+    /// Endpoint, its current key and `new_key`.
+    pub async fn rotate_challenge(
+        &self,
+        auth: IdentityAuth<'_>,
+        endpoint_id: &str,
+        new_key: &Value,
+    ) -> Result<Challenge, IdentityError> {
+        let mut body = json!({ "new_public_key": new_key });
+        auth.apply_to_body(&mut body);
+        self.post(
+            &format!("/v1/endpoints/{endpoint_id}/keys/rotate/challenge"),
+            auth,
+            None,
+            body,
+        )
+        .await
+    }
+
+    /// §8.12.2 — make `new` the current key of `current`'s Endpoint, handing
+    /// Identity the rotation statement that says so.
+    ///
+    /// Signed by the current key as PoP; the declaration (§4.4.3) is signed by
+    /// both keys, which are the same key for a rotation that keeps it.
+    ///
+    /// **`statement` is sent as these bytes and no others.** Every carrier
+    /// compares what it receives, so a resend has to be the same bytes to read
+    /// as a resend (`stored: false`) rather than a fork (`409
+    /// key-log-conflict`).
+    ///
+    /// **Persist `new` before calling.** If the answer is lost, the rotation
+    /// may have happened; §8.12.5's key history says which.
+    pub async fn rotate(
+        &self,
+        auth: IdentityAuth<'_>,
+        current: &EndpointIdentity,
+        new: &EndpointKey,
+        challenge: &Challenge,
+        statement: &RawValue,
+        ttl: Option<i64>,
+    ) -> Result<Rotated, IdentityError> {
+        let endpoint_id = current.endpoint_id();
+        let timestamp = now_rfc3339()?;
+        let declaration = rotation_declaration(
+            &challenge.challenge,
+            endpoint_id,
+            &current.key().jkt(),
+            &new.jkt(),
+            &timestamp,
+        );
+        let mut credential = json!({});
+        auth.apply_to_body(&mut credential);
+        let body = RotateBody {
+            challenge_id: &challenge.challenge_id,
+            timestamp: &timestamp,
+            old_key_signature: current.sign_b64url(declaration.as_bytes()),
+            new_key_signature: new.sign_b64url(declaration.as_bytes()),
+            rotation_statement: statement,
+            ttl,
+            auth: credential,
+        };
+        let bytes = serde_json::to_vec(&body).expect("json body serializes");
+        let path = format!("/v1/endpoints/{endpoint_id}/keys/rotate");
+        let pop = pop::sign_request(current, "POST", &path, &bytes);
+        self.post_bytes(&path, auth.bearer(), Some(&pop), bytes)
+            .await
+    }
+
     /// POST a body that has to be signed by the Endpoint key.
     ///
     /// Separate from [`Self::post`] because the PoP covers a hash of the exact
@@ -1866,6 +2031,135 @@ mod tests {
         assert_eq!(encode_query("a&b=c"), "a%26b%3Dc");
         assert_eq!(encode_query("a b"), "a%20b");
         assert_eq!(encode_query("こ"), "%E3%81%93");
+    }
+
+    /// A request as sent: path, headers, body.
+    type Sent = (String, Vec<(String, String)>, Vec<u8>);
+
+    /// Answers every request with one canned response and keeps the request.
+    struct Canned {
+        status: u16,
+        body: &'static str,
+        sent: std::sync::Mutex<Vec<Sent>>,
+    }
+
+    impl ControlPlaneTransport for Canned {
+        async fn send(
+            &self,
+            _method: &str,
+            path: &str,
+            headers: &[(String, String)],
+            body: Vec<u8>,
+        ) -> anyhow::Result<crate::proxy::HttpResponse> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), headers.to_vec(), body));
+            Ok(crate::proxy::HttpResponse {
+                status: self.status,
+                body: self.body.as_bytes().to_vec(),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The rotation that keeps the key (seq 1): the statement goes out as
+    /// its bytes, both declaration signatures verify under the one key, the
+    /// PoP is by that key, and the answer -- with no `previous_key` -- reads.
+    #[tokio::test]
+    async fn a_rotation_that_keeps_the_key_sends_the_statement_as_its_bytes() {
+        let current = EndpointIdentity::generate();
+        let transport = Canned {
+            status: 200,
+            body: r#"{"key":{"thumbprint":"t","alg":"ES256","activated_at":"a"},
+                "key_log":{"seq":1,"stored":false},
+                "endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,
+                "endpoint_id":"ep:x"}"#,
+            sent: Default::default(),
+        };
+        let client = IdentityClient::new(transport);
+        let challenge = Challenge {
+            challenge_id: "ch_1".into(),
+            challenge: "nonce".into(),
+            expires_at: "e".into(),
+        };
+        let kept = r#"{"seq": 1, "next_digest":"d"}"#;
+        let raw = RawValue::from_string(kept.to_owned()).unwrap();
+        let rotated = client
+            .rotate(
+                IdentityAuth::Auth0("at"),
+                &current,
+                current.key(),
+                &challenge,
+                &raw,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(rotated.previous_key.is_none());
+        assert_eq!(
+            rotated.key_log,
+            StatementAccepted {
+                seq: 1,
+                stored: false
+            }
+        );
+        assert_eq!(rotated.token.endpoint_token, "eyJ");
+
+        let sent = client.transport.sent.lock().unwrap();
+        let (path, headers, body) = &sent[0];
+        assert_eq!(
+            path,
+            &format!("/v1/endpoints/{}/keys/rotate", current.endpoint_id())
+        );
+        assert!(String::from_utf8_lossy(body).contains(&format!(r#""rotation_statement":{kept}"#)));
+        assert!(
+            headers
+                .iter()
+                .any(|(n, v)| n == "authorization" && v == "Bearer at")
+        );
+        let body: Value = serde_json::from_slice(body).unwrap();
+        let jkt = current.key().jkt();
+        let declaration = rotation_declaration(
+            "nonce",
+            current.endpoint_id(),
+            &jkt,
+            &jkt,
+            body["timestamp"].as_str().unwrap(),
+        );
+        for field in ["old_key_signature", "new_key_signature"] {
+            assert!(crate::endpoint::verify_b64url(
+                &current.public_jwk(),
+                declaration.as_bytes(),
+                body[field].as_str().unwrap()
+            ));
+        }
+    }
+
+    /// The Enrollment Key rides in the body of both calls, beside the
+    /// statement.
+    #[tokio::test]
+    async fn an_unattended_rotation_carries_its_enrollment_key() {
+        let current = EndpointIdentity::generate();
+        let client = IdentityClient::new(Canned {
+            status: 201,
+            body: r#"{"challenge_id":"c","challenge":"n","expires_at":"e"}"#,
+            sent: Default::default(),
+        });
+        let auth = IdentityAuth::Enrollment {
+            key: "ek_1",
+            assertion: None,
+            auth0: None,
+        };
+        client
+            .rotate_challenge(auth, current.endpoint_id(), &current.public_jwk())
+            .await
+            .unwrap();
+        let sent = client.transport.sent.lock().unwrap();
+        let body: Value = serde_json::from_slice(&sent[0].2).unwrap();
+        assert_eq!(body["enrollment_key"], "ek_1");
+        assert_eq!(body["new_public_key"], current.public_jwk());
+        assert!(!sent[0].1.iter().any(|(n, _)| n == "authorization"));
     }
 
     #[test]

@@ -103,7 +103,7 @@ Identity の登録簿ではなく、**Endpoint 自身が署名した回転の言
 | # | 何を | 状況 | 提案 | 決める者 |
 | --- | --- | --- | --- | --- |
 | **D1** | Identity 仕様 §4.5 段階 2「SDK が起動時に ES256 の鍵を**自動で**差し替える」 | **Proxy 仕様 §8.6.6「無人での自動回転は、この方式では提供しない」と両立しない。** ES256 → ML-DSA も回転なので言明が要り、言明は次の鍵の保管（パスワード）を要する。seq 1 で直接 ML-DSA へ替えても、鍵を替えない seq 1 の後の seq 2 で替えても同じ | 段階 2 を「対話的な端末では起動時に差し替えを**促す**、無人の端末では owner の操作を待つ（方法 2）」と読み替え、Identity 仕様を改める | 仕様（Identity）|
-| **D2** | Identity の差し替え API が言明をどう受け取るか | identity#105 で方針は決定（言明をバイト列のまま保存、鍵を替えない差し替えを受理、言明の無い自己差し替えを拒否）。**作業ブランチ**では Identity 仕様 §8.12.2 の本文に `rotation_statement`、応答に `key_log: {seq, stored}`、`400 key-log-required` / `409 key-log-conflict`。**`origin/main` の Identity 仕様では、鍵を替えない差し替えは Identity 仕様 §4.4.5（使用済みの鍵 → `409 key-already-used`）と Identity 仕様 §4.4.6（`ES256` → `ES256` 不可）に当たって通らない** | #105 のマージで形を確定させてから P4 の Identity 運搬を書く。それまでは「未達として保持し、後で再送」（#470 が許している） | Identity |
+| **D2** | Identity の差し替え API が言明をどう受け取るか | **決定・実装済み**（ISEKAI-identity #106 `2387420`、`v0.11.0-PRE`。2026-12-12 確認）。§8.12.1 の Challenge（`new_public_key` が現在の鍵なら鍵を替えない差し替えとして §4.4.5・§4.4.6・頻度の検査を飛ばす）→ §8.12.2 の差し替え（旧鍵の PoP、§4.4.3 の宣言に旧鍵・新鍵の署名、`rotation_statement` をバイト列のまま保存）。応答の `key_log: {seq, stored}`（`stored: false` は再送の成功）、`400 key-log-required` / `400 key-log-invalid` / `409 key-log-conflict`。鍵を替えない差し替えでは `previous_key` が載らない。公開の `GET /v1/endpoints/{id}/key-log`（無認証・全件・`no-store`）。上限は 32 件 × 32 KiB。seq 2 以降の `prev_*` は `null` でも拒否 | P4 で Identity への運搬を書く。テストベッドへの配備は P4 の確認のときに揃える | Identity |
 | **D3** | 次の鍵の封印ファイルの形式 | 仕様が決めているのは Argon2id・AEAD・関連データ・0600 まで。**AEAD の算法、nonce、salt、パラメータの符号化、平文の表現、外枠は未定**。仕様は「別のビルドが開くので、解釈が分かれてはならない」と言う | 本書 §5.4 の案で決め、Proxy 仕様 §8.6.6「次の鍵の保管」へ書き戻す | ISEKAI-link（仕様へ還元）|
 | **D4** | ML-DSA の実装 | aws-lc-rs は desktop の木に既にあり、仕様の前提（pure、`ctx` 空）とも合う。**Android の木には無い**（ring のみ）。iOS の `isekai-client-ffi` は main workspace の一員だが、iOS のビルドで aws-lc が実際に組まれているかは未確認 | P6 の最初に Android（arm64）と iOS で aws-lc-sys が組めるかを試す。通れば aws-lc-rs、通らなければ RustCrypto の `ml-dsa`（pure Rust）。**aws-lc-rs が seed（RFC 9964 の `priv`、32 B）からの鍵生成と seed の書き出しを公開しているかも確認する** — 封印の平文を seed にするかがこれで決まる | ISEKAI-link |
 | **D5** | 相手 Endpoint からの直接の履歴受け取り（Proxy 仕様 §8.6.6「運ぶ者は信頼しない」の 3 つ目）| 運び方が未定（#470 も「not specified yet」）| P7 で別文書として設計する | ISEKAI-link |
@@ -434,6 +434,37 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
   状態機械の順序の保証も、P6 の「耐久化してから呼ぶ」も、これが前提（Unix。Windows は
   `MoveFileEx` の `MOVEFILE_WRITE_THROUGH` を検討）。
 - 前提: P0 の完全 ID の検査、P1。
+
+**分け方（2026-12-12 決定）**: P4a ライブラリ、P4b デスクトップの target アプリ
+（portal-server・camera-server）への組み込み、P4c 鍵を替える回転（seq 2 以降）。
+P4 で seq 1 を出すのは target だけで、initiator の鍵の seq 1 は P6（ML-DSA への回転）で要る。
+seq 1 は**明示の操作**（`--key-log init` と GUI のボタン）で出し、未発行の間は起動のたびに
+警告する — 起動時にパスワードを求めると、サービスとして動く portal-server が止まるため。
+CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数・ファイルからは受け取らない。
+方法 2（owner の端末、D8）は P8。
+
+**P4a で入れたもの**:
+
+- `isekai_p2p_core::seal` — §5.4 の封印と開封。`KdfParams::calibrate` は 64 MiB に固定して
+  パスを増やし、約 1 秒に合わせる。開くときは KDF のコストに上下限を設ける（19 MiB〜1 GiB、
+  1〜64 パス）。関連データは `key_log::seal_associated_data` をそのまま使う。
+  新しい依存は `argon2`（0.5、`alloc` のみ）と `zeroize`。`chacha20poly1305` は既に木にあった。
+- `serde_json` の `raw_value` は、§5.5 の案（ワークスペースの `serde_json`）ではなく
+  **`isekai-p2p-core` のマニフェストで**有効にした。使うクレートが求めれば、FFI の木と
+  `cargo publish` の検証ビルドにも必ず届く。
+- `ProxyClient::publish_key_log`（`POST /v1/peer/key-log`。`404`/`405` は `None` = 後で再送）。
+  `IdentityClient::rotate_challenge` / `rotate`（§8.12.1 / §8.12.2、§4.4.3 の宣言を両方の鍵で
+  署名）。どちらも言明を `RawValue` のまま本文に埋め込む。
+- `isekai_p2p::config::hand_identity_statement` — 鍵を替えない差し替えとして seq 1 を
+  Identity へ渡す。認証はトークンの更新と同じ（Auth0、または Enrollment Key）。
+- `isekai_p2p::key_continuity::KeyContinuity` — 鍵の隣に `<key>.key-log.json`（言明の生の
+  バイト列と、運び手ごとの受領済みの頭）と `<key>.next-key.json`（封印した次の鍵）を置く。
+  `status`（未発行／発行済みと未受領の運び手）、`issue_first`（起点の鍵でなければ拒否。
+  封印した鍵 → 言明の順で保存し、保存前に initiator と同じ規則で検証）、`hand_to_proxy` →
+  `hand_to_identity`（受領済みなら送らない。`409 key-log-conflict` は `Handed::Fork` で記録
+  しない）、`check_next_key`（パスワードの確認）、`export_next_key`。
+- `write_secret` / `create_secret` は `rename` の後に親ディレクトリを fsync する（Unix、
+  失敗は debug ログのみ）。
 
 ### P5 Identity からの定期取得と併合
 

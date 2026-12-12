@@ -21,6 +21,7 @@ a version of its own precisely because this one does not.
 | --- | --- |
 | `listener` | `ListenerSession` — stand a Peer Listener up, mint capabilities and pairing codes, bind each peer's relay leg to a local address. **`listener::run` is the driver**: two poll rates, the reconcile a fresh event stream needs, the backoff, and the renewal that is the only thing keeping a served peer's lease from lapsing |
 | `initiator` | `InitiatorSession` — `peer_connect`, then open the relay connect leg, and hand back a local address the application dials |
+| `key_continuity` | `KeyContinuity` — an Endpoint's own key history, kept beside its key: issue seq 1 with the next key sealed, hand the statements as their bytes to the Proxy and to Identity until each says yes, export the sealed key |
 
 Both are configured by a `P2pConfig` and start from the same
 `issue_endpoint_token`, which `config` holds.
