@@ -100,25 +100,66 @@ pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity
         // **Whatever ID is there belongs to a key that is gone.** Keeping it
         // would name the new key's Endpoint after the old one, and every PoP
         // would fail as a signature the server cannot match to the name.
+        // Removed before the key is made, so that an ID on disk is only ever
+        // one derived from the key that is there.
         if id_path.exists() {
             tracing::warn!(
                 path = %id_path.display(),
-                "replacing an Endpoint ID stored beside a key that no longer exists",
+                "removing an Endpoint ID stored beside a key that no longer exists",
             );
+            match std::fs::remove_file(&id_path) {
+                Ok(()) => {}
+                // Another first start removed it first.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to remove the stale Endpoint ID at {}",
+                            id_path.display()
+                        )
+                    })
+                }
+            }
         }
         let endpoint = EndpointIdentity::generate();
-        write_private(path, &endpoint.key().to_pkcs8_pem()?)?;
-        write_endpoint_id(&id_path, endpoint.endpoint_id())?;
-        return Ok(endpoint);
+        let pem = endpoint.key().to_pkcs8_pem()?;
+        // **Created only if still absent.** Two first starts on one path
+        // would otherwise each write a key and then an ID, and could leave
+        // one's key beside the other's ID -- a pair every later start refuses.
+        // The one that loses reads the winner's key below instead.
+        let created = crate::secret::create_secret(path, pem.as_bytes())
+            .with_context(|| format!("failed to write key at {}", path.display()))?;
+        if created {
+            store_derived_id(&id_path, &endpoint);
+            return Ok(endpoint);
+        }
     }
     let key = read_key(path)?;
     match read_endpoint_id(&id_path)? {
         Some(stored) => endpoint_of(key, stored, path, &id_path),
         None => {
             let endpoint = EndpointIdentity::first(key);
-            write_endpoint_id(&id_path, endpoint.endpoint_id())?;
+            store_derived_id(&id_path, &endpoint);
             Ok(endpoint)
         }
+    }
+}
+
+/// Store the ID a first key derives to, **and carry on if it cannot be**.
+///
+/// It can always be derived again while the key is the first one, so a key
+/// kept where this process may read but not write -- a secret mounted
+/// read-only, a root-owned directory -- keeps working as it did before IDs
+/// were stored. It has to be writable before the key can be replaced (P4),
+/// which is when this stops being a warning.
+fn store_derived_id(id_path: &Path, endpoint: &EndpointIdentity) {
+    if let Err(e) = write_endpoint_id(id_path, endpoint.endpoint_id()) {
+        tracing::warn!(
+            path = %id_path.display(),
+            error = %format!("{e:#}"),
+            "could not store the Endpoint ID beside its key; deriving it from the key \
+             again next time, which holds until the key is replaced",
+        );
     }
 }
 
@@ -718,7 +759,7 @@ async fn refresh<T: ControlPlaneTransport>(
     // expiry is met by a session that has been up for days -- the case where
     // the bare `403` is least readable and `is_permanent` ends the renewals.
     let challenge = client
-        .refresh_challenge(auth, &cfg.endpoint.endpoint_id())
+        .refresh_challenge(auth, cfg.endpoint.endpoint_id())
         .await
         .map_err(|error| key_refusal(error, enrollment, "could not obtain a renewal challenge"))?;
     client
@@ -1163,11 +1204,6 @@ impl Drop for TokenRenewal {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
-    crate::secret::write_secret(path, contents.as_bytes())
-        .with_context(|| format!("failed to write key at {}", path.display()))
 }
 
 #[cfg(test)]
@@ -1643,6 +1679,60 @@ mod tests {
         assert!(text.contains("not a full Endpoint ID"), "{text}");
 
         cleanup(&path);
+    }
+
+    /// Several first starts on one path end with one Endpoint: every caller
+    /// gets the key that stayed, and the ID beside it is that key's.
+    #[test]
+    fn racing_first_starts_agree_on_one_endpoint() {
+        for round in 0..20 {
+            let path = scratch_key(&format!("race-{round}"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let ids: Vec<String> = (0..8)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        load_or_generate_endpoint(&path)
+                            .unwrap()
+                            .endpoint_id()
+                            .to_owned()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect();
+            assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
+            assert_eq!(load_endpoint(&path).unwrap().endpoint_id(), ids[0]);
+            cleanup(&path);
+        }
+    }
+
+    /// A key kept where the ID cannot be written beside it still loads, as it
+    /// did before IDs were stored.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_in_a_read_only_place_still_loads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("isekai-p2p-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("key.pem");
+        let key = EndpointKey::generate();
+        std::fs::write(&path, key.to_pkcs8_pem().unwrap()).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Root writes regardless of the mode, so there is nothing to show there.
+        let writable = std::fs::write(dir.join("probe"), b"").is_ok();
+        let loaded = load_or_generate_endpoint(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let loaded = loaded.expect("a read-only key still loads");
+        assert_eq!(loaded.endpoint_id(), key.derive_endpoint_id());
+        if !writable {
+            assert!(!endpoint_id_path(&path).exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// `load_endpoint` does not make an Endpoint that is not there.

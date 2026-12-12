@@ -27,10 +27,55 @@ use anyhow::Context as _;
 
 /// Write `contents` to `path`, owner-only and atomically.
 pub fn write_secret(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let temp = write_temp(path, contents)?;
+    std::fs::rename(&temp, path)
+        .with_context(|| format!("failed to move {} into place", temp.display()))?;
+    Ok(())
+}
+
+/// Write `contents` to `path` **only if nothing is there yet**, owner-only and
+/// atomically. `Ok(false)` means something already was, and it is untouched.
+///
+/// **For a value two processes may both try to create**, where the second
+/// must take the first's rather than replace it: an Endpoint key, whose ID is
+/// written next to it and has to be derived from the key that stayed. The
+/// temporary file is hard-linked to the name, which fails if the name exists
+/// -- an exclusive create that still never shows a half-written file.
+///
+/// A filesystem without hard links falls back to the rename, and with it to
+/// last-writer-wins.
+pub fn create_secret(path: &Path, contents: &[u8]) -> anyhow::Result<bool> {
+    let temp = write_temp(path, contents)?;
+    let linked = std::fs::hard_link(&temp, path);
+    match linked {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&temp);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&temp);
+            Ok(false)
+        }
+        Err(_) => {
+            std::fs::rename(&temp, path)
+                .with_context(|| format!("failed to move {} into place", temp.display()))?;
+            Ok(true)
+        }
+    }
+}
+
+/// The contents, written owner-only and flushed to a temporary file beside
+/// `path`.
+fn write_temp(path: &Path, contents: &[u8]) -> anyhow::Result<PathBuf> {
     let temp = temp_beside(path);
+    write_temp_at(&temp, contents)?;
+    Ok(temp)
+}
+
+fn write_temp_at(temp: &Path, contents: &[u8]) -> anyhow::Result<()> {
     // Any leftover from an interrupted earlier write: `create_new` below fails
     // on an existing file, which is what makes the mode it asks for binding.
-    let _ = std::fs::remove_file(&temp);
+    let _ = std::fs::remove_file(temp);
 
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
@@ -42,7 +87,7 @@ pub fn write_secret(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     {
         use std::io::Write as _;
         let mut file = options
-            .open(&temp)
+            .open(temp)
             .with_context(|| format!("failed to create {}", temp.display()))?;
         file.write_all(contents)
             .with_context(|| format!("failed to write {}", temp.display()))?;
@@ -51,16 +96,18 @@ pub fn write_secret(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
         file.sync_all()
             .with_context(|| format!("failed to flush {}", temp.display()))?;
     }
-    std::fs::rename(&temp, path)
-        .with_context(|| format!("failed to move {} into place", temp.display()))?;
     Ok(())
 }
 
 /// A temporary name in the same directory, so the rename stays on one
 /// filesystem — across filesystems it is a copy, and no longer atomic.
 fn temp_beside(path: &Path) -> PathBuf {
+    // **The process and a counter**, so that two writers in one process --
+    // two threads making the same key -- do not share one temporary file.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".{}.tmp", std::process::id()));
+    name.push(format!(".{}.{n}.tmp", std::process::id()));
     path.with_file_name(name)
 }
 
@@ -116,9 +163,38 @@ mod tests {
     fn a_leftover_temporary_does_not_block_the_write() {
         let path = scratch("leftover");
         let _ = std::fs::remove_file(&path);
-        std::fs::write(temp_beside(&path), b"junk").unwrap();
-        write_secret(&path, b"fresh").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), b"fresh");
+        // The name is not predictable from outside any more (it carries a
+        // counter), so the leftover is placed at a name given to the writer.
+        let temp = scratch("leftover.tmp");
+        std::fs::write(&temp, b"junk").unwrap();
+        write_temp_at(&temp, b"fresh").unwrap();
+        assert_eq!(std::fs::read(&temp).unwrap(), b"fresh");
+        let _ = std::fs::remove_file(&temp);
+    }
+
+    #[test]
+    fn create_secret_does_not_replace_what_is_there() {
+        let path = scratch("create");
         let _ = std::fs::remove_file(&path);
+        assert!(create_secret(&path, b"first").unwrap());
+        assert!(!create_secret(&path, b"second").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let leftovers = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with(&*path.file_name().unwrap().to_string_lossy())
+                    && name.ends_with(".tmp")
+            })
+            .count();
+        assert_eq!(leftovers, 0, "the temporary file is removed");
+        std::fs::remove_file(&path).unwrap();
     }
 }
