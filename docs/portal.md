@@ -383,12 +383,14 @@ registered with an enrollment key issued without `"ephemeral": false`, such as
 those from `portal-client --issue-enrollment-key`: Identity never rotates its
 key, so it never takes the history. That refusal is recorded and not sent again;
 the proxy still serves the history, and `status` says *"refused for good by
-Identity"*.
+Identity"*. `portal-server --key-log send` hands it once more, to a carrier that
+refused it as well -- for after something has changed.
 
 ```sh
 portal-server --key-log status                                # where it stands
 portal-server --key-log check                                 # does the password open it?
 portal-server --key-log export-next --key-log-out next-key.json
+portal-server --key-log send                                  # hand it over now
 ```
 
 `export-next` copies the sealed next key to a new file -- it refuses one that

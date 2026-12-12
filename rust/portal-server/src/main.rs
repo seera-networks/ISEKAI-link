@@ -232,7 +232,9 @@ struct Args {
     /// (asks for a password, twice, from the terminal -- it seals the next
     /// key and is never stored; lose it and continuing means pairing again);
     /// `check` that the password opens the sealed next key; `export-next`
-    /// to copy that sealed key to --key-log-out, for keeping off this device
+    /// to copy that sealed key to --key-log-out, for keeping off this device;
+    /// `send` to hand it again to every carrier without it, including one
+    /// that refused it for good
     #[argh(option)]
     key_log: Option<KeyLogAction>,
     /// where --key-log export-next writes the sealed next key
@@ -1942,6 +1944,7 @@ enum KeyLogAction {
     Init,
     Check,
     ExportNext,
+    Send,
 }
 
 impl std::str::FromStr for KeyLogAction {
@@ -1952,8 +1955,9 @@ impl std::str::FromStr for KeyLogAction {
             "init" => Ok(Self::Init),
             "check" => Ok(Self::Check),
             "export-next" => Ok(Self::ExportNext),
+            "send" => Ok(Self::Send),
             other => Err(format!(
-                "`{other}` is not a key-log action: status, init, check or export-next"
+                "`{other}` is not a key-log action: status, init, check, export-next or send"
             )),
         }
     }
@@ -1993,7 +1997,8 @@ fn read_password(prompt: &str) -> anyhow::Result<zeroize::Zeroizing<String>> {
 /// `status`, `check` and `export-next` touch nothing but the files beside
 /// the key. `init` issues seq 1 locally first and only then signs in to hand
 /// it over, so a sign-in that fails costs nothing: the statement is kept, and
-/// the next start of the server sends it.
+/// the next start of the server sends it. `send` signs in and hands it again,
+/// to a carrier that refused it for good as well.
 async fn key_log(
     args: &Args,
     tokens: &std::path::Path,
@@ -2072,15 +2077,40 @@ async fn key_log(
                     return Ok(());
                 }
             };
-            let mut attention = false;
-            for (carrier, handed) in kept.hand_to_carriers(&cfg).await? {
-                println!("{carrier:<11} : {handed}");
-                attention |= handed.needs_attention();
-            }
-            if attention {
-                anyhow::bail!("this Endpoint's key history needs a person to look at it");
-            }
+            say_handed(kept.hand_to_carriers(&cfg).await?)?;
         }
+        KeyLogAction::Send => {
+            if let Status::Unissued = kept.status(id)? {
+                anyhow::bail!(
+                    "this Endpoint's key history is not issued yet: `--key-log init` issues it"
+                );
+            }
+            let cfg = config(args, tokens).await?;
+            let handed = kept.hand_again(&cfg).await?;
+            if handed.is_empty() {
+                println!("Both carriers hold the history already; nothing was sent.");
+            }
+            say_handed(handed)?;
+            println!("key history : {}", kept.status(id)?);
+        }
+    }
+    Ok(())
+}
+
+/// One line per carrier, and an error when one of them needs a person.
+fn say_handed(
+    handed: Vec<(
+        isekai_p2p::key_continuity::Carrier,
+        isekai_p2p::key_continuity::Handed,
+    )>,
+) -> anyhow::Result<()> {
+    let mut attention = false;
+    for (carrier, handed) in handed {
+        println!("{carrier:<11} : {handed}");
+        attention |= handed.needs_attention();
+    }
+    if attention {
+        anyhow::bail!("this Endpoint's key history needs a person to look at it");
     }
     Ok(())
 }
@@ -2705,6 +2735,12 @@ mod tests {
     fn key_log_arguments_are_refused_where_they_would_be_ignored() {
         let parse = |argv: &[&str]| Args::from_args(&["portal-server"], argv).unwrap();
         assert!(check_key_log_args(&parse(&["--key-log", "status"]), false).is_ok());
+        assert!(check_key_log_args(&parse(&["--key-log", "send"]), false).is_ok());
+        assert!(check_key_log_args(
+            &parse(&["--key-log", "send", "--key-log-out", "n.json"]),
+            false
+        )
+        .is_err());
         assert!(check_key_log_args(&parse(&["--key-log", "status"]), true).is_err());
         assert!(
             check_key_log_args(&parse(&["--key-log", "init", "--allow", "ep:x"]), false).is_err()

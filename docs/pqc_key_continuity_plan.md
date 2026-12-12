@@ -504,8 +504,10 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
   - ephemeral な Endpoint（`--issue-enrollment-key` の登録鍵で登録したもの）を Identity は
     差し替えない（`403 key-rotation-not-allowed`、Identity 仕様 §4.4.8）。`Failed` として
     起動のたびに送り直していた。`Handed::Refused` として head ごとに記録し（履歴ファイルの
-    `refused`）、`hand_to_carriers` は送り直さない。`Status::Issued` に `refused_by`。直接の
-    `hand_to_identity` は送るので、原因を人が直したあとの道は残る。
+    `refused`）、`hand_to_carriers` は送り直さない。`Status::Issued` に `refused_by`。原因を
+    人が直したあとのために `KeyContinuity::hand_again`（拒否した運び手にも送る）を置き、
+    portal-server の `--key-log send` と camera-server の *Send again*（拒否があるときだけ
+    出る）から呼ぶ。
   - 12 文字未満のパスワードで、封印（約 1 秒）の後に拒否していた。`check_password` を
     切り出し、portal-server は 1 回目の入力の直後、camera-server は封印の前に確かめる。
 - **テストベッドで見つかった、サーバー側の食い違い**: Proxy は言明を内容で比べて自前で

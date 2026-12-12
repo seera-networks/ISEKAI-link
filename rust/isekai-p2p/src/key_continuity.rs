@@ -188,8 +188,8 @@ pub enum Handed {
     /// `ephemeral` Endpoint (`403 key-rotation-not-allowed`, Identity spec
     /// §4.4.8), and seq 1 reaches it only as a rotation. Recorded against the
     /// head, so that starting again does not send it again; the other carrier
-    /// still serves it. A direct [`KeyContinuity::hand_to_identity`] still
-    /// sends, for when the cause was something a person has since fixed.
+    /// still serves it. [`KeyContinuity::hand_again`] sends it anyway, for
+    /// when the cause was something a person has since fixed.
     Refused(String),
     /// Anything else -- unreachable, refused for a reason that may pass.
     /// Kept, and sent again next time.
@@ -610,13 +610,43 @@ impl KeyContinuity {
         &self,
         cfg: &P2pConfig,
     ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
-        let id = cfg.endpoint.endpoint_id();
-        let waiting = match self.status(id)? {
+        let waiting = match self.status(cfg.endpoint.endpoint_id())? {
             Status::Unissued => return Ok(Vec::new()),
             Status::Issued { waiting_for, .. } => waiting_for,
         };
+        self.hand_to(cfg, waiting).await
+    }
+
+    /// [`Self::hand_to_carriers`], and to the carriers that refused the head
+    /// for good too: for a person who has fixed what the refusal was about,
+    /// or wants to see that it still stands. A refusal again is recorded
+    /// again; a yes is recorded as delivered.
+    pub async fn hand_again(
+        &self,
+        cfg: &P2pConfig,
+    ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
+        let carriers = match self.status(cfg.endpoint.endpoint_id())? {
+            Status::Unissued => return Ok(Vec::new()),
+            Status::Issued {
+                waiting_for,
+                refused_by,
+                ..
+            } => Carrier::ALL
+                .into_iter()
+                .filter(|c| waiting_for.contains(c) || refused_by.contains(c))
+                .collect(),
+        };
+        self.hand_to(cfg, carriers).await
+    }
+
+    async fn hand_to(
+        &self,
+        cfg: &P2pConfig,
+        carriers: Vec<Carrier>,
+    ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
+        let id = cfg.endpoint.endpoint_id();
         let mut handed = Vec::new();
-        for carrier in waiting {
+        for carrier in carriers {
             let outcome = match carrier {
                 Carrier::Proxy => match crate::config::issue_endpoint_token(cfg).await {
                     Err(e) => Handed::Failed(format!("no endpoint token: {e}")),
