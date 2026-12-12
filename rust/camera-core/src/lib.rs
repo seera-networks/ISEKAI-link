@@ -38,8 +38,8 @@ pub const CAMERA_PROTOCOL: &str = "isekai-camera-v1";
 
 pub use cameras::{connects_on_grant, display_name, one_per_camera};
 pub use isekai_p2p::agent::{
-    pairing_code_from_input, pairing_code_in_uri, pairing_uri, Grant, PairingCode,
-    ReachableListener,
+    pairing_code_from_input, pairing_code_in_uri, pairing_uri, Grant, PairedWithAnother,
+    PairingCode, PairingInput, PairingInputError, ReachableListener,
 };
 pub use isekai_p2p::{AcceptPolicy, PeerDirectory, SignalingEvent, MAX_CONCURRENT_PEERS};
 pub use server::{spawn_p2p_server, ServerCommand, ServerHandle, ServerInfo};

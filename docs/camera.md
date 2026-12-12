@@ -172,6 +172,11 @@ Read the code to whoever should be let in, or let them scan the QR. It counts
 down on screen and can be redeemed once; asking again replaces it, so an unused
 code is not something to clean up.
 
+**The QR is the stronger of the two.** It carries the camera's whole Endpoint ID
+beside the code (`isekai://pair?code=…&ep=ep:…`), and a viewer that reads it
+refuses the pairing if the proxy pairs it with any other Endpoint. A code typed
+in still pairs, but which camera it belongs to is then the proxy's word.
+
 ---
 
 ## 3. Pair the viewer, once
@@ -182,7 +187,10 @@ first time.
 
 Under **`Cameras`**, type or paste the code into **`Pairing code:`** and press
 **`Pair`**. A scanned `isekai://pair?code=…` URI works, and so do the eight
-characters with or without the dash.
+characters with or without the dash. A URI that names the camera's Endpoint
+(`&ep=ep:…`) is held to it: if the proxy pairs the viewer with anything else, the
+pairing is refused and nothing is recorded. The mobile viewers do not pass the ID
+on yet.
 
 **That is the last time anything has to be carried across.** What pairing makes
 is a *grant*, and a grant belongs to the camera's **Endpoint**, not to the

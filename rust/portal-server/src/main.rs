@@ -1593,13 +1593,28 @@ async fn grant_admin(
             .create_pairing_code(&cfg.protocol, args.pairing_ttl)
             .await
             .context("mint a pairing code")?;
+        // **This server's Endpoint ID goes with the code**, and the client
+        // holds the pairing to it (Proxy spec §8.6.6). As `--peer` and not as
+        // the URI on a command line: a URI's `&` ends the command in cmd.exe
+        // and in an unquoted paste, and what survives is a bare code that
+        // pairs without the check and says nothing. The URI is for a QR.
+        let me = cfg.endpoint_id();
         println!("\npairing code: {}", code.code);
+        println!("    endpoint: {me}");
         println!(
             "  or the URI: {}",
-            isekai_p2p::agent::pairing_uri(&code.code)
+            isekai_p2p::agent::pairing_uri(&code.code, me)
         );
         println!("  expires at: {}", code.expires_at);
-        println!("\nThe peer runs: portal-client --pair {}", code.code);
+        println!(
+            "\nThe peer runs: portal-client --pair {} --peer {me}",
+            code.code
+        );
+        println!(
+            "(--pair {} alone also pairs, but then which server the code",
+            code.code
+        );
+        println!("belongs to is the proxy's word)");
         println!("Once redeemed they can reconnect without asking again, and this");
         println!("server can restart without breaking it.");
     }

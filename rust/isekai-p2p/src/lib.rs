@@ -149,7 +149,7 @@ pub mod agent {
     // **The public address's own bind** (`docs/public_listener_client_plan.md`
     // P1). Reached from outside this crate, by the example P4 asks for.
     pub use isekai_p2p_core::bind::{open_public_bind_session, BindSession, MasqueClientEvent};
-    pub use isekai_p2p_core::endpoint::ENDPOINT_ID_PREFIX;
+    pub use isekai_p2p_core::endpoint::{is_full_endpoint_id, ENDPOINT_ID_PREFIX};
     pub use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
     /// Whether a peer certificate names the host that was dialled (#134).
     pub use isekai_p2p_core::hostname::certificate_matches;
@@ -174,10 +174,11 @@ pub mod agent {
         bound_to, pairing_code_from_input, pairing_code_in_uri, pairing_uri, proxy_authority,
         redact_secrets, secret_prefix, ticket_from_transfer, ticket_is_for, ticket_transfer,
         BindingView, Bound, Candidate, CandidateType, Capability, ConnectionStateFilter, Grant,
-        ListenerConnections, ListenerEvent, Made, PairingCode, PeerConnection, ProvisioningBinding,
-        ProvisioningBounds, ProvisioningKey, ProvisioningKeyRecord, ProvisioningRedemption,
-        ReachableListener, RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds,
-        TicketListener, TicketRecord, TicketRedemption, TicketTransfer, ENROLLMENT_KEY_PREFIX,
+        ListenerConnections, ListenerEvent, Made, PairedWithAnother, PairingCode, PairingInput,
+        PairingInputError, PeerConnection, ProvisioningBinding, ProvisioningBounds,
+        ProvisioningKey, ProvisioningKeyRecord, ProvisioningRedemption, ReachableListener,
+        RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds, TicketListener,
+        TicketRecord, TicketRedemption, TicketTransfer, ENROLLMENT_KEY_PREFIX,
         PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
     };
     // `Problem` among them: it is the type of a field of `ProxyError::Problem`,

@@ -430,15 +430,23 @@ portal-server --pair
 
 ```
 pairing code: K7QM-3XPD
-  or the URI: isekai://pair?code=K7QM-3XPD
+    endpoint: ep:9z8y7x…
+  or the URI: isekai://pair?code=K7QM-3XPD&ep=ep:9z8y7x…
   expires at: 2026-08-22T07:31:04Z
 
-The peer runs: portal-client --pair K7QM-3XPD
+The peer runs: portal-client --pair K7QM-3XPD --peer ep:9z8y7x…
+(--pair K7QM-3XPD alone also pairs, but then which server the code
+belongs to is the proxy's word)
 ```
 
-Read the code to whoever should be let in. It lasts five minutes and can be
-redeemed once; asking again replaces it, so an unused code is not something you
-have to clean up.
+**Hand over the Endpoint ID with the code.** It is this server's whole ID, and
+the client refuses the pairing if the proxy pairs it with any other server. A
+code read out alone still pairs, but which server it belongs to is then the
+proxy's word. The URI carries the same two things, for a QR; on a command line,
+`--peer` is the safer form, because a URI's `&` ends the command in `cmd.exe` and
+in an unquoted paste, leaving a bare code that pairs without the check. It lasts five minutes and can be redeemed
+once; asking again replaces it, so an unused code is not something you have to
+clean up.
 
 **This does not start the server**, and does not need one running either. A
 pairing code names a protocol and nothing else — what redeeming it makes is a
@@ -453,7 +461,7 @@ before, and the reason for the change.
 On the client machine:
 
 ```sh
-portal-client --register --pair K7QM-3XPD
+portal-client --register --pair K7QM-3XPD --peer ep:9z8y7x…
 ```
 
 ```

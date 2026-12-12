@@ -767,8 +767,11 @@ pub fn pair_with_code(
     label: String,
 ) -> Result<Paired, ClientError> {
     let cfg = directory_config(&config, &endpoint_key_pem, auth0_token)?;
-    let code = camera_core::pairing_code_from_input(&code);
-    if code.is_empty() {
+    // Passed on as it is: a scanned URI names the camera's Endpoint, and
+    // `PeerDirectory::pair` holds the pairing to it.
+    let read = camera_core::PairingInput::parse(&code)
+        .map_err(|e| ClientError::InvalidArgument(e.to_string()))?;
+    if read.code.is_empty() {
         return Err(ClientError::InvalidArgument("no pairing code".to_owned()));
     }
     let label = (!label.trim().is_empty()).then_some(label);
@@ -776,10 +779,12 @@ pub fn pair_with_code(
         let directory = camera_core::PeerDirectory::open(&cfg)
             .await
             .map_err(|e| ClientError::Connect(format!("{e:#}")))?;
-        let grant = directory
-            .pair(&code, label.as_deref())
-            .await
-            .map_err(|e| ClientError::Connect(format!("{e:#}")))?;
+        let grant = directory.pair(&code, label.as_deref()).await.map_err(|e| {
+            match e.downcast_ref::<camera_core::PairedWithAnother>() {
+                Some(other) => ClientError::WrongPeer(other.to_string()),
+                None => ClientError::Connect(format!("{e:#}")),
+            }
+        })?;
         // Pairing is the one moment an Endpoint ID arrives from outside the
         // proxy — it was read off the camera and typed in here. Remembered now
         // because there is no later chance to learn it the same way.
@@ -825,6 +830,12 @@ pub fn pair_with_code(
 /// a code, so a scanner should ask here first and keep looking when the answer
 /// is `None`. What counts is the `isekai://pair?code=...` a camera puts in its
 /// own QR, and the prefix is defined once, in the core.
+///
+/// **Ask here, but pair with the scan itself**: hand `scanned` to
+/// [`pair_with_code`], not this function's answer. The camera's QR names its
+/// Endpoint beside the code (`&ep=`), and `pair_with_code` holds the pairing
+/// to it (Proxy spec §8.6.6); the code alone throws that away and trusts the
+/// proxy about which camera it belongs to. The apps still pass the code (P8).
 ///
 /// A code someone read off the screen and typed goes straight to
 /// [`pair_with_code`], which takes bare codes as well.
