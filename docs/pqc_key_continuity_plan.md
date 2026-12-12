@@ -494,8 +494,26 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
   `ExportExists`）。書き出し先は人が打つので、Endpoint の鍵や履歴を指す打ち間違いで
   置き換えないため。
 - `docs/portal.md`（「Issue its key history, once」）と `docs/camera.md` に利用者向けの説明。
-- **まだ確かめていないこと**: 実際の Proxy と Identity との相互運用。テストベッドで、
-  Identity `v0.11.0-PRE` を配備して行う。
+- **テストベッドで確認済み**（2026-12-12、servers `0.11.0-pre`・identity `0.11.0-PRE`・
+  main `45df16a`。ISEKAI-link-testbed の README「Key continuity」節）: 発行・確認・書き出し、
+  Proxy と Identity への運搬と再送、鍵を替えない差し替えの narrowing と TTL、公開の
+  `GET …/key-log`、initiator の初回と 2 回目の固定、履歴の無い target、`--pair` の ID 照合、
+  古い Identity、分岐、運び手に届かないとき、壊れた署名。**camera（GUI）と Gateway の
+  リースは未確認**（テストベッドにカメラと Gateway が無い）。
+- **テストベッドで見つかって直したもの**:
+  - ephemeral な Endpoint（`--issue-enrollment-key` の登録鍵で登録したもの）を Identity は
+    差し替えない（`403 key-rotation-not-allowed`、Identity 仕様 §4.4.8）。`Failed` として
+    起動のたびに送り直していた。`Handed::Refused` として head ごとに記録し（履歴ファイルの
+    `refused`）、`hand_to_carriers` は送り直さない。`Status::Issued` に `refused_by`。直接の
+    `hand_to_identity` は送るので、原因を人が直したあとの道は残る。
+  - 12 文字未満のパスワードで、封印（約 1 秒）の後に拒否していた。`check_password` を
+    切り出し、portal-server は 1 回目の入力の直後、camera-server は封印の前に確かめる。
+- **テストベッドで見つかった、サーバー側の食い違い**: Proxy は言明を内容で比べて自前で
+  直列化し直して保存・配信し、Identity はバイト列で比べて受け取ったまま保存・配信する。
+  同じ内容を別のバイト列で再送すると Identity だけが `409`（分岐）になる。portal-server は
+  常に serde の compact 形式で送り、Proxy の書き出しも同じなので今は食い違わない。
+- **検討中**: `--pair` で ID の照合に失敗したとき、redeem は済んでいて Proxy に grant が
+  残る（クライアントには何も保存しない）。
 
 ### P5 Identity からの定期取得と併合
 

@@ -1999,7 +1999,9 @@ async fn key_log(
     tokens: &std::path::Path,
     action: KeyLogAction,
 ) -> anyhow::Result<()> {
-    use isekai_p2p::key_continuity::{KdfParams, KeyContinuity, Status, SEAL_TARGET};
+    use isekai_p2p::key_continuity::{
+        check_password, KdfParams, KeyContinuity, Status, SEAL_TARGET,
+    };
 
     // Loaded, never generated: a key history for a key made a moment ago
     // would be the history of an Endpoint nobody has paired with.
@@ -2045,6 +2047,8 @@ async fn key_log(
                  it the history cannot be continued, and continuing means pairing again."
             );
             let password = read_password("Password (at least 12 characters): ")?;
+            // Before the second prompt and the second of sealing, not after.
+            check_password(password.as_bytes())?;
             let again = read_password("The same password again: ")?;
             if *password != *again {
                 anyhow::bail!("the two passwords differ; nothing was issued");
@@ -2088,13 +2092,27 @@ async fn keep_key_history(cfg: P2pConfig, key: PathBuf) {
     use isekai_p2p::key_continuity::{KeyContinuity, Status};
 
     let kept = KeyContinuity::beside(&key);
-    match kept.status(cfg.endpoint.endpoint_id()) {
-        Ok(Status::Unissued) => tracing::warn!(
+    let status = match kept.status(cfg.endpoint.endpoint_id()) {
+        Ok(status) => status,
+        Err(e) => return tracing::warn!("key history: {e}"),
+    };
+    match &status {
+        Status::Unissued => tracing::warn!(
             "this Endpoint's key history is not issued: whoever holds its original key can \
              still write it. Run `portal-server --key-log init` (with the same --key) to issue it"
         ),
-        Ok(Status::Issued { waiting_for, .. }) if waiting_for.is_empty() => {}
-        Ok(_) => match kept.hand_to_carriers(&cfg).await {
+        // Nothing to send. A carrier that refused for good is said once a
+        // start, as a fact rather than a fault.
+        Status::Issued {
+            waiting_for,
+            refused_by,
+            ..
+        } if waiting_for.is_empty() => {
+            if !refused_by.is_empty() {
+                tracing::info!("key history: {status}");
+            }
+        }
+        Status::Issued { .. } => match kept.hand_to_carriers(&cfg).await {
             Ok(handed) => {
                 for (carrier, handed) in handed {
                     if handed.needs_attention() {
@@ -2106,7 +2124,6 @@ async fn keep_key_history(cfg: P2pConfig, key: PathBuf) {
             }
             Err(e) => tracing::warn!("key history: {e}"),
         },
-        Err(e) => tracing::warn!("key history: {e}"),
     }
 }
 

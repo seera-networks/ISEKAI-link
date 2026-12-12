@@ -1361,6 +1361,11 @@ impl MyApp {
             self.key_log_said(vec!["The two passwords differ; nothing was issued.".into()]);
             return;
         }
+        // Before the second of sealing, not after it.
+        if let Err(e) = camera_core::key_continuity::check_password(password.as_bytes()) {
+            self.key_log_said(vec![e.to_string()]);
+            return;
+        }
         self.p2p_shared.lock().unwrap().key_log.busy = true;
         let shared = Arc::clone(&self.p2p_shared);
         let key_path = self.key_path.clone();

@@ -378,7 +378,12 @@ running with its current key either way.
 `init` then signs in and hands the history to the proxy and to Identity. One
 that is unreachable, or does not take histories yet, is not a failure: the
 history is kept beside the key, and every start of the server sends it again
-until both hold it.
+until both hold it. The one exception is an **ephemeral** Endpoint -- one
+registered with an enrollment key issued without `"ephemeral": false`, such as
+those from `portal-client --issue-enrollment-key`: Identity never rotates its
+key, so it never takes the history. That refusal is recorded and not sent again;
+the proxy still serves the history, and `status` says *"refused for good by
+Identity"*.
 
 ```sh
 portal-server --key-log status                                # where it stands
