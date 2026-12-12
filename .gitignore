@@ -5,7 +5,7 @@
 # so /rust/target above doesn't cover its build output.
 /rust/portal-client-ffi/target
 
-# Private keys any of these tools writes with `load_or_generate_key` or
+# Private keys any of these tools writes with `load_or_generate_endpoint` or
 # `endpoint_cert::load_or_generate_cert_key`. Long-lived secrets — never commit.
 #
 # **Listed by shape as well as by name, deliberately.** This block used to be
@@ -22,6 +22,9 @@
 # even be attempted.
 !android/camera/src/main/assets/cacert.pem
 !android/portal-shared/src/main/assets/cacert.pem
+# The Endpoint ID `load_or_generate_endpoint` stores beside each key. Not a
+# secret, but this machine's state like the key it belongs to.
+*.pem.id
 #
 # **Nobody has written down where the bundle came from or as of when.** Both
 # copies are byte-identical (sha256 6d84ab71cb72...); the first arrived with

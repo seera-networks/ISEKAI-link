@@ -165,7 +165,7 @@ let sdk = Sdk::open(P2pConfig {
     .await?,
     protocol: "isekai-portal-v1".to_owned(),
     device_name: Some("my-app".to_owned()),
-    key: isekai_sdk::load_or_generate_key(Path::new("endpoint-key.pem"))?,
+    endpoint: isekai_sdk::load_or_generate_endpoint(Path::new("endpoint-key.pem"))?,
     token_ttl: None,
     // Everything this account is entitled to. A narrowing is for when a stolen
     // token should not open the rest of a person's access.
@@ -175,6 +175,11 @@ let sdk = Sdk::open(P2pConfig {
 
 `P2pConfig` has no `Default`, on purpose: every field here is a decision, and
 the shortest way to write it should not be the one that picks for you.
+
+**The Endpoint is its key and its stored ID.** `load_or_generate_endpoint`
+keeps the ID beside the key, in `endpoint-key.pem.id`, writing it the first
+time. A key replaced later no longer derives to the ID it is known by, so move
+or back up the two files together.
 
 **Both ends must agree on `protocol`.** A token narrowed to one protocol reaches
 no listener on another, so it has to be one the deployment is configured for.

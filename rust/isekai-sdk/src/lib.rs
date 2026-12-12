@@ -75,12 +75,14 @@ pub use isekai_p2p::{
     AssertionSource, Auth0TokenSource, Credential, Enrollment, Narrowing, P2pConfig,
     StaticAuth0Token,
 };
-// **The key has to be loadable, not just generatable.** Without this a caller
-// that depends on the facade alone reaches only `EndpointKey::generate()` — a
-// fresh Endpoint identity, and therefore a fresh registration, on every start —
-// or `from_pkcs8_pem`, whose error type is re-exported nowhere. A facade that
-// forces a second dependency for one function is not the facade D2 = B chose.
-pub use isekai_p2p::load_or_generate_key;
+// **The Endpoint has to be loadable, not just generatable.** Without this a
+// caller that depends on the facade alone reaches only
+// `EndpointIdentity::generate()` — a fresh Endpoint identity, and therefore a
+// fresh registration, on every start — or `from_pkcs8_pem`, whose error type is
+// re-exported nowhere. A facade that forces a second dependency for one
+// function is not the facade D2 = B chose. **Loaded with its stored ID**, which
+// a key alone cannot give once it has been replaced (#470).
+pub use isekai_p2p::{endpoint_id_path, load_endpoint, load_or_generate_endpoint};
 // **The refreshing token source, and what it takes to build one.** D4 = A put
 // both credential seams out as traits; an app that signs a person in needs the
 // *implementation* too — `StaticAuth0Token` above is only useful for a token
@@ -95,7 +97,7 @@ pub use isekai_p2p::redacted_debug;
 // with the other kind of credential unable to bring its own token source,
 // which is the case A was chosen for.
 pub use isekai_p2p::agent::{
-    EndpointKey, Missing, Outcome, Problem, ProxyError, Reading, Unreachable,
+    EndpointIdentity, EndpointKey, Missing, Outcome, Problem, ProxyError, Reading, Unreachable,
 };
 // Named in the signatures of the control-plane plumbing, not re-exported for
 // their own sake: a caller reaches the accessors and never holds the client.
@@ -806,10 +808,11 @@ impl Sdk {
     ) -> Result<Option<quic::EndpointCert>, SdkError> {
         let key = isekai_p2p::endpoint_cert::load_or_generate_cert_key(key_path)?;
         let (client, minted) = self.control(&reading::CERTIFICATE_PARAMETERS).await?;
-        let failed = match isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key).await {
-            Ok(got) => return Ok(got),
-            Err(failed) => failed,
-        };
+        let failed =
+            match isekai_p2p::endpoint_cert::issue(&client, &self.config.endpoint, &key).await {
+                Ok(got) => return Ok(got),
+                Err(failed) => failed,
+            };
         // **[`Sdk::call`]'s two guards, applied by hand.** `call` takes a
         // closure answering with a [`ProxyError`], and this one answers with a
         // [`CertificateError`] over two routes -- but what the guards protect
@@ -831,7 +834,7 @@ impl Sdk {
             return Err(failed.into());
         }
         let (client, _) = self.control(&reading::CERTIFICATE_PARAMETERS).await?;
-        isekai_p2p::endpoint_cert::issue(&client, &self.config.key, &key)
+        isekai_p2p::endpoint_cert::issue(&client, &self.config.endpoint, &key)
             .await
             .map_err(|again| {
                 if let CertificateError::Proxy { answer, .. } = &again {
@@ -3071,7 +3074,7 @@ mod tests {
             protocol: "mjpeg".to_owned(),
             device_name: None,
             token_ttl: None,
-            key: EndpointKey::generate(),
+            endpoint: EndpointIdentity::generate(),
             narrowing: Narrowing::default(),
         }
     }

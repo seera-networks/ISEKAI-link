@@ -22,28 +22,13 @@ fn s(v: &Value) -> &str {
     v.as_str().expect("a string")
 }
 
-/// RFC 9964's AKP thumbprint: `alg`, `kty`, `pub`, in that order.
+/// The thumbprint the crate computes, for either key type.
 ///
-/// **Written out here, not taken from the crate**, because the crate cannot
-/// compute one yet: `jwk_thumbprint` is EC-only until P1. This fixes the bytes
-/// that implementation has to reproduce.
-fn akp_thumbprint(jwk: &Value) -> [u8; 32] {
-    let member = |k: &str| serde_json::to_string(s(&jwk[k])).unwrap();
-    let canonical = format!(
-        "{{\"alg\":{},\"kty\":{},\"pub\":{}}}",
-        member("alg"),
-        member("kty"),
-        member("pub")
-    );
-    Sha256::digest(canonical.as_bytes()).into()
-}
-
+/// The AKP key here is not a valid ML-DSA key (its `pub` is deterministic
+/// filler), which does not matter: a thumbprint is over the members as
+/// strings, and the Python that wrote the file computed it independently.
 fn thumbprint(jwk: &Value) -> [u8; 32] {
-    match s(&jwk["kty"]) {
-        "EC" => jwk_thumbprint(jwk),
-        "AKP" => akp_thumbprint(jwk),
-        other => panic!("no thumbprint for kty {other}"),
-    }
+    jwk_thumbprint(jwk).expect("every key in the file has a thumbprint")
 }
 
 /// Each EC key's JWK is the public half of the scalar beside it, so the file
@@ -82,7 +67,10 @@ fn thumbprints_endpoint_id_and_next_digests_match() {
     // The commitment is not the ID the key would derive to — the reason the
     // context line exists.
     let k0 = &v["keys"]["k0"];
-    assert_eq!(endpoint_id_from_jwk(&k0["jwk"]), s(&k0["endpoint_id"]));
+    assert_eq!(
+        endpoint_id_from_jwk(&k0["jwk"]).unwrap(),
+        s(&k0["endpoint_id"])
+    );
     assert_ne!(
         s(&k0["next_digest"]),
         URL_SAFE_NO_PAD.encode(Sha256::digest(thumbprint(&k0["jwk"])))

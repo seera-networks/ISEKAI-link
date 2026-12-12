@@ -17,7 +17,7 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
 
 use crate::attestation::Attestation;
-use crate::endpoint::EndpointKey;
+use crate::endpoint::EndpointIdentity;
 use crate::pop;
 
 /// A raw HTTP response from the control plane.
@@ -1987,7 +1987,7 @@ pub struct PeerConnection {
 #[derive(Clone)]
 pub struct ProxyClient<T> {
     transport: T,
-    key: EndpointKey,
+    key: EndpointIdentity,
     /// Shared so it can be replaced under a live client.
     ///
     /// An Endpoint Token lasts minutes (spec §5.3 recommends 5–15), while the
@@ -2003,7 +2003,7 @@ pub struct ProxyClient<T> {
 impl<T: ControlPlaneTransport> ProxyClient<T> {
     /// Create a client with an HTTP/3 transport, the Endpoint key (for PoP) and
     /// the Endpoint Token obtained from the Identity API.
-    pub fn new(transport: T, key: EndpointKey, endpoint_token: impl Into<String>) -> Self {
+    pub fn new(transport: T, key: EndpointIdentity, endpoint_token: impl Into<String>) -> Self {
         Self {
             transport,
             key,
@@ -3267,8 +3267,8 @@ mod tests {
         }
     }
 
-    fn client(transport: MockTransport) -> (ProxyClient<MockTransport>, EndpointKey) {
-        let key = EndpointKey::generate();
+    fn client(transport: MockTransport) -> (ProxyClient<MockTransport>, EndpointIdentity) {
+        let key = EndpointIdentity::generate();
         (
             ProxyClient::new(transport, key.clone(), "ENDPOINT.TOKEN"),
             key,
@@ -3359,7 +3359,7 @@ mod tests {
         );
         assert_eq!(
             header(headers, pop::HEADER_ENDPOINT_ID),
-            Some(key.endpoint_id().as_str()),
+            Some(key.endpoint_id()),
         );
     }
 
@@ -3468,7 +3468,7 @@ mod tests {
             );
             assert_eq!(
                 header(headers, pop::HEADER_ENDPOINT_ID),
-                Some(key.endpoint_id().as_str())
+                Some(key.endpoint_id())
             );
             assert_eq!(body, b"{}");
         }

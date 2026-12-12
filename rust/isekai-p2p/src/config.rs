@@ -6,11 +6,11 @@
 //! which the session facades then use for the proxy control plane and relay
 //! data path.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use isekai_p2p_core::endpoint::EndpointKey;
+use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
 use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::Narrowing;
 use isekai_p2p_core::identity::{
@@ -48,8 +48,9 @@ pub struct P2pConfig {
     pub device_name: Option<String>,
     /// Requested Endpoint Token TTL, in seconds (`None` = server default).
     pub token_ttl: Option<i64>,
-    /// The Endpoint keypair, proven on every proxy request via PoP.
-    pub key: EndpointKey,
+    /// The Endpoint: its stored ID, and the keypair proven on every proxy
+    /// request via PoP.
+    pub endpoint: EndpointIdentity,
     /// What the Endpoint Token should be narrowed to, and which Gateways
     /// should hear about this Endpoint.
     ///
@@ -63,27 +64,168 @@ pub struct P2pConfig {
 }
 
 impl P2pConfig {
-    /// This Endpoint's ID (`ep:...`), derived from [`P2pConfig::key`].
-    pub fn endpoint_id(&self) -> String {
-        self.key.endpoint_id()
+    /// This Endpoint's ID (`ep:...`), as stored ([`P2pConfig::endpoint`]).
+    pub fn endpoint_id(&self) -> &str {
+        self.endpoint.endpoint_id()
     }
 }
 
-/// Load a PKCS#8 PEM Endpoint key from `path`, generating and persisting one on
-/// first use.
+/// Where the Endpoint whose key is at `key_path` keeps its ID: beside the key,
+/// as `<key path>.id`.
 ///
-/// A generated key is written with owner-only (`0600`) permissions on Unix — it
-/// is long-lived material that must never leave the Endpoint.
-pub fn load_or_generate_key(path: &Path) -> anyhow::Result<EndpointKey> {
-    if path.exists() {
-        let pem = std::fs::read_to_string(path)
-            .with_context(|| format!("failed to read Endpoint key at {}", path.display()))?;
-        return EndpointKey::from_pkcs8_pem(&pem).map_err(anyhow::Error::from);
+/// **Beside it so that the two move together.** Copying a key to another
+/// machine without its ID still works while the key is the first one (the ID
+/// is derived again); it stops working once the key has been replaced, and the
+/// name next to the key is what makes that hard to get wrong.
+pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
+    let mut name = key_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".id");
+    key_path.with_file_name(name)
+}
+
+/// Load the Endpoint whose PKCS#8 PEM key is at `path`, generating and
+/// persisting one on first use.
+///
+/// **The ID is derived once and stored** ([`endpoint_id_path`]), because a key
+/// replaced later (#470) no longer derives to it. A key with no stored ID — any
+/// Endpoint made before this was written — has never been replaced, so its ID
+/// is derived now and written, and the Endpoint keeps the name it had.
+///
+/// Both files are written owner-only (`0600`) and atomically. The key is
+/// long-lived material that must never leave the Endpoint; the ID is not
+/// secret, and is written the same way so that it is never half there.
+pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
+    let id_path = endpoint_id_path(path);
+    if !path.exists() {
+        // **Whatever ID is there belongs to a key that is gone.** Keeping it
+        // would name the new key's Endpoint after the old one, and every PoP
+        // would fail as a signature the server cannot match to the name.
+        // Removed before the key is made, so that an ID on disk is only ever
+        // one derived from the key that is there.
+        if id_path.exists() {
+            tracing::warn!(
+                path = %id_path.display(),
+                "removing an Endpoint ID stored beside a key that no longer exists",
+            );
+            match std::fs::remove_file(&id_path) {
+                Ok(()) => {}
+                // Another first start removed it first.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to remove the stale Endpoint ID at {}",
+                            id_path.display()
+                        )
+                    })
+                }
+            }
+        }
+        let endpoint = EndpointIdentity::generate();
+        let pem = endpoint.key().to_pkcs8_pem()?;
+        // **Created only if still absent.** Two first starts on one path
+        // would otherwise each write a key and then an ID, and could leave
+        // one's key beside the other's ID -- a pair every later start refuses.
+        // The one that loses reads the winner's key below instead.
+        let created = crate::secret::create_secret(path, pem.as_bytes())
+            .with_context(|| format!("failed to write key at {}", path.display()))?;
+        if created {
+            store_derived_id(&id_path, &endpoint);
+            return Ok(endpoint);
+        }
     }
-    let key = EndpointKey::generate();
-    let pem = key.to_pkcs8_pem()?;
-    write_private(path, &pem)?;
-    Ok(key)
+    let key = read_key(path)?;
+    match read_endpoint_id(&id_path)? {
+        Some(stored) => endpoint_of(key, stored, path, &id_path),
+        None => {
+            let endpoint = EndpointIdentity::first(key);
+            store_derived_id(&id_path, &endpoint);
+            Ok(endpoint)
+        }
+    }
+}
+
+/// Store the ID a first key derives to, **and carry on if it cannot be**.
+///
+/// It can always be derived again while the key is the first one, so a key
+/// kept where this process may read but not write -- a secret mounted
+/// read-only, a root-owned directory -- keeps working as it did before IDs
+/// were stored. It has to be writable before the key can be replaced (P4),
+/// which is when this stops being a warning.
+fn store_derived_id(id_path: &Path, endpoint: &EndpointIdentity) {
+    if let Err(e) = write_endpoint_id(id_path, endpoint.endpoint_id()) {
+        tracing::warn!(
+            path = %id_path.display(),
+            error = %format!("{e:#}"),
+            "could not store the Endpoint ID beside its key; deriving it from the key \
+             again next time, which holds until the key is replaced",
+        );
+    }
+}
+
+/// Load the Endpoint whose key is at `path`, **writing nothing**.
+///
+/// For a run that must leave no trace — and one that should fail rather than
+/// make an Endpoint when the key is not there. Without a stored ID the key is
+/// taken to be the first one, as [`load_or_generate_endpoint`] would, but the
+/// ID it derives is not written.
+pub fn load_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
+    let id_path = endpoint_id_path(path);
+    let key = read_key(path)?;
+    match read_endpoint_id(&id_path)? {
+        Some(stored) => endpoint_of(key, stored, path, &id_path),
+        None => Ok(EndpointIdentity::first(key)),
+    }
+}
+
+fn read_key(path: &Path) -> anyhow::Result<EndpointKey> {
+    let pem = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read Endpoint key at {}", path.display()))?;
+    EndpointKey::from_pkcs8_pem(&pem).map_err(anyhow::Error::from)
+}
+
+fn read_endpoint_id(id_path: &Path) -> anyhow::Result<Option<String>> {
+    match std::fs::read_to_string(id_path) {
+        Ok(text) => Ok(Some(text.trim().to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            Err(e).with_context(|| format!("failed to read Endpoint ID at {}", id_path.display()))
+        }
+    }
+}
+
+fn write_endpoint_id(id_path: &Path, endpoint_id: &str) -> anyhow::Result<()> {
+    crate::secret::write_secret(id_path, format!("{endpoint_id}\n").as_bytes())
+        .with_context(|| format!("failed to write Endpoint ID at {}", id_path.display()))
+}
+
+/// The Endpoint a key and a stored ID make.
+///
+/// **Until a key can be replaced, the two must agree.** Nothing yet writes a
+/// key history (`docs/pqc_key_continuity_plan.md`, P4), so a stored ID the key
+/// does not derive to is a key and an ID from different Endpoints — one file
+/// copied without the other — and every request would be refused as a
+/// signature that does not match the name. Said here, naming both files.
+fn endpoint_of(
+    key: EndpointKey,
+    stored: String,
+    key_path: &Path,
+    id_path: &Path,
+) -> anyhow::Result<EndpointIdentity> {
+    let endpoint = EndpointIdentity::new(stored, key)
+        .with_context(|| format!("the Endpoint ID at {} cannot be read", id_path.display()))?;
+    if !endpoint.is_first_key() {
+        anyhow::bail!(
+            "the Endpoint ID at {} ({}) is not the one the key at {} derives to ({}), and this \
+             build cannot replace a key: the two files belong to different Endpoints. Put back \
+             the ID that came with this key, or delete the ID file to derive it again",
+            id_path.display(),
+            endpoint.endpoint_id(),
+            key_path.display(),
+            endpoint.key().derive_endpoint_id(),
+        );
+    }
+    Ok(endpoint)
 }
 
 /// Obtain an Endpoint Token over whichever Identity API transport the config
@@ -162,10 +304,10 @@ pub async fn list_policies(
 ) -> anyhow::Result<isekai_p2p_core::identity::PolicySnapshot> {
     if cfg.identity_http3 {
         let client = IdentityClient::new(MasqueH3Transport::connect(&cfg.identity_url)?);
-        Ok(client.list_policies(endpoint_token, &cfg.key).await?)
+        Ok(client.list_policies(endpoint_token, &cfg.endpoint).await?)
     } else {
         let client = IdentityClient::new(HttpsTransport::connect(&cfg.identity_url)?);
-        Ok(client.list_policies(endpoint_token, &cfg.key).await?)
+        Ok(client.list_policies(endpoint_token, &cfg.endpoint).await?)
     }
 }
 
@@ -182,7 +324,7 @@ pub async fn policy_stream(
     if cfg.identity_http3 {
         let client = IdentityClient::new(MasqueH3Transport::connect(&cfg.identity_url)?);
         let events = client
-            .policy_stream(endpoint_token, &cfg.key, after)
+            .policy_stream(endpoint_token, &cfg.endpoint, after)
             .await?;
         Ok(PolicyStream {
             events,
@@ -191,7 +333,7 @@ pub async fn policy_stream(
     } else {
         let client = IdentityClient::new(HttpsTransport::connect(&cfg.identity_url)?);
         let events = client
-            .policy_stream(endpoint_token, &cfg.key, after)
+            .policy_stream(endpoint_token, &cfg.endpoint, after)
             .await?;
         Ok(PolicyStream {
             events,
@@ -255,7 +397,7 @@ pub async fn release_enrollment(cfg: &P2pConfig) -> anyhow::Result<bool> {
     }
     let auth = RevokeAuth::Enrollment {
         key: &enrollment.key,
-        endpoint: &cfg.key,
+        endpoint: &cfg.endpoint,
     };
     if cfg.identity_http3 {
         let client = IdentityClient::new(MasqueH3Transport::connect(&cfg.identity_url)?);
@@ -278,7 +420,7 @@ pub fn proxy_client(
 ) -> anyhow::Result<ProxyClient<MasqueH3Transport>> {
     Ok(ProxyClient::new(
         MasqueH3Transport::connect(&cfg.proxy_url)?,
-        cfg.key.clone(),
+        cfg.endpoint.clone(),
         endpoint_token,
     ))
 }
@@ -316,7 +458,7 @@ async fn issue<T: ControlPlaneTransport>(
             // where the narrowing was furthest from reaching the wire.
             if !*register {
                 return client
-                    .issue_token(&auth0, &cfg.key, &cfg.narrowing, cfg.token_ttl)
+                    .issue_token(&auth0, &cfg.endpoint, &cfg.narrowing, cfg.token_ttl)
                     .await
                     // **The path a settled installation is always on**, and so
                     // the one a guest's contract ends underneath: `--register`
@@ -348,7 +490,7 @@ async fn issue<T: ControlPlaneTransport>(
             let registered_here = std::sync::atomic::AtomicBool::new(false);
             let registered_id = registered
                 .get_or_try_init(|| async {
-                    let challenge = client.register_challenge(&auth0, &cfg.key).await;
+                    let challenge = client.register_challenge(&auth0, &cfg.endpoint).await;
                     let registered = match challenge {
                         Ok(challenge) => {
                             // **Here, and not one call earlier.** What this
@@ -363,7 +505,7 @@ async fn issue<T: ControlPlaneTransport>(
                             client
                                 .register(
                                     &auth0,
-                                    &cfg.key,
+                                    &cfg.endpoint,
                                     &challenge,
                                     cfg.device_name.as_deref(),
                                 )
@@ -379,7 +521,7 @@ async fn issue<T: ControlPlaneTransport>(
                         // its registration on, which is a local fact.
                         Ok(()) => {
                             registered_here.store(true, std::sync::atomic::Ordering::Relaxed);
-                            Ok(cfg.key.endpoint_id())
+                            Ok(cfg.endpoint.endpoint_id().to_owned())
                         }
                         // **`409` means it is already there, which is what this
                         // cell wanted.** Registration can reach the server and
@@ -390,7 +532,7 @@ async fn issue<T: ControlPlaneTransport>(
                         // while a plain issue would have worked.
                         Err(e) if e.status() == Some(409) => {
                             tracing::info!("this Endpoint is already registered; issuing instead");
-                            Ok(cfg.key.endpoint_id())
+                            Ok(cfg.endpoint.endpoint_id().to_owned())
                         }
                         // A membership that has ended refuses the
                         // registration too, and this is a guest's very first
@@ -406,12 +548,12 @@ async fn issue<T: ControlPlaneTransport>(
             // different keys would let the second skip registration and issue
             // for an Endpoint that was never registered — which fails at the
             // proxy, naming nothing that points back here.
-            if registered_id != &cfg.key.endpoint_id() {
+            if registered_id != cfg.endpoint.endpoint_id() {
                 return Err(TokenError::Mismatched {
                     explain: format!(
                         "this credential already registered {registered_id}, but this config \
                          carries {}. Give each keypair its own Credential.",
-                        cfg.key.endpoint_id(),
+                        cfg.endpoint.endpoint_id(),
                     ),
                 });
             }
@@ -419,7 +561,7 @@ async fn issue<T: ControlPlaneTransport>(
             // registration answers with the Endpoint's record and no token, so
             // `register_and_issue` made this same call itself.
             client
-                .issue_token(&auth0, &cfg.key, &cfg.narrowing, cfg.token_ttl)
+                .issue_token(&auth0, &cfg.endpoint, &cfg.narrowing, cfg.token_ttl)
                 .await
                 .map_err(|e| {
                     explain_issue_failure(
@@ -474,7 +616,7 @@ async fn unattended<T: ControlPlaneTransport>(
                     // nothing and would make the guard depend on the server
                     // agreeing about a value we derived.
                     Ok(crate::auth::Registered {
-                        endpoint_id: cfg.key.endpoint_id(),
+                        endpoint_id: cfg.endpoint.endpoint_id().to_owned(),
                         by_us: true,
                     })
                 }
@@ -491,7 +633,7 @@ async fn unattended<T: ControlPlaneTransport>(
                         "this Endpoint is already enrolled; renewing instead of registering",
                     );
                     Ok(crate::auth::Registered {
-                        endpoint_id: cfg.key.endpoint_id(),
+                        endpoint_id: cfg.endpoint.endpoint_id().to_owned(),
                         // **Whose slot this is turns on whether we tried
                         // before.** A `409` on the first attempt means somebody
                         // else registered — another process, an earlier run —
@@ -516,14 +658,14 @@ async fn unattended<T: ControlPlaneTransport>(
     // renew an Endpoint that was never registered. Each keypair needs its own
     // `Credential`, and saying so here beats a `403` from §8.2.3 that names
     // nothing.
-    if enrolled_id.endpoint_id != cfg.key.endpoint_id() {
+    if enrolled_id.endpoint_id != cfg.endpoint.endpoint_id() {
         return Err(TokenError::Mismatched {
             explain: format!(
                 "this Enrollment Key credential already enrolled {}, but this config carries \
                  {}. One key registers one Endpoint per keypair — give each keypair its own \
                  Credential.",
                 enrolled_id.endpoint_id,
-                cfg.key.endpoint_id(),
+                cfg.endpoint.endpoint_id(),
             ),
         });
     }
@@ -583,7 +725,7 @@ async fn enrol<T: ControlPlaneTransport>(
     let auth = identity_auth(enrollment, assertion.as_deref(), auth0.as_deref());
     // The challenge takes no assertion (§8.8.4); `enroll_challenge` drops it.
     let challenge = client
-        .enroll_challenge(auth, &cfg.key)
+        .enroll_challenge(auth, &cfg.endpoint)
         .await
         .map_err(|error| {
             key_refusal(error, enrollment, "could not obtain an enrolment challenge")
@@ -591,7 +733,7 @@ async fn enrol<T: ControlPlaneTransport>(
     client
         .enroll(
             auth,
-            &cfg.key,
+            &cfg.endpoint,
             &challenge,
             cfg.device_name.as_deref(),
             cfg.token_ttl,
@@ -617,7 +759,7 @@ async fn refresh<T: ControlPlaneTransport>(
     // expiry is met by a session that has been up for days -- the case where
     // the bare `403` is least readable and `is_permanent` ends the renewals.
     let challenge = client
-        .refresh_challenge(auth, &cfg.key.endpoint_id())
+        .refresh_challenge(auth, cfg.endpoint.endpoint_id())
         .await
         .map_err(|error| key_refusal(error, enrollment, "could not obtain a renewal challenge"))?;
     client
@@ -628,7 +770,7 @@ async fn refresh<T: ControlPlaneTransport>(
         // first renewal what the issue had asked for.
         .refresh_token(
             auth,
-            &cfg.key,
+            &cfg.endpoint,
             &challenge,
             cfg.narrowing.gateways.as_deref(),
             cfg.token_ttl,
@@ -759,7 +901,7 @@ fn pop_failure_advice(error: &IdentityError, cfg: &P2pConfig) -> Option<String> 
          one. A registration cannot move between tenants, because the Endpoint ID is derived \
          from the keypair and one key registers once: make a new key and register it while \
          signed in to the organization you mean",
-        cfg.key.endpoint_id(),
+        cfg.endpoint.endpoint_id(),
     ))
 }
 
@@ -1064,11 +1206,6 @@ impl Drop for TokenRenewal {
     }
 }
 
-fn write_private(path: &Path, contents: &str) -> anyhow::Result<()> {
-    crate::secret::write_secret(path, contents.as_bytes())
-        .with_context(|| format!("failed to write key at {}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1092,7 +1229,7 @@ mod tests {
             protocol: "isekai-portal-v1".to_owned(),
             device_name: None,
             token_ttl: None,
-            key: isekai_p2p_core::endpoint::EndpointKey::generate(),
+            endpoint: EndpointIdentity::generate(),
             narrowing: Default::default(),
         }
     }
@@ -1126,7 +1263,7 @@ mod tests {
         let cfg = a_config();
         let text = pop_failure_advice(&problem(401, "pop-signature-invalid"), &cfg)
             .expect("this one is explained");
-        assert!(text.contains(&cfg.key.endpoint_id()), "{text}");
+        assert!(text.contains(cfg.endpoint.endpoint_id()), "{text}");
         assert!(text.contains("tenant"), "{text}");
         assert!(text.contains("new key"), "{text}");
     }
@@ -1417,25 +1554,193 @@ mod tests {
         assert_eq!(renew_delay(Some(60)), RENEW_MIN);
     }
 
-    #[test]
-    fn load_or_generate_key_persists_then_reloads_the_same_key() {
-        let path = std::env::temp_dir().join(format!("isekai-p2p-key-{}.pem", std::process::id()));
+    fn scratch_key(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("isekai-p2p-key-{}-{name}.pem", std::process::id()));
         let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(endpoint_id_path(&path));
+        path
+    }
 
-        // First call generates and persists.
-        let generated = load_or_generate_key(&path).expect("generate");
-        assert!(path.exists());
+    fn cleanup(path: &Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(endpoint_id_path(path));
+    }
+
+    #[test]
+    fn the_id_file_sits_beside_the_key() {
+        assert_eq!(
+            endpoint_id_path(Path::new("/etc/isekai/endpoint-key.pem")),
+            Path::new("/etc/isekai/endpoint-key.pem.id")
+        );
+        assert_eq!(endpoint_id_path(Path::new("key")), Path::new("key.id"));
+    }
+
+    #[test]
+    fn a_new_endpoint_stores_its_key_and_its_id() {
+        let path = scratch_key("new");
+
+        // First call generates and persists both.
+        let generated = load_or_generate_endpoint(&path).expect("generate");
+        assert!(generated.is_first_key());
+        let id_path = endpoint_id_path(&path);
+        assert_eq!(
+            std::fs::read_to_string(&id_path).unwrap(),
+            format!("{}\n", generated.endpoint_id())
+        );
         #[cfg(unix)]
-        {
+        for file in [&path, &id_path] {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o600, "key file must be owner-only");
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{} must be owner-only", file.display());
         }
 
-        // Second call reloads the identical key (same Endpoint ID).
-        let reloaded = load_or_generate_key(&path).expect("reload");
+        // Second call reloads the identical Endpoint, and so does a read-only
+        // load.
+        let reloaded = load_or_generate_endpoint(&path).expect("reload");
         assert_eq!(generated.endpoint_id(), reloaded.endpoint_id());
+        assert_eq!(generated.key().jkt(), reloaded.key().jkt());
+        assert_eq!(
+            load_endpoint(&path).unwrap().endpoint_id(),
+            generated.endpoint_id()
+        );
 
-        std::fs::remove_file(&path).unwrap();
+        cleanup(&path);
+    }
+
+    /// **The completion condition of P1**: an Endpoint made before IDs were
+    /// stored has only its key, and keeps the name that key derives to.
+    #[test]
+    fn a_key_without_a_stored_id_keeps_its_name() {
+        let path = scratch_key("legacy");
+        let key = EndpointKey::generate();
+        std::fs::write(&path, key.to_pkcs8_pem().unwrap()).unwrap();
+        let id_path = endpoint_id_path(&path);
+
+        // A read-only load derives it and writes nothing.
+        let read = load_endpoint(&path).unwrap();
+        assert_eq!(read.endpoint_id(), key.derive_endpoint_id());
+        assert!(!id_path.exists(), "load_endpoint must not write");
+
+        // The first load that may write stores it.
+        let loaded = load_or_generate_endpoint(&path).unwrap();
+        assert_eq!(loaded.endpoint_id(), key.derive_endpoint_id());
+        assert_eq!(
+            std::fs::read_to_string(&id_path).unwrap().trim(),
+            key.derive_endpoint_id()
+        );
+
+        cleanup(&path);
+    }
+
+    /// An ID left behind by a key that was deleted would name the new key's
+    /// Endpoint after the old one.
+    #[test]
+    fn a_new_key_replaces_a_stale_id() {
+        let path = scratch_key("stale");
+        let stale = EndpointKey::generate().derive_endpoint_id();
+        std::fs::write(endpoint_id_path(&path), format!("{stale}\n")).unwrap();
+
+        let made = load_or_generate_endpoint(&path).unwrap();
+        assert_ne!(made.endpoint_id(), stale);
+        assert!(made.is_first_key());
+        assert_eq!(
+            std::fs::read_to_string(endpoint_id_path(&path))
+                .unwrap()
+                .trim(),
+            made.endpoint_id()
+        );
+
+        cleanup(&path);
+    }
+
+    /// Until a key can be replaced, a key and an ID that do not belong
+    /// together are refused, naming both files; so is an ID that is not one.
+    #[test]
+    fn a_key_and_an_id_from_different_endpoints_are_refused() {
+        let path = scratch_key("mixed");
+        let key = EndpointKey::generate();
+        std::fs::write(&path, key.to_pkcs8_pem().unwrap()).unwrap();
+        let id_path = endpoint_id_path(&path);
+
+        let other = EndpointKey::generate().derive_endpoint_id();
+        std::fs::write(&id_path, &other).unwrap();
+        for loaded in [load_endpoint(&path), load_or_generate_endpoint(&path)] {
+            let text = format!("{:#}", loaded.unwrap_err());
+            assert!(text.contains(&other), "{text}");
+            assert!(text.contains(&key.derive_endpoint_id()), "{text}");
+            assert!(text.contains(&id_path.display().to_string()), "{text}");
+        }
+        // Nothing was overwritten on the way.
+        assert_eq!(std::fs::read_to_string(&id_path).unwrap(), other);
+
+        std::fs::write(&id_path, &other[..10]).unwrap();
+        let text = format!("{:#}", load_endpoint(&path).unwrap_err());
+        assert!(text.contains("not a full Endpoint ID"), "{text}");
+
+        cleanup(&path);
+    }
+
+    /// Several first starts on one path end with one Endpoint: every caller
+    /// gets the key that stayed, and the ID beside it is that key's.
+    #[test]
+    fn racing_first_starts_agree_on_one_endpoint() {
+        for round in 0..20 {
+            let path = scratch_key(&format!("race-{round}"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let ids: Vec<String> = (0..8)
+                .map(|_| {
+                    let (path, barrier) = (path.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        load_or_generate_endpoint(&path)
+                            .unwrap()
+                            .endpoint_id()
+                            .to_owned()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .collect();
+            assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
+            assert_eq!(load_endpoint(&path).unwrap().endpoint_id(), ids[0]);
+            cleanup(&path);
+        }
+    }
+
+    /// A key kept where the ID cannot be written beside it still loads, as it
+    /// did before IDs were stored.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_in_a_read_only_place_still_loads() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("isekai-p2p-ro-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("key.pem");
+        let key = EndpointKey::generate();
+        std::fs::write(&path, key.to_pkcs8_pem().unwrap()).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Root writes regardless of the mode, so there is nothing to show there.
+        let writable = std::fs::write(dir.join("probe"), b"").is_ok();
+        let loaded = load_or_generate_endpoint(&path);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let loaded = loaded.expect("a read-only key still loads");
+        assert_eq!(loaded.endpoint_id(), key.derive_endpoint_id());
+        if !writable {
+            assert!(!endpoint_id_path(&path).exists());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// `load_endpoint` does not make an Endpoint that is not there.
+    #[test]
+    fn a_read_only_load_needs_the_key() {
+        let path = scratch_key("absent");
+        assert!(load_endpoint(&path).is_err());
+        assert!(!path.exists());
+        assert!(!endpoint_id_path(&path).exists());
     }
 }

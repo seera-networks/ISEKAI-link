@@ -196,6 +196,43 @@ P0 下準備 ──> P1 鍵と ID の分離 ──┬─> P2 initiator: 履歴�
   独自の版の線）。
 - 完了条件: 既存の鍵ファイルだけを持つ端末が、更新後に**同じ ID で**登録・接続できる。
 
+→ **実装（desktop と Rust の層）**:
+
+- `endpoint::EndpointKey` に `alg()`（`KeyAlg::Es256`）と `jkt()`。`endpoint_id()` は
+  **`derive_endpoint_id()` に改名**し、「最初の鍵（seq 0）の ID を導出する」専用と明記した。
+  名前を変えたのは、54 行の呼び出しを 1 行ずつ仕分けさせるため（旧名のままでは黙って通る）。
+- `jwk_thumbprint` / `endpoint_id_from_jwk` は `Result<_, ThumbprintError>` を返す。`EC`
+  （`crv` `kty` `x` `y`）と `AKP`（`alg` `kty` `pub`）を組み、知らない `kty` とメンバの欠けは
+  エラー。共有ベクトルの AKP の thumbprint も、試験の手書きからクレートの関数に替えた。
+  `attestation::verify` は読めない鍵を `AttestationError::UnreadableKey` で拒否する。
+- **`endpoint::EndpointIdentity`**（保存した ID + 現在の鍵）。`first(key)` が seq 0 の導出を
+  行う唯一の場所、`new(id, key)` は完全な ID だけを受け付ける。**Endpoint を名乗って署名する
+  API はすべてこれを受け取る**: `pop::sign_request`、`attestation::attest`、`IdentityClient` の
+  各メソッド、`ProxyClient::new`、`bind` の各関数。`P2pConfig::key` は
+  **`P2pConfig::endpoint`** になった。
+- 保存: `isekai_p2p::load_or_generate_endpoint(path)` が鍵の隣の `<path>.id` に ID を置く
+  （`endpoint_id_path`）。ID の無い既存の鍵は導出して書く（= 完了条件。試験
+  `a_key_without_a_stored_id_keeps_its_name`）。鍵が無いときに残っている `.id` は古い鍵の
+  ものなので、新しい鍵の ID で置き換える。何も書かない読み込みは `load_endpoint`
+  （`isekai-agent` が使う。`keygen` は鍵と一緒に `.id` も書く）。`portal-client --agent` は
+  今までどおり鍵を作るだけで何も書かない。`load_or_generate_key` は削除。
+- **鍵と保存した ID が食い違えば、今は起動を拒否する**（2 つのファイルが別の Endpoint の
+  もの）。差し替えはまだ無いので、食い違いは取り違えでしかない。**P4 はこの検査を、
+  鍵の履歴が ID と鍵を結んでいるときに緩める**（`isekai_p2p::config::endpoint_of`）。
+- 言明（`attest`）と PoP の `X-Endpoint-Id` は保存した ID を使う。seq 0 では導出と同じ
+  なので、今の `verify` とも Proxy とも互換。
+
+→ **FFI とモバイルは別の PR（P1b）に分けた。** iOS のビルドがこの環境で確かめられず、
+Kotlin / Swift の呼び出しを替える変更を Rust の変更と一緒に出したくないため。いまの
+FFI は PEM から `EndpointIdentity::first` を作り、`endpoint_id_of` は seq 0 の導出だと
+明記しただけで、ホストアプリへの影響は無い。**P1b を P4 のモバイル対応（P8）より前に
+入れること**: ID を保存していない端末では鍵を差し替えられない。
+
+→ **版**: `isekai-sdk` の面が変わった（`load_or_generate_key` →
+`load_or_generate_endpoint` / `load_endpoint` / `endpoint_id_path`、`EndpointIdentity`、
+`P2pConfig::endpoint`）。次のリリースで `isekai-sdk` を 0.2.0、ワークスペースを 0.11.0 にする
+（版上げは RELEASING.md のとおりリリースの PR で）。
+
 ### P2 initiator: 履歴の適用・頭へのピン・固定の粘着（EC）
 
 Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめれば、サーバ待ちなしで出せる。

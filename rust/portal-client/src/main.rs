@@ -19,7 +19,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use argh::FromArgs;
 use isekai_p2p::agent::{set_excluded_local_prefixes, ExcludedPrefixes};
-use isekai_p2p::{load_or_generate_key, P2pConfig};
+use isekai_p2p::{load_or_generate_endpoint, P2pConfig};
 use portal_core::server::Protocol;
 use tokio_util::sync::CancellationToken;
 
@@ -156,9 +156,10 @@ struct Args {
     /// device display name recorded at registration
     #[argh(option)]
     device_name: Option<String>,
-    /// path to this Endpoint's signing key. Generated on first use; keep it,
-    /// because a new one is a new Endpoint ID and the capability you were
-    /// issued stops meaning anything. Defaults to `portal-client.pem`, and is
+    /// path to this Endpoint's signing key. Generated on first use, with the
+    /// Endpoint ID stored beside it as `<path>.id`; keep both, because a new
+    /// key is a new Endpoint ID and the capability you were issued stops
+    /// meaning anything. Defaults to `portal-client.pem`, and is
     /// refused with --agent, whose key never reaches the filesystem
     #[argh(option)]
     key: Option<PathBuf>,
@@ -470,7 +471,7 @@ async fn revoke_or_report(cfg: &P2pConfig, code: i32) -> i32 {
                  It stays registered -- nothing sweeps Endpoints registered this way -- \
                  though its Grants lapse when the lease does. Revoke it by hand with \
                  `portal-client --revoke-endpoint {} --reason task_finished`",
-                cfg.key.endpoint_id(),
+                cfg.endpoint_id(),
             );
             if code == 0 {
                 1
@@ -648,10 +649,10 @@ async fn run(
     // **Generated, never written.** A stored key would make the next run the
     // same Endpoint, inheriting this task's Grants; and revoking it would still
     // leave the file, so a revoked Endpoint's private key would sit on disk
-    // looking like a working one. `load_or_generate_key` writes, so agent mode
-    // does not call it.
+    // looking like a working one. `load_or_generate_endpoint` writes, so agent
+    // mode does not call it.
     let key = if args.agent {
-        let key = isekai_p2p::agent::EndpointKey::generate();
+        let key = isekai_p2p::agent::EndpointIdentity::generate();
         tracing::info!(
             endpoint_id = %key.endpoint_id(),
             task = args.task.as_deref().unwrap_or("-"),
@@ -667,7 +668,7 @@ async fn run(
         if !key_path.exists() {
             tracing::info!(path = %key_path.display(), "generating a new Endpoint key");
         }
-        load_or_generate_key(&key_path)?
+        load_or_generate_endpoint(&key_path)?
     };
     if args.whoami {
         // Before any network call: this is what the operator needs in order to
@@ -1522,7 +1523,7 @@ async fn start_forwards(
 async fn config(
     args: &Args,
     tokens: &std::path::Path,
-    key: isekai_p2p::agent::EndpointKey,
+    key: isekai_p2p::agent::EndpointIdentity,
 ) -> anyhow::Result<P2pConfig> {
     let credential = if args.enroll {
         // The client's own variable: this key carries `peer-connect:initiate`
@@ -1557,7 +1558,7 @@ async fn config(
         // nothing an attended run asked for.
         device_name: args.task.clone().or_else(|| args.device_name.clone()),
         token_ttl: None,
-        key,
+        endpoint: key,
     })
 }
 

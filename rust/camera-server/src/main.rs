@@ -697,15 +697,16 @@ impl MyApp {
         let activity_shutdown = shutdown.clone();
 
         let handle = tokio::spawn(async move {
-            let key = match camera_core::load_or_generate_key(std::path::Path::new(&key_path)) {
-                Ok(key) => key,
-                Err(e) => {
-                    let mut s = shared.lock().unwrap();
-                    s.status = format!("key error: {e:#}");
-                    s.stopped = Some(s.status.clone());
-                    return;
-                }
-            };
+            let endpoint =
+                match camera_core::load_or_generate_endpoint(std::path::Path::new(&key_path)) {
+                    Ok(endpoint) => endpoint,
+                    Err(e) => {
+                        let mut s = shared.lock().unwrap();
+                        s.status = format!("key error: {e:#}");
+                        s.stopped = Some(s.status.clone());
+                        return;
+                    }
+                };
             let cfg = P2pConfig {
                 narrowing: Default::default(),
                 identity_url,
@@ -715,7 +716,7 @@ impl MyApp {
                 protocol,
                 device_name: Some("camera-server".to_string()),
                 token_ttl: None,
-                key,
+                endpoint,
             };
             // Automatic, since the proxy has already checked that a grant
             // authorizes the peer and this is what removes the operator from

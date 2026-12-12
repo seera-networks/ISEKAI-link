@@ -206,7 +206,7 @@ pub async fn serve(
     // and the client dials without validating it.
     let cert_key = endpoint_cert::load_or_generate_cert_key(cert_key_path)?;
     let proxy = proxy_client(&cfg, &endpoint_token)?;
-    let cert = endpoint_cert::issue(&proxy, &cfg.key, &cert_key).await?;
+    let cert = endpoint_cert::issue(&proxy, &cfg.endpoint, &cert_key).await?;
     if cert.is_none() {
         tracing::warn!("proxy issues no relay certificate; using a development one");
     }

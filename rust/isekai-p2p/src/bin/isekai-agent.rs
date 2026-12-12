@@ -16,7 +16,7 @@ use argh::FromArgs;
 use isekai_p2p::config::{issue_endpoint_token, P2pConfig};
 use isekai_p2p::initiator::InitiatorSession;
 use isekai_p2p::Credential;
-use isekai_p2p_core::endpoint::EndpointKey;
+use isekai_p2p_core::endpoint::EndpointIdentity;
 use isekai_p2p_core::proxy::{Candidate, CandidateType, ControlPlaneTransport, ProxyClient};
 use isekai_p2p_core::transport::{shutdown_msquic, MasqueH3Transport};
 
@@ -338,9 +338,14 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
 }
 
 fn keygen(a: Keygen) -> anyhow::Result<()> {
-    let key = EndpointKey::generate();
-    let pem = key.to_pkcs8_pem()?;
+    let key = EndpointIdentity::generate();
+    let pem = key.key().to_pkcs8_pem()?;
     write_private(&a.out, &pem)?;
+    // Beside the key, where `load_endpoint` reads it back.
+    write_private(
+        &isekai_p2p::endpoint_id_path(&a.out),
+        &format!("{}\n", key.endpoint_id()),
+    )?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -362,7 +367,7 @@ async fn token(a: Token) -> anyhow::Result<()> {
         protocol: String::new(),
         device_name: a.device_name,
         token_ttl: a.ttl,
-        key: load_key(&a.key)?,
+        endpoint: isekai_p2p::load_endpoint(&a.key)?,
         narrowing: Default::default(),
     };
     let token = issue_endpoint_token(&cfg).await?;
@@ -403,7 +408,7 @@ async fn connect(a: Connect) -> anyhow::Result<()> {
         protocol: a.protocol,
         device_name: None,
         token_ttl: None,
-        key: load_key(&a.key)?,
+        endpoint: isekai_p2p::load_endpoint(&a.key)?,
         narrowing: Default::default(),
     };
     let candidates = parse_candidates(&a.candidate)?;
@@ -432,7 +437,7 @@ async fn connect(a: Connect) -> anyhow::Result<()> {
 }
 
 async fn run_bind(a: Bind) -> anyhow::Result<()> {
-    let key = load_key(&a.key)?;
+    let key = isekai_p2p::load_endpoint(&a.key)?;
     let mut session = isekai_p2p_core::bind::open_bind_session(
         a.relay_url.as_deref().unwrap_or(&a.proxy_url),
         &a.token,
@@ -467,18 +472,12 @@ async fn run_bind(a: Bind) -> anyhow::Result<()> {
 
 fn proxy_client(
     proxy_url: &str,
-    key: &PathBuf,
+    key: &std::path::Path,
     token: &str,
 ) -> anyhow::Result<ProxyClient<impl ControlPlaneTransport>> {
-    let key = load_key(key)?;
+    let key = isekai_p2p::load_endpoint(key)?;
     let transport = MasqueH3Transport::connect(proxy_url)?;
     Ok(ProxyClient::new(transport, key, token))
-}
-
-fn load_key(path: &PathBuf) -> anyhow::Result<EndpointKey> {
-    let pem = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read Endpoint key at {}", path.display()))?;
-    EndpointKey::from_pkcs8_pem(&pem).map_err(anyhow::Error::from)
 }
 
 fn write_private(path: &PathBuf, contents: &str) -> anyhow::Result<()> {

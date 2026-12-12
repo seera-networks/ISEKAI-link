@@ -14,7 +14,7 @@ use axum::http::HeaderMap;
 use axum::response::Json;
 use axum::routing::post;
 use axum::Router;
-use isekai_p2p::agent::EndpointKey;
+use isekai_p2p::agent::EndpointIdentity;
 use isekai_p2p::config::{issue_endpoint_token, P2pConfig};
 use isekai_p2p::Credential;
 use serde_json::{json, Value};
@@ -63,7 +63,7 @@ fn config(identity_url: String, register: bool) -> P2pConfig {
         protocol: "isekai-camera-v1".into(),
         device_name: Some("test-device".into()),
         token_ttl: Some(900),
-        key: EndpointKey::generate(),
+        endpoint: EndpointIdentity::generate(),
         narrowing: Default::default(),
     }
 }
