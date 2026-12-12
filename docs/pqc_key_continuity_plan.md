@@ -445,8 +445,8 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
 
 **P4a で入れたもの**:
 
-- `isekai_p2p_core::seal` — §5.4 の封印と開封。`KdfParams::calibrate` は 64 MiB に固定して
-  パスを増やし、約 1 秒に合わせる。開くときは KDF のコストに上下限を設ける（19 MiB〜1 GiB、
+- `isekai_p2p_core::seal` — §5.4 の封印と開封。`KdfParams::calibrate` は 64 MiB に固定し、
+  1 パスを 1 回だけ測ってパス数を比例で決め、約 1 秒に合わせる。開くときは KDF のコストに上下限を設ける（19 MiB〜1 GiB、
   1〜64 パス）。関連データは `key_log::seal_associated_data` をそのまま使う。
   新しい依存は `argon2`（0.5、`alloc` のみ）と `zeroize`。`chacha20poly1305` は既に木にあった。
 - `serde_json` の `raw_value` は、§5.5 の案（ワークスペースの `serde_json`）ではなく
@@ -456,13 +456,18 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
   `IdentityClient::rotate_challenge` / `rotate`（§8.12.1 / §8.12.2、§4.4.3 の宣言を両方の鍵で
   署名）。どちらも言明を `RawValue` のまま本文に埋め込む。
 - `isekai_p2p::config::hand_identity_statement` — 鍵を替えない差し替えとして seq 1 を
-  Identity へ渡す。認証はトークンの更新と同じ（Auth0、または Enrollment Key）。
+  Identity へ渡す。認証はトークンの更新と同じ（Auth0、または Enrollment Key）。応答の
+  トークンを作るときに Identity が Gateway のリースを更新するので、**発行と同じ絞り
+  （`requested_gateways` など）と TTL を送る**。送らないと全 Gateway へ広がる。
 - `isekai_p2p::key_continuity::KeyContinuity` — 鍵の隣に `<key>.key-log.json`（言明の生の
   バイト列と、運び手ごとの受領済みの頭）と `<key>.next-key.json`（封印した次の鍵）を置く。
   `status`（未発行／発行済みと未受領の運び手）、`issue_first`（起点の鍵でなければ拒否。
-  封印した鍵 → 言明の順で保存し、保存前に initiator と同じ規則で検証）、`hand_to_proxy` →
-  `hand_to_identity`（受領済みなら送らない。`409 key-log-conflict` は `Handed::Fork` で記録
-  しない）、`check_next_key`（パスワードの確認）、`export_next_key`。
+  封印した鍵 → 言明の順で保存し、保存前に initiator と同じ規則で検証。**どちらのファイルも
+  排他的に作り、置き換えない** — 履歴が無く封印した鍵だけがあるときは、公開済みの seq 1 を
+  続けられる唯一の鍵かもしれないので拒否して人に判断させる。同時に発行する別プロセスとも
+  混ざらない）、`hand_to_proxy` →
+  `hand_to_identity`（受領済みなら送らない。`409 key-log-conflict` は `Handed::Fork`、運び手の頭が
+  手元より先なら `Handed::Ahead`（誰かが次の鍵で回転した）で、どちらも受領済みにしない）、`check_next_key`（パスワードの確認）、`export_next_key`。
 - `write_secret` / `create_secret` は `rename` の後に親ディレクトリを fsync する（Unix、
   失敗は debug ログのみ）。
 

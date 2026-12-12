@@ -112,20 +112,22 @@ impl KdfParams {
     /// A cost that takes about `target` on this device.
     ///
     /// Memory stays at [`Self::START`] (memory is what makes the attack
-    /// expensive on other hardware too) and passes are added until one
-    /// derivation takes at least `target`, then the last measured cost is
-    /// kept. The time is the device's; the plan asks for about a second.
+    /// expensive on other hardware too), and the passes are scaled from **one
+    /// timed pass**: a pass costs about the same each time, so `target / one
+    /// pass` is the count. Trying 1, 2, 3, … passes in turn would spend the
+    /// sum of them -- several seconds to reach one -- before anybody is asked
+    /// for a password. The time is the device's; the plan asks for about a
+    /// second.
     pub fn calibrate(target: Duration) -> Self {
-        let mut params = Self::START;
-        loop {
-            let started = Instant::now();
-            // A throwaway derivation: only its duration is wanted.
-            let _ = derive(b"calibration", &[0u8; 16], params);
-            if started.elapsed() >= target || params.t >= MAX_T {
-                return params;
-            }
-            params.t += 1;
-        }
+        let started = Instant::now();
+        // A throwaway derivation: only its duration is wanted.
+        let _ = derive(b"calibration", &[0u8; 16], Self::START);
+        let one = started.elapsed().max(Duration::from_millis(1));
+        let t = target
+            .as_nanos()
+            .div_ceil(one.as_nanos())
+            .clamp(1, MAX_T as u128) as u32;
+        Self { t, ..Self::START }
     }
 
     fn check(self) -> Result<Params, SealError> {
@@ -177,11 +179,21 @@ pub struct Kdf {
 }
 
 /// The plaintext: the key, naming its algorithm.
+///
+/// **Wiped when dropped**: `pkcs8` is the private key, as text.
 #[derive(Serialize, Deserialize)]
 struct Plaintext {
     alg: String,
     #[serde(default)]
     pkcs8: Option<String>,
+}
+
+impl Drop for Plaintext {
+    fn drop(&mut self) {
+        if let Some(pkcs8) = &mut self.pkcs8 {
+            zeroize::Zeroize::zeroize(pkcs8);
+        }
+    }
 }
 
 fn derive(
@@ -219,13 +231,15 @@ pub fn seal(
             let der = key
                 .to_pkcs8_der()
                 .map_err(|e| SealError::Seal(e.to_string()))?;
-            Zeroizing::new(
-                serde_json::to_vec(&Plaintext {
-                    alg: KeyAlg::Es256.as_str().to_owned(),
-                    pkcs8: Some(URL_SAFE_NO_PAD.encode(der.as_slice())),
-                })
-                .expect("the plaintext serializes"),
-            )
+            let plain = Plaintext {
+                alg: KeyAlg::Es256.as_str().to_owned(),
+                pkcs8: Some(URL_SAFE_NO_PAD.encode(der.as_slice())),
+            };
+            // Room for the whole of it up front, so that growing the buffer
+            // leaves no copy of the key behind in memory that is not wiped.
+            let mut bytes = Zeroizing::new(Vec::with_capacity(512));
+            serde_json::to_writer(&mut *bytes, &plain).expect("the plaintext serializes");
+            bytes
         }
     };
     let mut salt = [0u8; 16];
@@ -323,9 +337,9 @@ impl SealedKey {
         );
         let plain: Plaintext = serde_json::from_slice(&plaintext)
             .map_err(|e| SealError::Unreadable(format!("the opened key: {e}")))?;
-        match (plain.alg.as_str(), plain.pkcs8) {
+        match (plain.alg.as_str(), plain.pkcs8.as_deref()) {
             ("ES256", Some(pkcs8)) => {
-                let der = Zeroizing::new(b64("the opened key", &pkcs8)?);
+                let der = Zeroizing::new(b64("the opened key", pkcs8)?);
                 EndpointKey::from_pkcs8_der(&der)
                     .map_err(|e| SealError::Unreadable(format!("the opened key: {e}")))
             }
@@ -437,6 +451,22 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// One timed pass, scaled: never zero passes, never past the bound.
+    #[test]
+    fn calibration_scales_one_pass() {
+        let quick = KdfParams::calibrate(Duration::ZERO);
+        assert_eq!(
+            quick,
+            KdfParams {
+                t: 1,
+                ..KdfParams::START
+            }
+        );
+        let slow = KdfParams::calibrate(Duration::from_secs(3600));
+        assert_eq!(slow.t, MAX_T);
+        assert_eq!(slow.m_kib, KdfParams::START.m_kib);
     }
 
     #[test]

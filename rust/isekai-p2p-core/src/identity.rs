@@ -339,9 +339,10 @@ struct RotateBody<'a> {
     rotation_statement: &'a RawValue,
     #[serde(skip_serializing_if = "Option::is_none")]
     ttl: Option<i64>,
-    /// The enrolment credential, when that is what authorizes this.
+    /// The enrolment credential, when that is what authorizes this, and the
+    /// narrowing.
     #[serde(flatten)]
-    auth: Value,
+    extra: Value,
 }
 
 /// The declaration a key rotation signs, with the old key and the new key
@@ -1798,8 +1799,16 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     /// as a resend (`stored: false`) rather than a fork (`409
     /// key-log-conflict`).
     ///
+    /// **`narrowing` is the one the Endpoint's tokens are issued with, and is
+    /// not optional in practice.** The answer carries a new Endpoint Token,
+    /// and minting it renews the Endpoint's Gateway leases the way an issue
+    /// does: without `requested_gateways` that is every Gateway offering the
+    /// class -- the widening [`Self::refresh_token`] re-sends the selector to
+    /// avoid. It happens even when the token is not wanted.
+    ///
     /// **Persist `new` before calling.** If the answer is lost, the rotation
     /// may have happened; §8.12.5's key history says which.
+    #[allow(clippy::too_many_arguments)]
     pub async fn rotate(
         &self,
         auth: IdentityAuth<'_>,
@@ -1807,6 +1816,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         new: &EndpointKey,
         challenge: &Challenge,
         statement: &RawValue,
+        narrowing: &Narrowing,
         ttl: Option<i64>,
     ) -> Result<Rotated, IdentityError> {
         let endpoint_id = current.endpoint_id();
@@ -1818,8 +1828,9 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
             &new.jkt(),
             &timestamp,
         );
-        let mut credential = json!({});
-        auth.apply_to_body(&mut credential);
+        let mut extra = json!({});
+        auth.apply_to_body(&mut extra);
+        narrowing.apply_to(&mut extra);
         let body = RotateBody {
             challenge_id: &challenge.challenge_id,
             timestamp: &timestamp,
@@ -1827,7 +1838,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
             new_key_signature: new.sign_b64url(declaration.as_bytes()),
             rotation_statement: statement,
             ttl,
-            auth: credential,
+            extra,
         };
         let bytes = serde_json::to_vec(&body).expect("json body serializes");
         let path = format!("/v1/endpoints/{endpoint_id}/keys/rotate");
@@ -2092,6 +2103,10 @@ mod tests {
                 current.key(),
                 &challenge,
                 &raw,
+                &Narrowing {
+                    gateways: Some(vec!["gw-a".into()]),
+                    ..Narrowing::default()
+                },
                 None,
             )
             .await
@@ -2119,6 +2134,9 @@ mod tests {
                 .any(|(n, v)| n == "authorization" && v == "Bearer at")
         );
         let body: Value = serde_json::from_slice(body).unwrap();
+        // The lease selector goes with it, or minting the answer's token
+        // renews the leases at every Gateway.
+        assert_eq!(body["requested_gateways"], json!(["gw-a"]));
         let jkt = current.key().jkt();
         let declaration = rotation_declaration(
             "nonce",

@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::config::P2pConfig;
-use crate::secret::write_secret;
+use crate::secret::{create_secret, write_secret};
 
 /// Who an Endpoint's history is handed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -101,6 +101,14 @@ pub enum Handed {
     /// **The carrier does not take histories yet** (no such route). Kept,
     /// and sent again next time.
     NotYet,
+    /// **The carrier holds this history past the head kept here**, up to
+    /// `seq`. Not recorded as delivered: whoever signed beyond this device's
+    /// head held the sealed next key and its password, and if that was not
+    /// the owner, this Endpoint has been taken over. A person has to look.
+    Ahead {
+        /// The head the carrier holds.
+        seq: u64,
+    },
     /// **The carrier holds a different statement for a step of this
     /// history: a fork.** Whoever wrote it holds a key with authority over
     /// this Endpoint -- the origin key, before seq 1 was out -- and every
@@ -130,6 +138,21 @@ pub enum ContinuityError {
     NotTheOrigin {
         /// The Endpoint.
         endpoint_id: String,
+    },
+    /// A sealed next key is kept but no history is: seq 1 may have been
+    /// issued and its history lost, and then this file is the only key that
+    /// can continue it. Never replaced on its own.
+    #[error(
+        "a sealed next key is already at {}, with no key history beside it. If this \
+         Endpoint's seq 1 was ever handed to the proxy or Identity, that file is the only \
+         key that can continue it: keep it, and restore the history. If it never was \
+         (an earlier attempt stopped before it was sent), move the file aside and issue \
+         again",
+        path.display()
+    )]
+    NextKeyWithoutHistory {
+        /// The sealed key.
+        path: PathBuf,
     },
     /// The history has not been issued, so there is nothing to export.
     #[error("this Endpoint's key history is not issued yet")]
@@ -195,6 +218,13 @@ impl Read {
 }
 
 /// Serializes the read-modify-write of one history within this process.
+///
+/// **Between processes, nothing that matters rests on it.** Issuing creates
+/// both files exclusively, so a second process issuing at the same moment
+/// fails instead of mixing its key with the other's statement. What two
+/// processes can still race on is the record of which carrier has the head,
+/// and losing one of those costs a resend, which every carrier takes as a
+/// success.
 static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One Endpoint's history, kept beside its key.
@@ -272,16 +302,34 @@ impl KeyContinuity {
             });
         }
         let origin = endpoint.key();
+        // Said before the password is spent on anything.
+        if self.next.exists() {
+            return Err(ContinuityError::NextKeyWithoutHistory {
+                path: self.next.clone(),
+            });
+        }
 
         // The sealed key first: a statement committing to a key that is not
         // kept anywhere can never be followed.
+        //
+        // **Created, never replaced.** A sealed key with no history beside it
+        // may be the only key that can continue a seq 1 already published --
+        // the history lost, or restored from an older backup -- and another
+        // process issuing at the same moment must not have its key swapped
+        // underneath its statement. The in-process lock does not reach
+        // either; an exclusive create does.
         let next = EndpointKey::generate();
         let sealed = seal::seal(&next, id, 1, password, params)?;
-        write_secret(
+        let created = create_secret(
             &self.next,
             &serde_json::to_vec_pretty(&sealed).expect("a sealed key serializes"),
         )
         .map_err(ContinuityError::Write)?;
+        if !created {
+            return Err(ContinuityError::NextKeyWithoutHistory {
+                path: self.next.clone(),
+            });
+        }
 
         let thumbprint = jwk_thumbprint(&next.public_jwk()).expect("a generated key has one");
         let statement = Statement::sign(id, 1, &origin.jkt(), Some(origin), origin, &thumbprint);
@@ -293,11 +341,24 @@ impl KeyContinuity {
             serde_json::to_string(&statement).expect("a statement serializes"),
         )
         .expect("a serialized statement is JSON");
-        self.write(&Stored {
+        let stored = Stored {
             endpoint_id: id.to_owned(),
             statements: vec![raw],
             delivered: Delivered::default(),
-        })?;
+        };
+        // Created too: whoever made the sealed key above is the only one
+        // that gets here, so a history already there is not this run's.
+        let created = create_secret(
+            &self.log,
+            &serde_json::to_vec_pretty(&stored).expect("a key history serializes"),
+        )
+        .map_err(ContinuityError::Write)?;
+        if !created {
+            return Err(ContinuityError::Unreadable {
+                path: self.log.clone(),
+                why: "a key history appeared while seq 1 was being issued".into(),
+            });
+        }
         self.status(id)
     }
 
@@ -440,6 +501,13 @@ impl KeyContinuity {
                 return Ok(Handed::Failed(format!(
                     "{carrier} answered with seq {seq}, behind the head at seq {head}"
                 )));
+            }
+            // **Somebody else moved this history on.** The carrier ignored
+            // what it already held and kept its longer history; the key this
+            // device holds is no longer the head, and whoever signed past it
+            // held the sealed next key and its password.
+            if seq > head {
+                return Ok(Handed::Ahead { seq });
             }
             // Read again under the lock: the other carrier may have been
             // recorded meanwhile.
@@ -658,6 +726,47 @@ mod tests {
         let stored: Stored =
             serde_json::from_slice(&std::fs::read(kept.log_path()).unwrap()).unwrap();
         assert_eq!(stored.statements[0].get(), bytes);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sealed key with no history beside it is never replaced: it may be
+    /// all that can continue a published seq 1.
+    #[test]
+    fn a_lone_sealed_key_is_not_replaced() {
+        let (dir, kept) = scratch("lone");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        let sealed = std::fs::read(kept.next_key_path()).unwrap();
+        std::fs::remove_file(kept.log_path()).unwrap();
+        assert_eq!(kept.status(id).unwrap(), Status::Unissued);
+        assert!(matches!(
+            kept.issue_first(&endpoint, b"pw", CHEAP),
+            Err(ContinuityError::NextKeyWithoutHistory { .. })
+        ));
+        assert_eq!(std::fs::read(kept.next_key_path()).unwrap(), sealed);
+        assert!(!kept.log_path().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A carrier holding more than this device does is not a delivery.
+    #[tokio::test]
+    async fn a_carrier_ahead_of_the_head_is_not_a_delivery() {
+        let (dir, kept) = scratch("ahead");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        let got = kept
+            .hand(id, Carrier::Proxy, |_| async {
+                Handed::Accepted { seq: 2 }
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, Handed::Ahead { seq: 2 });
+        assert!(matches!(
+            kept.status(id).unwrap(),
+            Status::Issued { waiting_for, .. } if waiting_for.contains(&Carrier::Proxy)
+        ));
         let _ = std::fs::remove_dir_all(dir);
     }
 

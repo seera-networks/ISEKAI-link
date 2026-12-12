@@ -873,7 +873,10 @@ async fn keep_key_with_statement<T: ControlPlaneTransport>(
             cfg.endpoint.key(),
             &challenge,
             statement,
-            None,
+            // **The same narrowing and lifetime as every issue**: the answer
+            // carries a token, and minting it renews the Gateway leases.
+            &cfg.narrowing,
+            cfg.token_ttl,
         )
         .await?;
     Ok(rotated.key_log)
