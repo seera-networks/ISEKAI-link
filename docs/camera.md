@@ -316,7 +316,10 @@ is signed with, and it is not stored anywhere. **Lose it and the history cannot
 be continued, and the viewers have to pair again.** *Check password* confirms
 you still have it; *Export* copies the sealed key, which opens only with the
 password, to a new file for keeping off the camera. The history is handed to the proxy and to
-Identity, and sent again each time the camera opens until both hold it.
+Identity, and sent again each time the camera opens until both hold it --
+except to a carrier that refuses it for good (Identity, for an ephemeral
+Endpoint), which the window shows and which is not sent it again unless you
+press *Send again*.
 
 The viewer also keeps `camera-peers.json` in the per-user configuration directory, beside
 the privacy consent: the cameras it paired with, how far each camera's key has

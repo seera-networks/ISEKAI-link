@@ -97,6 +97,9 @@ pub enum Status {
         /// The carriers that have not yet acknowledged the head. Until they
         /// have, an initiator reading from them pins nothing new.
         waiting_for: Vec<Carrier>,
+        /// The carriers that refused the head for good ([`Handed::Refused`]),
+        /// and are not sent it again.
+        refused_by: Vec<Carrier>,
     },
 }
 
@@ -107,19 +110,47 @@ impl std::fmt::Display for Status {
                 "not issued: whoever holds this Endpoint's original key can still write its \
                  key history",
             ),
-            Status::Issued { seq, waiting_for } if waiting_for.is_empty() => {
+            Status::Issued {
+                seq,
+                waiting_for,
+                refused_by,
+            } if waiting_for.is_empty() && refused_by.is_empty() => {
                 write!(
                     f,
                     "issued, head at seq {seq}, held by the proxy and Identity"
                 )
             }
-            Status::Issued { seq, waiting_for } => {
-                let names: Vec<String> = waiting_for.iter().map(ToString::to_string).collect();
-                write!(
-                    f,
-                    "issued, head at seq {seq}, not yet held by {}",
-                    names.join(" or ")
-                )
+            Status::Issued {
+                seq,
+                waiting_for,
+                refused_by,
+            } => {
+                let names = |carriers: &[Carrier], or: &str| {
+                    carriers
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(or)
+                };
+                let held: Vec<Carrier> = Carrier::ALL
+                    .into_iter()
+                    .filter(|c| !waiting_for.contains(c) && !refused_by.contains(c))
+                    .collect();
+                write!(f, "issued, head at seq {seq}")?;
+                if !held.is_empty() {
+                    write!(f, ", held by {}", names(&held, " and "))?;
+                }
+                if !waiting_for.is_empty() {
+                    write!(f, ", not yet held by {}", names(waiting_for, " or "))?;
+                }
+                if !refused_by.is_empty() {
+                    write!(
+                        f,
+                        ", refused for good by {} (not sent again)",
+                        names(refused_by, " and ")
+                    )?;
+                }
+                Ok(())
             }
         }
     }
@@ -152,6 +183,14 @@ pub enum Handed {
     /// initiator that sees both refuses to connect. Not something to retry
     /// past: the way out is a new Endpoint ID, which means pairing again.
     Fork(String),
+    /// **The carrier will not take this Endpoint's history at all**, for a
+    /// reason that waiting does not change: Identity does not rotate an
+    /// `ephemeral` Endpoint (`403 key-rotation-not-allowed`, Identity spec
+    /// §4.4.8), and seq 1 reaches it only as a rotation. Recorded against the
+    /// head, so that starting again does not send it again; the other carrier
+    /// still serves it. [`KeyContinuity::hand_again`] sends it anyway, for
+    /// when the cause was something a person has since fixed.
+    Refused(String),
     /// Anything else -- unreachable, refused for a reason that may pass.
     /// Kept, and sent again next time.
     Failed(String),
@@ -185,9 +224,25 @@ impl std::fmt::Display for Handed {
                  key with authority over this Endpoint. Initiators that see both will refuse \
                  it -- pair again under a new ID"
             ),
+            Handed::Refused(why) => write!(
+                f,
+                "will not take this Endpoint's key history ({why}); not sent again. The other \
+                 carrier still serves it"
+            ),
             Handed::Failed(why) => write!(f, "failed ({why}); kept, and sent again next start"),
         }
     }
+}
+
+/// Refuse a password shorter than [`MIN_PASSWORD_CHARS`].
+///
+/// [`KeyContinuity::issue_first`] does this too; it is here so that a caller
+/// can say so before spending a second on [`KdfParams::calibrate`].
+pub fn check_password(password: &[u8]) -> Result<(), ContinuityError> {
+    if String::from_utf8_lossy(password).chars().count() < MIN_PASSWORD_CHARS {
+        return Err(ContinuityError::WeakPassword);
+    }
+    Ok(())
 }
 
 /// What reading, issuing or exporting the history failed on.
@@ -264,9 +319,13 @@ struct Stored {
     statements: Vec<Box<RawValue>>,
     #[serde(default)]
     delivered: Delivered,
+    /// The head each carrier refused for good ([`Handed::Refused`]); 0 for
+    /// none.
+    #[serde(default)]
+    refused: Delivered,
 }
 
-/// The head each carrier has acknowledged.
+/// A head per carrier: the one it acknowledged, or the one it refused.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 struct Delivered {
     #[serde(default)]
@@ -346,12 +405,22 @@ impl KeyContinuity {
             Some(read) => {
                 let head = read.head();
                 let mut delivered = read.stored.delivered;
+                let mut refused = read.stored.refused;
+                let (mut waiting_for, mut refused_by) = (Vec::new(), Vec::new());
+                for carrier in Carrier::ALL {
+                    if *delivered.of(carrier) >= head {
+                        continue;
+                    }
+                    if *refused.of(carrier) >= head {
+                        refused_by.push(carrier);
+                    } else {
+                        waiting_for.push(carrier);
+                    }
+                }
                 Status::Issued {
                     seq: head,
-                    waiting_for: Carrier::ALL
-                        .into_iter()
-                        .filter(|c| *delivered.of(*c) < head)
-                        .collect(),
+                    waiting_for,
+                    refused_by,
                 }
             }
         })
@@ -371,9 +440,7 @@ impl KeyContinuity {
         params: KdfParams,
     ) -> Result<Status, ContinuityError> {
         let id = endpoint.endpoint_id();
-        if String::from_utf8_lossy(password).chars().count() < MIN_PASSWORD_CHARS {
-            return Err(ContinuityError::WeakPassword);
-        }
+        check_password(password)?;
         let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(read) = self.read(id)? {
             return Err(ContinuityError::AlreadyIssued { seq: read.head() });
@@ -427,6 +494,7 @@ impl KeyContinuity {
             endpoint_id: id.to_owned(),
             statements: vec![raw],
             delivered: Delivered::default(),
+            refused: Delivered::default(),
         };
         // Created too: whoever made the sealed key above is the only one
         // that gets here, so a history already there is not this run's.
@@ -531,7 +599,8 @@ impl KeyContinuity {
     }
 
     /// Hand the history to every carrier that does not hold the head yet:
-    /// the Proxy, then Identity.
+    /// the Proxy, then Identity. A carrier that refused the head for good
+    /// ([`Handed::Refused`]) is not sent it again.
     ///
     /// For an Endpoint starting up, and right after [`Self::issue_first`].
     /// Takes an Endpoint Token of its own for the Proxy. A carrier that cannot
@@ -541,13 +610,43 @@ impl KeyContinuity {
         &self,
         cfg: &P2pConfig,
     ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
-        let id = cfg.endpoint.endpoint_id();
-        let waiting = match self.status(id)? {
+        let waiting = match self.status(cfg.endpoint.endpoint_id())? {
             Status::Unissued => return Ok(Vec::new()),
             Status::Issued { waiting_for, .. } => waiting_for,
         };
+        self.hand_to(cfg, waiting).await
+    }
+
+    /// [`Self::hand_to_carriers`], and to the carriers that refused the head
+    /// for good too: for a person who has fixed what the refusal was about,
+    /// or wants to see that it still stands. A refusal again is recorded
+    /// again; a yes is recorded as delivered.
+    pub async fn hand_again(
+        &self,
+        cfg: &P2pConfig,
+    ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
+        let carriers = match self.status(cfg.endpoint.endpoint_id())? {
+            Status::Unissued => return Ok(Vec::new()),
+            Status::Issued {
+                waiting_for,
+                refused_by,
+                ..
+            } => Carrier::ALL
+                .into_iter()
+                .filter(|c| waiting_for.contains(c) || refused_by.contains(c))
+                .collect(),
+        };
+        self.hand_to(cfg, carriers).await
+    }
+
+    async fn hand_to(
+        &self,
+        cfg: &P2pConfig,
+        carriers: Vec<Carrier>,
+    ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
+        let id = cfg.endpoint.endpoint_id();
         let mut handed = Vec::new();
-        for carrier in waiting {
+        for carrier in carriers {
             let outcome = match carrier {
                 Carrier::Proxy => match crate::config::issue_endpoint_token(cfg).await {
                     Err(e) => Handed::Failed(format!("no endpoint token: {e}")),
@@ -593,7 +692,7 @@ impl KeyContinuity {
     }
 
     /// Send what is kept to `carrier` unless it already has the head, and
-    /// record it when it says yes.
+    /// record it when it says yes -- or when it refuses for good.
     async fn hand<F, Fut>(
         &self,
         endpoint_id: &str,
@@ -620,6 +719,14 @@ impl KeyContinuity {
             .map(|(raw, statement)| Kept { raw, statement })
             .collect();
         let handed = send(kept).await;
+        if let Handed::Refused(_) = handed {
+            let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut now) = self.read(endpoint_id)? {
+                let mark = now.stored.refused.of(carrier);
+                *mark = (*mark).max(head);
+                self.write(&now.stored)?;
+            }
+        }
         if let Handed::Accepted { seq } = handed {
             if seq < head {
                 return Ok(Handed::Failed(format!(
@@ -717,6 +824,13 @@ fn identity_refusal(error: &anyhow::Error) -> Handed {
     };
     match (identity.status(), identity.kind().as_deref()) {
         (Some(409), Some("key-log-conflict")) => Handed::Fork(identity.to_string()),
+        // Seen on the testbed for an `ephemeral` Endpoint (§4.4.8), which is
+        // never rotated and so never takes a statement. The same answer comes
+        // for a caller that is not the owner -- but a credential that issues
+        // this Endpoint's tokens is the owner's, and the key-count limit does
+        // not apply to a rotation that keeps the key. Either way, starting
+        // again does not change it.
+        (Some(403), Some("key-rotation-not-allowed")) => Handed::Refused(identity.to_string()),
         // An Identity from before §8.12.7: no such route. A `404` that names
         // the Endpoint is a different matter, and not one that waiting fixes.
         (Some(404), Some("endpoint-not-found")) => Handed::Failed(identity.to_string()),
@@ -770,7 +884,8 @@ mod tests {
             status,
             Status::Issued {
                 seq: 1,
-                waiting_for: vec![Carrier::Proxy, Carrier::Identity]
+                waiting_for: vec![Carrier::Proxy, Carrier::Identity],
+                refused_by: Vec::new(),
             }
         );
         let read = kept.read(id).unwrap().unwrap();
@@ -801,6 +916,12 @@ mod tests {
             kept.issue_first(&endpoint, "パスワード".as_bytes(), CHEAP),
             Err(ContinuityError::WeakPassword)
         ));
+        // The same floor, for a caller that says so before calibrating.
+        assert!(matches!(
+            check_password(b"eleven char"),
+            Err(ContinuityError::WeakPassword)
+        ));
+        check_password(b"twelve chars").unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -860,7 +981,8 @@ mod tests {
             kept.status(id).unwrap(),
             Status::Issued {
                 seq: 1,
-                waiting_for: vec![Carrier::Identity]
+                waiting_for: vec![Carrier::Identity],
+                refused_by: Vec::new(),
             }
         );
         // Rewriting the file kept the statement's bytes.
@@ -932,6 +1054,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// A carrier that refuses for good is recorded against the head and not
+    /// waited for again; the other carrier still is, and a later yes from
+    /// the refusing one still counts.
+    #[tokio::test]
+    async fn a_refusal_for_good_is_not_waited_for() {
+        let (dir, kept) = scratch("refused");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
+        let got = kept
+            .hand(id, Carrier::Identity, |_| async {
+                Handed::Refused("403".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, Handed::Refused("403".into()));
+        assert!(!got.needs_attention());
+        let status = kept.status(id).unwrap();
+        assert_eq!(
+            status,
+            Status::Issued {
+                seq: 1,
+                waiting_for: vec![Carrier::Proxy],
+                refused_by: vec![Carrier::Identity],
+            }
+        );
+        assert_eq!(
+            status.to_string(),
+            "issued, head at seq 1, not yet held by the proxy, refused for good by Identity \
+             (not sent again)"
+        );
+        kept.hand(id, Carrier::Proxy, |_| async {
+            Handed::Accepted { seq: 1 }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            kept.status(id).unwrap().to_string(),
+            "issued, head at seq 1, held by the proxy, refused for good by Identity \
+             (not sent again)"
+        );
+        // Sent directly, it still goes; a yes clears the refusal.
+        kept.hand(id, Carrier::Identity, |_| async {
+            Handed::Accepted { seq: 1 }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            kept.status(id).unwrap().to_string(),
+            "issued, head at seq 1, held by the proxy and Identity"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The exported file is the sealed key as kept, for the head.
     #[test]
     fn the_exported_next_key_is_the_sealed_one() {
@@ -997,6 +1173,10 @@ mod tests {
         assert!(matches!(
             identity_refusal(&api(400, "key-log-invalid")),
             Handed::Failed(_)
+        ));
+        assert!(matches!(
+            identity_refusal(&api(403, "key-rotation-not-allowed")),
+            Handed::Refused(_)
         ));
     }
 }

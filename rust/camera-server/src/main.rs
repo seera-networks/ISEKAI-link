@@ -369,6 +369,8 @@ struct KeyLogView {
     status: Option<String>,
     /// Whether it is unissued, which is what decides the controls offered.
     unissued: bool,
+    /// Whether a carrier refused it for good, which offers sending again.
+    refused: bool,
     /// What the last action said, one line per carrier or result.
     said: Vec<String>,
     /// Whether one of the history's actions is running.
@@ -408,6 +410,8 @@ async fn refresh_key_log(shared: Arc<Mutex<P2pShared>>, cfg: P2pConfig, key_path
     }
     let mut s = shared.lock().unwrap();
     s.key_log.unissued = matches!(status, Ok(Status::Unissued));
+    s.key_log.refused =
+        matches!(&status, Ok(Status::Issued { refused_by, .. }) if !refused_by.is_empty());
     s.key_log.status = Some(match status {
         Ok(status) => status.to_string(),
         Err(e) => format!("unreadable: {e}"),
@@ -1259,12 +1263,13 @@ impl MyApp {
     /// This Endpoint's key history: where it stands, issuing it, checking the
     /// password, and exporting the sealed next key.
     fn key_log_ui(&mut self, ui: &mut egui::Ui) {
-        let (cfg, status, unissued, said, busy) = {
+        let (cfg, status, unissued, refused, said, busy) = {
             let s = self.p2p_shared.lock().unwrap();
             (
                 s.cfg.clone(),
                 s.key_log.status.clone(),
                 s.key_log.unissued,
+                s.key_log.refused,
                 s.key_log.said.clone(),
                 s.key_log.busy,
             )
@@ -1310,6 +1315,14 @@ impl MyApp {
                 self.issue_key_log(cfg.clone(), &ctx);
             }
         } else if status.is_some() {
+            if refused
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Send again"))
+                    .on_hover_text("Hand the history to the carrier that refused it, once more")
+                    .clicked()
+            {
+                self.send_key_log_again(cfg.clone());
+            }
             password(
                 ui,
                 "Password:",
@@ -1359,6 +1372,11 @@ impl MyApp {
         let (password, again) = self.take_passwords(ctx);
         if *password != *again {
             self.key_log_said(vec!["The two passwords differ; nothing was issued.".into()]);
+            return;
+        }
+        // Before the second of sealing, not after it.
+        if let Err(e) = camera_core::key_continuity::check_password(password.as_bytes()) {
+            self.key_log_said(vec![e.to_string()]);
             return;
         }
         self.p2p_shared.lock().unwrap().key_log.busy = true;
@@ -1416,6 +1434,30 @@ impl MyApp {
             let mut s = shared.lock().unwrap();
             s.key_log.said = vec![line];
             s.key_log.busy = false;
+        });
+    }
+
+    fn send_key_log_again(&self, cfg: P2pConfig) {
+        use camera_core::key_continuity::KeyContinuity;
+
+        self.p2p_shared.lock().unwrap().key_log.busy = true;
+        let shared = Arc::clone(&self.p2p_shared);
+        let key_path = self.key_path.clone();
+        tokio::spawn(async move {
+            let kept = KeyContinuity::beside(std::path::Path::new(&key_path));
+            let said = match kept.hand_again(&cfg).await {
+                Ok(handed) => handed
+                    .into_iter()
+                    .map(|(carrier, handed)| format!("{carrier}: {handed}"))
+                    .collect(),
+                Err(e) => vec![e.to_string()],
+            };
+            {
+                let mut s = shared.lock().unwrap();
+                s.key_log.said = said;
+                s.key_log.busy = false;
+            }
+            refresh_key_log(shared, cfg, key_path).await;
         });
     }
 
