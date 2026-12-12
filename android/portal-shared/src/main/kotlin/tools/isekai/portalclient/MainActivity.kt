@@ -1010,11 +1010,21 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     runCatching { pairedFile.delete() }
                 }
                 statusIsError = false
+                // **Say that it just worked, and clear the code.** A
+                // launch already shows "Paired with <ID>" for the
+                // pairing it remembers, so writing those same words
+                // here changed nothing on screen: re-pairing with the
+                // same server looked like nothing happened, and the
+                // spent code stayed in the box as if it were still
+                // waiting (clean-install test, ISK-180). The code is
+                // single use, so there is nothing left to keep it for.
+                pairingCode = ""
                 // A standing grant now -- no listener id to show;
                 // the server's Endpoint ID is what a restart
                 // cannot invalidate.
-                status = "Paired with ${updated.expectedEndpoint}" +
-                    if (kept) "" else " (could not be saved -- this app will ask to pair again next launch)"
+                val next = if (isCompanionApp) " You can now tap Start sharing." else ""
+                status = "Paired just now with ${updated.expectedEndpoint}.$next" +
+                    if (kept) "" else " (Could not be saved -- this app will ask to pair again next launch.)"
             } catch (e: Exception) {
                 statusIsError = true
                 status = "Pair failed: ${signInMismatchHint(e) ?: e.message}"
