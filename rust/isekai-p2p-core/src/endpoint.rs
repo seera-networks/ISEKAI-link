@@ -109,6 +109,25 @@ impl EndpointKey {
             .map_err(|e| EndpointError::Key(e.to_string()))
     }
 
+    /// The private key as PKCS#8 DER, wiped from memory when dropped.
+    ///
+    /// For sealing ([`crate::seal`]), which keeps the key encrypted rather than
+    /// as a PEM file. The same rule as [`Self::to_pkcs8_pem`] applies to
+    /// anything this is written into.
+    pub fn to_pkcs8_der(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, EndpointError> {
+        self.signing
+            .to_pkcs8_der()
+            .map(|doc| zeroize::Zeroizing::new(doc.as_bytes().to_vec()))
+            .map_err(|e| EndpointError::Key(e.to_string()))
+    }
+
+    /// Load an Endpoint key from PKCS#8 DER.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, EndpointError> {
+        let signing =
+            SigningKey::from_pkcs8_der(der).map_err(|e| EndpointError::Key(e.to_string()))?;
+        Ok(Self { signing })
+    }
+
     /// The public key as a JWK — the value to publish as the token's `cnf.jwk`.
     ///
     /// **Written here rather than taken from `p256`**, which dropped its `jwk`

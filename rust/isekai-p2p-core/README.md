@@ -37,6 +37,7 @@ Always built:
 | `outcome` | **how an answer is read.** `Outcome` says what the caller can do; a `Reading` beside each route says how that route's statuses and problem kinds map onto it |
 | `certificate`, `attestation`, `hostname` | the per-Endpoint certificate: asking for one and reading it back, the signed statement about the key it is for (spec §8.6.5), and whether what came back belongs to the host that was dialled |
 | `key_log` | key continuity (spec §8.6.6): the byte strings — what a rotation statement signs, `next_digest`, the associated data a sealed next key is bound to, pinned by `tests/vectors/key_continuity_v1.json` — and an initiator's side of a peer's key history: `Statement`, `KeyHistory::apply` (verify from the root, detect a fork), `merge` |
+| `seal` | an Endpoint's next key sealed under a password (spec §8.6.6 "次の鍵の保管"): Argon2id, XChaCha20-Poly1305, the associated data `key_log` fixes; the file shows nothing of the key |
 | `mtu` | what a peer connection's MTU leaves for a datagram |
 
 Behind the `msquic` feature, which is **off by default** so the crate builds and

@@ -27,6 +27,8 @@ pub mod enrollment;
 /// The bookkeeping that creating grants on a schedule needs.
 pub mod grants;
 pub mod initiator;
+/// An Endpoint's own key history: issuing seq 1 and handing it to the carriers.
+pub mod key_continuity;
 pub mod listener;
 /// What the signed-in person is in this tenant (`GET /v1/me`).
 pub mod membership;

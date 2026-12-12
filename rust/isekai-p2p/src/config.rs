@@ -814,6 +814,74 @@ async fn enrollment_auth0(enrollment: &Enrollment) -> Result<Option<String>, Tok
     }
 }
 
+/// Hand Identity a rotation statement whose key is the current one (§8.12.7):
+/// the seq 1 that sets up the commitment without replacing the key.
+///
+/// Identity takes a statement only through its key-rotation route, so this is
+/// a rotation from the current key to itself -- a challenge (§8.12.1), then the
+/// rotation (§8.12.2) -- and Identity keeps the statement and changes nothing
+/// else. The Endpoint Token it answers with is bound to the same key, so it is
+/// not needed and is dropped.
+///
+/// **Authorized like a renewal**: the owner's Auth0 token, or for an
+/// unattended Endpoint its Enrollment Key. `statement` goes out as its bytes.
+pub async fn hand_identity_statement(
+    cfg: &P2pConfig,
+    statement: &serde_json::value::RawValue,
+) -> anyhow::Result<isekai_p2p_core::identity::StatementAccepted> {
+    if cfg.identity_http3 {
+        let transport = MasqueH3Transport::connect(&cfg.identity_url)?;
+        keep_key_with_statement(&IdentityClient::new(transport), cfg, statement).await
+    } else {
+        let transport = HttpsTransport::connect(&cfg.identity_url)?;
+        keep_key_with_statement(&IdentityClient::new(transport), cfg, statement).await
+    }
+}
+
+async fn keep_key_with_statement<T: ControlPlaneTransport>(
+    client: &IdentityClient<T>,
+    cfg: &P2pConfig,
+    statement: &serde_json::value::RawValue,
+) -> anyhow::Result<isekai_p2p_core::identity::StatementAccepted> {
+    // Owned here, so that the borrowed credential below outlives both calls.
+    let (auth0, assertion) = match &cfg.credential {
+        Credential::Auth0 { token, source, .. } => (
+            Some(match source {
+                Some(source) => source.auth0_token().await?,
+                None => token.clone(),
+            }),
+            None,
+        ),
+        Credential::Enrollment(enrollment) => (
+            enrollment_auth0(enrollment).await?,
+            enrollment_assertion(enrollment).await?,
+        ),
+    };
+    let auth = match &cfg.credential {
+        Credential::Auth0 { .. } => IdentityAuth::Auth0(auth0.as_deref().unwrap_or_default()),
+        Credential::Enrollment(enrollment) => {
+            identity_auth(enrollment, assertion.as_deref(), auth0.as_deref())
+        }
+    };
+    let challenge = client
+        .rotate_challenge(auth, cfg.endpoint.endpoint_id(), &cfg.endpoint.public_jwk())
+        .await?;
+    let rotated = client
+        .rotate(
+            auth,
+            &cfg.endpoint,
+            cfg.endpoint.key(),
+            &challenge,
+            statement,
+            // **The same narrowing and lifetime as every issue**: the answer
+            // carries a token, and minting it renews the Gateway leases.
+            &cfg.narrowing,
+            cfg.token_ttl,
+        )
+        .await?;
+    Ok(rotated.key_log)
+}
+
 /// How long before an Endpoint Token expires to replace it.
 ///
 /// A renewal is one Identity round-trip; a token that lapses stops every proxy

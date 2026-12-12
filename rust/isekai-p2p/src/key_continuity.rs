@@ -1,0 +1,850 @@
+//! An Endpoint's own key history: issuing it, keeping it, and handing it to
+//! the carriers (Proxy spec §8.6.6; `docs/pqc_key_continuity_plan.md` P4).
+//!
+//! The initiator side ([`crate::peer`], [`crate::peer_store`]) pins a peer to
+//! the head of that peer's history. This is the other side: the Endpoint that
+//! is pinned **writes** the history, and has to get it to whoever an
+//! initiator reads it from -- the Proxy (`POST /v1/peer/key-log`, served in
+//! `video_key_log`) and Identity (the statement rides on a key rotation,
+//! §8.12.2, and is served at `GET /v1/endpoints/{id}/key-log`).
+//!
+//! # What is kept, beside the key
+//!
+//! - `<key>.key-log.json`: the statements, **as the bytes they were signed
+//!   into**, and how far each carrier has acknowledged them. A carrier
+//!   compares what it receives with what it holds, so a resend has to be the
+//!   same bytes; signing again makes a second statement for the same step,
+//!   which is a fork, and a fork tells every initiator to re-pair.
+//! - `<key>.next-key.json`: the next key, sealed under a password that is not
+//!   kept anywhere ([`isekai_p2p_core::seal`]). The statement at the head
+//!   commits to it; it is what the next rotation is signed with.
+//!
+//! # The order
+//!
+//! **The sealed key is written before the statement, and the statement before
+//! anything is sent.** The other way round, a crash in between leaves a
+//! published commitment to a key that is nowhere. Once the statement is kept,
+//! it is sent as it is, to each carrier, until each has said yes.
+//!
+//! # Seq 1 only, for now
+//!
+//! Seq 1 keeps the key: the origin key signs a statement that names itself and
+//! commits to the next one, which is what closes the window the origin key
+//! alone leaves open (spec "seq 1 の弱さと、その塞ぎ方"). The rotation that
+//! changes the key (seq 2 onwards, P4c) builds on what is here.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+
+use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointIdentity, EndpointKey};
+use isekai_p2p_core::identity::IdentityError;
+use isekai_p2p_core::key_log::{KeyHistory, Statement};
+use isekai_p2p_core::proxy::{ControlPlaneTransport, ProxyClient, ProxyError};
+use isekai_p2p_core::seal::{self, KdfParams, SealError, SealedKey};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+
+use crate::config::P2pConfig;
+use crate::secret::{create_secret, write_secret};
+
+/// Who an Endpoint's history is handed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Carrier {
+    /// `POST /v1/peer/key-log`, served to initiators in `video_key_log`.
+    Proxy,
+    /// The key-rotation route, served at `GET /v1/endpoints/{id}/key-log`.
+    Identity,
+}
+
+impl Carrier {
+    /// Both, in the order they are handed to: the Proxy first, so that the
+    /// statement is being served before Identity hears of it.
+    pub const ALL: [Carrier; 2] = [Carrier::Proxy, Carrier::Identity];
+}
+
+impl std::fmt::Display for Carrier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Carrier::Proxy => "the proxy",
+            Carrier::Identity => "Identity",
+        })
+    }
+}
+
+/// Where an Endpoint's history stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    /// **No statement yet.** Whoever holds the origin key -- including, one
+    /// day, whoever recovers it from the public key -- can still write this
+    /// Endpoint's seq 1. Worth saying every time the Endpoint starts.
+    Unissued,
+    /// A history, with its head at `seq`.
+    Issued {
+        /// The head.
+        seq: u64,
+        /// The carriers that have not yet acknowledged the head. Until they
+        /// have, an initiator reading from them pins nothing new.
+        waiting_for: Vec<Carrier>,
+    },
+}
+
+/// What handing the history to a carrier came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Handed {
+    /// The carrier had already acknowledged the head; nothing was sent.
+    AlreadyThere,
+    /// The carrier holds the history up to `seq` now.
+    Accepted {
+        /// The head the carrier acknowledged.
+        seq: u64,
+    },
+    /// **The carrier does not take histories yet** (no such route). Kept,
+    /// and sent again next time.
+    NotYet,
+    /// **The carrier holds this history past the head kept here**, up to
+    /// `seq`. Not recorded as delivered: whoever signed beyond this device's
+    /// head held the sealed next key and its password, and if that was not
+    /// the owner, this Endpoint has been taken over. A person has to look.
+    Ahead {
+        /// The head the carrier holds.
+        seq: u64,
+    },
+    /// **The carrier holds a different statement for a step of this
+    /// history: a fork.** Whoever wrote it holds a key with authority over
+    /// this Endpoint -- the origin key, before seq 1 was out -- and every
+    /// initiator that sees both refuses to connect. Not something to retry
+    /// past: the way out is a new Endpoint ID, which means pairing again.
+    Fork(String),
+    /// Anything else -- unreachable, refused for a reason that may pass.
+    /// Kept, and sent again next time.
+    Failed(String),
+}
+
+/// What reading, issuing or exporting the history failed on.
+#[derive(Debug, thiserror::Error)]
+pub enum ContinuityError {
+    /// There is a history already; seq 1 is written once.
+    #[error("this Endpoint's key history is already issued (head at seq {seq})")]
+    AlreadyIssued {
+        /// The head.
+        seq: u64,
+    },
+    /// The key in use is not the one the Endpoint ID derives from, so it
+    /// cannot sign seq 1.
+    #[error(
+        "the key in use is not the one {endpoint_id} was made from, so it cannot start \
+         the key history; this Endpoint has to be paired again under a new ID"
+    )]
+    NotTheOrigin {
+        /// The Endpoint.
+        endpoint_id: String,
+    },
+    /// A sealed next key is kept but no history is: seq 1 may have been
+    /// issued and its history lost, and then this file is the only key that
+    /// can continue it. Never replaced on its own.
+    #[error(
+        "a sealed next key is already at {}, with no key history beside it. If this \
+         Endpoint's seq 1 was ever handed to the proxy or Identity, that file is the only \
+         key that can continue it: keep it, and restore the history. If it never was \
+         (an earlier attempt stopped before it was sent), move the file aside and issue \
+         again",
+        path.display()
+    )]
+    NextKeyWithoutHistory {
+        /// The sealed key.
+        path: PathBuf,
+    },
+    /// The history has not been issued, so there is nothing to export.
+    #[error("this Endpoint's key history is not issued yet")]
+    NotIssued,
+    /// A file is there but cannot be used.
+    #[error("{}: {why}", path.display())]
+    Unreadable {
+        /// The file.
+        path: PathBuf,
+        /// Why.
+        why: String,
+    },
+    /// Sealing or opening the next key failed.
+    #[error(transparent)]
+    Seal(#[from] SealError),
+    /// The sealed next key opened, but it is not the key the head commits
+    /// to.
+    #[error("the sealed next key is not the one the key history commits to")]
+    NextKeyMismatch,
+    /// Writing failed.
+    #[error("{0:#}")]
+    Write(anyhow::Error),
+}
+
+/// The history file, as written.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    endpoint_id: String,
+    /// **Raw**, so that what was signed is what is kept and sent.
+    statements: Vec<Box<RawValue>>,
+    #[serde(default)]
+    delivered: Delivered,
+}
+
+/// The head each carrier has acknowledged.
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+struct Delivered {
+    #[serde(default)]
+    proxy: u64,
+    #[serde(default)]
+    identity: u64,
+}
+
+impl Delivered {
+    fn of(&mut self, carrier: Carrier) -> &mut u64 {
+        match carrier {
+            Carrier::Proxy => &mut self.proxy,
+            Carrier::Identity => &mut self.identity,
+        }
+    }
+}
+
+/// A history, read and checked.
+struct Read {
+    stored: Stored,
+    statements: Vec<Statement>,
+}
+
+impl Read {
+    fn head(&self) -> u64 {
+        self.statements.last().map_or(0, |s| s.seq)
+    }
+}
+
+/// Serializes the read-modify-write of one history within this process.
+///
+/// **Between processes, nothing that matters rests on it.** Issuing creates
+/// both files exclusively, so a second process issuing at the same moment
+/// fails instead of mixing its key with the other's statement. What two
+/// processes can still race on is the record of which carrier has the head,
+/// and losing one of those costs a resend, which every carrier takes as a
+/// success.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One Endpoint's history, kept beside its key.
+#[derive(Debug, Clone)]
+pub struct KeyContinuity {
+    log: PathBuf,
+    next: PathBuf,
+}
+
+/// `<key>` with `suffix` added to its file name.
+fn beside(key_path: &Path, suffix: &str) -> PathBuf {
+    let mut name = key_path.file_name().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    key_path.with_file_name(name)
+}
+
+impl KeyContinuity {
+    /// The history kept beside the key at `key_path`.
+    pub fn beside(key_path: &Path) -> Self {
+        Self {
+            log: beside(key_path, ".key-log.json"),
+            next: beside(key_path, ".next-key.json"),
+        }
+    }
+
+    /// The history file.
+    pub fn log_path(&self) -> &Path {
+        &self.log
+    }
+
+    /// The sealed next key.
+    pub fn next_key_path(&self) -> &Path {
+        &self.next
+    }
+
+    /// Where the history stands.
+    pub fn status(&self, endpoint_id: &str) -> Result<Status, ContinuityError> {
+        Ok(match self.read(endpoint_id)? {
+            None => Status::Unissued,
+            Some(read) => {
+                let head = read.head();
+                let mut delivered = read.stored.delivered;
+                Status::Issued {
+                    seq: head,
+                    waiting_for: Carrier::ALL
+                        .into_iter()
+                        .filter(|c| *delivered.of(*c) < head)
+                        .collect(),
+                }
+            }
+        })
+    }
+
+    /// **Issue seq 1**: keep the key, and commit to a new next key sealed
+    /// under `password`.
+    ///
+    /// Nothing is sent; [`Self::hand_to_proxy`] and
+    /// [`Self::hand_to_identity`] do that, and can be called again until both
+    /// say yes. `params` is the cost of deriving the sealing key, normally
+    /// [`KdfParams::calibrate`]d on this device.
+    pub fn issue_first(
+        &self,
+        endpoint: &EndpointIdentity,
+        password: &[u8],
+        params: KdfParams,
+    ) -> Result<Status, ContinuityError> {
+        let id = endpoint.endpoint_id();
+        let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(read) = self.read(id)? {
+            return Err(ContinuityError::AlreadyIssued { seq: read.head() });
+        }
+        if !endpoint.is_first_key() {
+            return Err(ContinuityError::NotTheOrigin {
+                endpoint_id: id.to_owned(),
+            });
+        }
+        let origin = endpoint.key();
+        // Said before the password is spent on anything.
+        if self.next.exists() {
+            return Err(ContinuityError::NextKeyWithoutHistory {
+                path: self.next.clone(),
+            });
+        }
+
+        // The sealed key first: a statement committing to a key that is not
+        // kept anywhere can never be followed.
+        //
+        // **Created, never replaced.** A sealed key with no history beside it
+        // may be the only key that can continue a seq 1 already published --
+        // the history lost, or restored from an older backup -- and another
+        // process issuing at the same moment must not have its key swapped
+        // underneath its statement. The in-process lock does not reach
+        // either; an exclusive create does.
+        let next = EndpointKey::generate();
+        let sealed = seal::seal(&next, id, 1, password, params)?;
+        let created = create_secret(
+            &self.next,
+            &serde_json::to_vec_pretty(&sealed).expect("a sealed key serializes"),
+        )
+        .map_err(ContinuityError::Write)?;
+        if !created {
+            return Err(ContinuityError::NextKeyWithoutHistory {
+                path: self.next.clone(),
+            });
+        }
+
+        let thumbprint = jwk_thumbprint(&next.public_jwk()).expect("a generated key has one");
+        let statement = Statement::sign(id, 1, &origin.jkt(), Some(origin), origin, &thumbprint);
+        // Checked by the rules an initiator applies, before anything is kept.
+        KeyHistory::new(id)
+            .apply(std::slice::from_ref(&statement))
+            .map_err(|e| ContinuityError::Write(anyhow::anyhow!("the new statement: {e}")))?;
+        let raw = RawValue::from_string(
+            serde_json::to_string(&statement).expect("a statement serializes"),
+        )
+        .expect("a serialized statement is JSON");
+        let stored = Stored {
+            endpoint_id: id.to_owned(),
+            statements: vec![raw],
+            delivered: Delivered::default(),
+        };
+        // Created too: whoever made the sealed key above is the only one
+        // that gets here, so a history already there is not this run's.
+        let created = create_secret(
+            &self.log,
+            &serde_json::to_vec_pretty(&stored).expect("a key history serializes"),
+        )
+        .map_err(ContinuityError::Write)?;
+        if !created {
+            return Err(ContinuityError::Unreadable {
+                path: self.log.clone(),
+                why: "a key history appeared while seq 1 was being issued".into(),
+            });
+        }
+        self.status(id)
+    }
+
+    /// Check that `password` opens the sealed next key, and that it is the
+    /// key the head commits to.
+    ///
+    /// For saying, before the day it is needed, that the password written
+    /// down is the right one.
+    pub fn check_next_key(
+        &self,
+        endpoint_id: &str,
+        password: &[u8],
+    ) -> Result<(), ContinuityError> {
+        let read = self.read(endpoint_id)?.ok_or(ContinuityError::NotIssued)?;
+        let head = read
+            .statements
+            .last()
+            .expect("a kept history is never empty");
+        let sealed = self.sealed()?;
+        let next = sealed.open(endpoint_id, head.seq, password)?;
+        let thumbprint =
+            jwk_thumbprint(&next.public_jwk()).map_err(|_| ContinuityError::NextKeyMismatch)?;
+        if isekai_p2p_core::key_log::next_digest(&thumbprint) != head.next_digest {
+            return Err(ContinuityError::NextKeyMismatch);
+        }
+        Ok(())
+    }
+
+    /// Copy the sealed next key to `dest`, for keeping off the device.
+    ///
+    /// Sealed as it is: the password is still needed to use it. The copy is
+    /// what lets a new device continue the history if this one is lost.
+    pub fn export_next_key(&self, endpoint_id: &str, dest: &Path) -> Result<(), ContinuityError> {
+        let read = self.read(endpoint_id)?.ok_or(ContinuityError::NotIssued)?;
+        let sealed = self.sealed()?;
+        if sealed.endpoint_id != endpoint_id || sealed.seq != read.head() {
+            return Err(ContinuityError::Unreadable {
+                path: self.next.clone(),
+                why: format!(
+                    "it is for {} seq {}, and the history's head is seq {}",
+                    sealed.endpoint_id,
+                    sealed.seq,
+                    read.head()
+                ),
+            });
+        }
+        write_secret(
+            dest,
+            &serde_json::to_vec_pretty(&sealed).expect("a sealed key serializes"),
+        )
+        .map_err(ContinuityError::Write)
+    }
+
+    /// Hand the history to the proxy `proxy` talks to.
+    ///
+    /// The whole history goes: the Proxy ignores what it already holds, and
+    /// a Proxy that lost it gets it back.
+    pub async fn hand_to_proxy<T: ControlPlaneTransport>(
+        &self,
+        endpoint_id: &str,
+        proxy: &ProxyClient<T>,
+    ) -> Result<Handed, ContinuityError> {
+        self.hand(endpoint_id, Carrier::Proxy, |statements| async move {
+            let all: Vec<&RawValue> = statements.iter().map(|s| s.raw.as_ref()).collect();
+            // No attestation: seq 1 keeps the key, and the one being served
+            // carries over.
+            match proxy.publish_key_log(&all, None).await {
+                Ok(Some(published)) => Handed::Accepted { seq: published.seq },
+                Ok(None) => Handed::NotYet,
+                Err(e @ ProxyError::Problem { status: 409, .. })
+                    if e.kind() == Some("key-log-conflict") =>
+                {
+                    Handed::Fork(e.to_string())
+                }
+                Err(e) => Handed::Failed(e.to_string()),
+            }
+        })
+        .await
+    }
+
+    /// Hand the head statement to Identity, the way `cfg` authenticates.
+    ///
+    /// Identity takes a statement only with a key rotation, so seq 1 -- which
+    /// keeps the key -- goes as a rotation from the current key to itself.
+    pub async fn hand_to_identity(&self, cfg: &P2pConfig) -> Result<Handed, ContinuityError> {
+        let endpoint = &cfg.endpoint;
+        let current = endpoint.key().jkt();
+        self.hand(
+            endpoint.endpoint_id(),
+            Carrier::Identity,
+            |statements| async move {
+                let head = statements.last().expect("a kept history is never empty");
+                if head.statement.seq != 1
+                    || jkt_of(&head.statement.new_jwk).as_deref() != Some(&current)
+                {
+                    return Handed::Failed(
+                        "only a seq 1 that keeps the key in use can be handed to Identity yet"
+                            .into(),
+                    );
+                }
+                match crate::config::hand_identity_statement(cfg, &head.raw).await {
+                    Ok(accepted) => Handed::Accepted { seq: accepted.seq },
+                    Err(e) => identity_refusal(&e),
+                }
+            },
+        )
+        .await
+    }
+
+    /// Send what is kept to `carrier` unless it already has the head, and
+    /// record it when it says yes.
+    async fn hand<F, Fut>(
+        &self,
+        endpoint_id: &str,
+        carrier: Carrier,
+        send: F,
+    ) -> Result<Handed, ContinuityError>
+    where
+        F: FnOnce(Vec<Kept>) -> Fut,
+        Fut: Future<Output = Handed>,
+    {
+        let Some(read) = self.read(endpoint_id)? else {
+            return Err(ContinuityError::NotIssued);
+        };
+        let head = read.head();
+        let mut delivered = read.stored.delivered;
+        if *delivered.of(carrier) >= head {
+            return Ok(Handed::AlreadyThere);
+        }
+        let kept = read
+            .stored
+            .statements
+            .into_iter()
+            .zip(read.statements)
+            .map(|(raw, statement)| Kept { raw, statement })
+            .collect();
+        let handed = send(kept).await;
+        if let Handed::Accepted { seq } = handed {
+            if seq < head {
+                return Ok(Handed::Failed(format!(
+                    "{carrier} answered with seq {seq}, behind the head at seq {head}"
+                )));
+            }
+            // **Somebody else moved this history on.** The carrier ignored
+            // what it already held and kept its longer history; the key this
+            // device holds is no longer the head, and whoever signed past it
+            // held the sealed next key and its password.
+            if seq > head {
+                return Ok(Handed::Ahead { seq });
+            }
+            // Read again under the lock: the other carrier may have been
+            // recorded meanwhile.
+            let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mut now) = self.read(endpoint_id)? {
+                let mark = now.stored.delivered.of(carrier);
+                *mark = (*mark).max(head);
+                self.write(&now.stored)?;
+            }
+        }
+        Ok(handed)
+    }
+
+    fn sealed(&self) -> Result<SealedKey, ContinuityError> {
+        let unreadable = |why: String| ContinuityError::Unreadable {
+            path: self.next.clone(),
+            why,
+        };
+        let bytes = std::fs::read(&self.next).map_err(|e| unreadable(e.to_string()))?;
+        serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))
+    }
+
+    /// The history, checked from the root, or `None` when there is none.
+    fn read(&self, endpoint_id: &str) -> Result<Option<Read>, ContinuityError> {
+        let unreadable = |why: String| ContinuityError::Unreadable {
+            path: self.log.clone(),
+            why,
+        };
+        let bytes = match std::fs::read(&self.log) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(unreadable(e.to_string())),
+        };
+        let stored: Stored =
+            serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+        if stored.endpoint_id != endpoint_id {
+            return Err(unreadable(format!(
+                "it is the history of {}, not of {endpoint_id}",
+                stored.endpoint_id
+            )));
+        }
+        if stored.statements.is_empty() {
+            return Ok(None);
+        }
+        let statements = stored
+            .statements
+            .iter()
+            .map(|raw| serde_json::from_str::<Statement>(raw.get()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| unreadable(e.to_string()))?;
+        KeyHistory::new(endpoint_id)
+            .apply(&statements)
+            .map_err(|e| unreadable(e.to_string()))?;
+        Ok(Some(Read { stored, statements }))
+    }
+
+    fn write(&self, stored: &Stored) -> Result<(), ContinuityError> {
+        write_secret(
+            &self.log,
+            &serde_json::to_vec_pretty(stored).expect("a key history serializes"),
+        )
+        .map_err(ContinuityError::Write)
+    }
+}
+
+/// A statement as kept: its bytes, and what they say.
+struct Kept {
+    raw: Box<RawValue>,
+    statement: Statement,
+}
+
+fn jkt_of(jwk: &serde_json::Value) -> Option<String> {
+    use base64::Engine as _;
+    jwk_thumbprint(jwk)
+        .ok()
+        .map(|t| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(t))
+}
+
+/// What an Identity refusal means for the statement.
+fn identity_refusal(error: &anyhow::Error) -> Handed {
+    let Some(identity) = error.downcast_ref::<IdentityError>() else {
+        return Handed::Failed(format!("{error:#}"));
+    };
+    match (identity.status(), identity.kind().as_deref()) {
+        (Some(409), Some("key-log-conflict")) => Handed::Fork(identity.to_string()),
+        // An Identity from before §8.12.7: no such route. A `404` that names
+        // the Endpoint is a different matter, and not one that waiting fixes.
+        (Some(404), Some("endpoint-not-found")) => Handed::Failed(identity.to_string()),
+        (Some(404 | 405), _) => Handed::NotYet,
+        _ => Handed::Failed(identity.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CHEAP: KdfParams = KdfParams {
+        m_kib: seal::MIN_M_KIB,
+        t: 1,
+        p: 1,
+    };
+
+    fn scratch(name: &str) -> (PathBuf, KeyContinuity) {
+        let dir = std::env::temp_dir().join(format!(
+            "isekai-key-continuity-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("endpoint.pem");
+        let kept = KeyContinuity::beside(&key);
+        (dir, kept)
+    }
+
+    #[test]
+    fn nothing_kept_is_unissued() {
+        let (dir, kept) = scratch("unissued");
+        let endpoint = EndpointIdentity::generate();
+        assert_eq!(
+            kept.status(endpoint.endpoint_id()).unwrap(),
+            Status::Unissued
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Seq 1 keeps the key, commits to a sealed next key that the password
+    /// opens, and waits for both carriers.
+    #[test]
+    fn seq_1_keeps_the_key_and_commits_to_the_sealed_one() {
+        let (dir, kept) = scratch("issue");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        let status = kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        assert_eq!(
+            status,
+            Status::Issued {
+                seq: 1,
+                waiting_for: vec![Carrier::Proxy, Carrier::Identity]
+            }
+        );
+        let read = kept.read(id).unwrap().unwrap();
+        assert_eq!(read.statements[0].new_jwk, endpoint.public_jwk());
+        kept.check_next_key(id, b"pw").unwrap();
+        assert!(matches!(
+            kept.check_next_key(id, b"not it"),
+            Err(ContinuityError::Seal(SealError::WrongPasswordOrDamaged))
+        ));
+        assert!(matches!(
+            kept.issue_first(&endpoint, b"pw", CHEAP),
+            Err(ContinuityError::AlreadyIssued { seq: 1 })
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A key that replaced the origin without a statement cannot start the
+    /// history: seq 1 is the origin's to sign.
+    #[test]
+    fn only_the_origin_key_issues_seq_1() {
+        let (dir, kept) = scratch("origin");
+        let id = EndpointKey::generate().derive_endpoint_id();
+        let replaced = EndpointIdentity::new(id, EndpointKey::generate()).unwrap();
+        assert!(matches!(
+            kept.issue_first(&replaced, b"pw", CHEAP),
+            Err(ContinuityError::NotTheOrigin { .. })
+        ));
+        assert!(!kept.next_key_path().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A carrier gets the bytes that were kept; once it says yes it is not
+    /// asked again, and the other carrier still is.
+    #[tokio::test]
+    async fn a_carrier_gets_the_kept_bytes_until_it_says_yes() {
+        let (dir, kept) = scratch("hand");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(kept.log_path()).unwrap()).unwrap();
+        let stored: Stored =
+            serde_json::from_slice(&std::fs::read(kept.log_path()).unwrap()).unwrap();
+        let bytes = stored.statements[0].get().to_owned();
+        assert!(on_disk["statements"][0].is_object());
+
+        // Not yet, then a failure: nothing recorded either time.
+        for answer in [Handed::NotYet, Handed::Failed("down".into())] {
+            let got = kept
+                .hand(id, Carrier::Proxy, |_| async { answer.clone() })
+                .await
+                .unwrap();
+            assert_eq!(got, answer);
+        }
+        let sent = kept
+            .hand(id, Carrier::Proxy, |statements| {
+                assert_eq!(statements[0].raw.get(), bytes);
+                async { Handed::Accepted { seq: 1 } }
+            })
+            .await
+            .unwrap();
+        assert_eq!(sent, Handed::Accepted { seq: 1 });
+        assert_eq!(
+            kept.hand(id, Carrier::Proxy, |_| async { unreachable!() })
+                .await
+                .unwrap(),
+            Handed::AlreadyThere
+        );
+        assert_eq!(
+            kept.status(id).unwrap(),
+            Status::Issued {
+                seq: 1,
+                waiting_for: vec![Carrier::Identity]
+            }
+        );
+        // Rewriting the file kept the statement's bytes.
+        let stored: Stored =
+            serde_json::from_slice(&std::fs::read(kept.log_path()).unwrap()).unwrap();
+        assert_eq!(stored.statements[0].get(), bytes);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A sealed key with no history beside it is never replaced: it may be
+    /// all that can continue a published seq 1.
+    #[test]
+    fn a_lone_sealed_key_is_not_replaced() {
+        let (dir, kept) = scratch("lone");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        let sealed = std::fs::read(kept.next_key_path()).unwrap();
+        std::fs::remove_file(kept.log_path()).unwrap();
+        assert_eq!(kept.status(id).unwrap(), Status::Unissued);
+        assert!(matches!(
+            kept.issue_first(&endpoint, b"pw", CHEAP),
+            Err(ContinuityError::NextKeyWithoutHistory { .. })
+        ));
+        assert_eq!(std::fs::read(kept.next_key_path()).unwrap(), sealed);
+        assert!(!kept.log_path().exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A carrier holding more than this device does is not a delivery.
+    #[tokio::test]
+    async fn a_carrier_ahead_of_the_head_is_not_a_delivery() {
+        let (dir, kept) = scratch("ahead");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        let got = kept
+            .hand(id, Carrier::Proxy, |_| async {
+                Handed::Accepted { seq: 2 }
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, Handed::Ahead { seq: 2 });
+        assert!(matches!(
+            kept.status(id).unwrap(),
+            Status::Issued { waiting_for, .. } if waiting_for.contains(&Carrier::Proxy)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A fork is reported and not recorded as delivered.
+    #[tokio::test]
+    async fn a_fork_is_not_recorded_as_delivered() {
+        let (dir, kept) = scratch("fork");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        let got = kept
+            .hand(id, Carrier::Identity, |_| async {
+                Handed::Fork("409".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(got, Handed::Fork("409".into()));
+        assert!(matches!(
+            kept.status(id).unwrap(),
+            Status::Issued { waiting_for, .. } if waiting_for.contains(&Carrier::Identity)
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The exported file is the sealed key as kept, for the head.
+    #[test]
+    fn the_exported_next_key_is_the_sealed_one() {
+        let (dir, kept) = scratch("export");
+        let endpoint = EndpointIdentity::generate();
+        let id = endpoint.endpoint_id();
+        let out = dir.join("exported.json");
+        assert!(matches!(
+            kept.export_next_key(id, &out),
+            Err(ContinuityError::NotIssued)
+        ));
+        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        kept.export_next_key(id, &out).unwrap();
+        let exported: SealedKey = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(exported, kept.sealed().unwrap());
+        assert_eq!(exported.seq, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A history kept for another Endpoint is not read as this one's.
+    #[test]
+    fn another_endpoints_history_is_refused() {
+        let (dir, kept) = scratch("other");
+        let endpoint = EndpointIdentity::generate();
+        kept.issue_first(&endpoint, b"pw", CHEAP).unwrap();
+        let other = EndpointIdentity::generate();
+        assert!(matches!(
+            kept.status(other.endpoint_id()),
+            Err(ContinuityError::Unreadable { .. })
+        ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn identity_refusals_read_as_what_they_mean() {
+        let api = |status: u16, kind: &str| {
+            anyhow::Error::from(IdentityError::Api {
+                status,
+                body: format!(r#"{{"type":"https://isekai.tools/problems/{kind}"}}"#),
+                retry_after: None,
+            })
+        };
+        assert!(matches!(
+            identity_refusal(&api(409, "key-log-conflict")),
+            Handed::Fork(_)
+        ));
+        assert_eq!(identity_refusal(&api(404, "not-found")), Handed::NotYet);
+        assert!(matches!(
+            identity_refusal(&api(404, "endpoint-not-found")),
+            Handed::Failed(_)
+        ));
+        assert!(matches!(
+            identity_refusal(&api(400, "key-log-invalid")),
+            Handed::Failed(_)
+        ));
+    }
+}

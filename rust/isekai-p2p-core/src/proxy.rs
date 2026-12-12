@@ -391,6 +391,19 @@ impl std::fmt::Display for PublicAddress {
     }
 }
 
+/// The answer to [`ProxyClient::publish_key_log`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct KeyLogPublished {
+    /// The seq of the head the Proxy holds now.
+    pub seq: u64,
+    /// How many statements this request added: 0 for a resend.
+    #[serde(default)]
+    pub appended: u64,
+    /// Whether an attestation by the head key is kept with the history.
+    #[serde(default)]
+    pub attested: bool,
+}
+
 #[cfg(test)]
 mod public_address_tests {
     use super::*;
@@ -3087,6 +3100,51 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
         }
     }
 
+    /// `POST /v1/peer/key-log` (spec §8.6.6) — publish this Endpoint's key
+    /// history, for the Proxy to hand initiators in `video_key_log`.
+    ///
+    /// **Append only, and resending is a success.** `statements` is a run from
+    /// seq 1 or from just past what the Proxy holds; those it already holds
+    /// must be the same, and are then ignored (`appended: 0`). A different one
+    /// at a held seq is a fork: `409 key-log-conflict`, and the Proxy keeps the
+    /// first.
+    ///
+    /// **Each statement goes out as the bytes it was signed into.** They are
+    /// placed in the body as they are, never parsed and written again.
+    ///
+    /// `attestation` is the certificate attestation by the new head key, for a
+    /// rotation that changes the key. A rotation that keeps it (seq 1 setting
+    /// up the commitment) leaves it out, and the one being served carries
+    /// over.
+    ///
+    /// `Ok(None)` when this Proxy has no such route yet (`404`/`405`): the
+    /// statement is kept and sent again later.
+    pub async fn publish_key_log(
+        &self,
+        statements: &[&serde_json::value::RawValue],
+        attestation: Option<&Attestation>,
+    ) -> Result<Option<KeyLogPublished>, ProxyError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            statements: &'a [&'a serde_json::value::RawValue],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            attestation: Option<&'a Attestation>,
+        }
+        let body = serde_json::to_vec(&Body {
+            statements,
+            attestation,
+        })
+        .expect("a key history is plain data and always serialises");
+        let resp = self.send("POST", "/v1/peer/key-log", body).await?;
+        match resp.status {
+            404 | 405 => Ok(None),
+            s if (200..300).contains(&s) => serde_json::from_slice(&resp.body)
+                .map(Some)
+                .map_err(ProxyError::Decode),
+            _ => Err(problem_error(&resp)),
+        }
+    }
+
     // ---- request plumbing ----
 
     fn auth_headers(&self, method: &str, path: &str, body: &[u8]) -> Vec<(String, String)> {
@@ -3427,6 +3485,43 @@ mod tests {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
+    }
+
+    /// **A statement goes out as the bytes it was signed into**: spacing and
+    /// member order survive, since the Proxy compares what it receives.
+    #[tokio::test]
+    async fn a_key_log_is_sent_as_its_bytes() {
+        let (client, _key) = client(MockTransport::with_response(
+            200,
+            r#"{"seq":1,"appended":1,"attested":true}"#,
+        ));
+        let kept = r#"{"seq": 1,  "new_jwk":{"y":"b","x":"a"}, "next_digest":"d"}"#;
+        let raw = serde_json::value::RawValue::from_string(kept.to_owned()).unwrap();
+        let published = client.publish_key_log(&[&raw], None).await.unwrap();
+        assert_eq!(
+            published,
+            Some(KeyLogPublished {
+                seq: 1,
+                appended: 1,
+                attested: true
+            })
+        );
+        let calls = client.transport.calls.lock().unwrap();
+        let (method, path, _, body) = &calls[0];
+        assert_eq!(
+            (method.as_str(), path.as_str()),
+            ("POST", "/v1/peer/key-log")
+        );
+        let body = String::from_utf8(body.clone()).unwrap();
+        assert_eq!(body, format!(r#"{{"statements":[{kept}]}}"#));
+    }
+
+    /// A Proxy without the route: kept for later, not an error.
+    #[tokio::test]
+    async fn a_proxy_without_the_key_log_route_is_not_an_error() {
+        let (client, _key) = client(MockTransport::with_response(404, ""));
+        let raw = serde_json::value::RawValue::from_string("{}".to_owned()).unwrap();
+        assert_eq!(client.publish_key_log(&[&raw], None).await.unwrap(), None);
     }
 
     /// The `connect` response carries the initiator's relay ticket, and the
