@@ -1,0 +1,281 @@
+//! What this device knows about the peers it connects to, kept between runs
+//! (`docs/pqc_key_continuity_plan.md`, P2b; D6).
+//!
+//! One record per peer Endpoint ID:
+//!
+//! - **`paired`** — the ID came from a pairing, not from the proxy's say-so.
+//! - **the key history's head and digests** — where the peer's key history
+//!   stood the last time one was applied ([`KeyHistory`]). Kept so that the
+//!   next connect asks the proxy only for what is newer (`known_key_seq`), and
+//!   so that a different statement for a step already seen is caught as a fork.
+//! - **`sticky`** — a connection to this peer has been pinned to its key at
+//!   least once (Proxy spec §8.6.6, "固定の粘着"). From then on a connection
+//!   without a verifiable statement is refused rather than validated by name:
+//!   otherwise the proxy, which is the party pinning defends against, could
+//!   undo it by dropping the statement.
+//!
+//! **Read failures are errors, not an empty store.** An empty store is the
+//! state in which nothing is sticky and every key history starts over at
+//! seq 0, so reading a damaged file as empty would quietly turn off what this
+//! is for. The error names the file; deleting it is the way back, and is
+//! visibly a decision to trust the proxy again.
+//!
+//! **One writer per process.** Updates are read-modify-write under a
+//! process-wide lock and written atomically ([`crate::secret::write_secret`]).
+//! Two processes sharing one file can lose one's update to the other's; what is
+//! lost is a head that the next connect re-learns, or a `sticky` that the next
+//! pinned connect sets again.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use anyhow::Context as _;
+use isekai_p2p_core::key_log::{Head, KeyHistory};
+use serde::{Deserialize, Serialize};
+
+/// What is kept about one peer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRecord {
+    /// The ID came from a pairing on this device.
+    #[serde(default)]
+    pub paired: bool,
+    /// A connection to this peer has been pinned to its key at least once.
+    #[serde(default)]
+    pub sticky: bool,
+    /// The key history's head; absent at seq 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<Head>,
+    /// The digest of each statement accepted, seq 1 first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub digests: Vec<String>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Stored {
+    #[serde(default)]
+    peers: BTreeMap<String, PeerRecord>,
+}
+
+/// The peers this device knows, in one JSON file.
+#[derive(Debug, Clone)]
+pub struct PeerStore {
+    path: PathBuf,
+}
+
+/// Serializes read-modify-write within this process.
+static WRITING: Mutex<()> = Mutex::new(());
+
+impl PeerStore {
+    /// The store in the file at `path`. Nothing is read until it is asked.
+    pub fn open(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    /// `app`'s store in `dir`: `<app>-peers.json`.
+    ///
+    /// **One per application**, like the privacy consent beside it. Which
+    /// peers have been pinned is also what an unnamed connect is narrowed by
+    /// ([`crate::peer::name_the_peer`]), and a viewer's cameras are not
+    /// candidates for a portal client's connect.
+    pub fn in_dir(dir: &Path, app: &str) -> Self {
+        Self::open(dir.join(format!("{app}-peers.json")))
+    }
+
+    /// Where the store is kept.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// What is kept about `endpoint_id`, if anything.
+    pub fn record(&self, endpoint_id: &str) -> anyhow::Result<Option<PeerRecord>> {
+        Ok(self.load()?.peers.get(endpoint_id).cloned())
+    }
+
+    /// Every peer and its record.
+    pub fn records(&self) -> anyhow::Result<BTreeMap<String, PeerRecord>> {
+        Ok(self.load()?.peers)
+    }
+
+    /// The peers a connection has been pinned to at least once.
+    pub fn sticky_peers(&self) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .load()?
+            .peers
+            .into_iter()
+            .filter(|(_, r)| r.sticky)
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    /// The key history kept for `endpoint_id`, or one at seq 0.
+    pub fn key_history(&self, endpoint_id: &str) -> anyhow::Result<KeyHistory> {
+        let Some(record) = self.record(endpoint_id)? else {
+            return Ok(KeyHistory::new(endpoint_id));
+        };
+        let head = record.head.clone().unwrap_or(Head {
+            seq: 0,
+            jwk: None,
+            next_digest: None,
+        });
+        KeyHistory::resume(endpoint_id, head, record.digests).with_context(|| {
+            format!(
+                "the key history kept for {endpoint_id} in {} cannot be used",
+                self.path.display()
+            )
+        })
+    }
+
+    /// Record that this device paired with `endpoint_id`.
+    pub fn remember_pairing(&self, endpoint_id: &str) -> anyhow::Result<()> {
+        if endpoint_id.is_empty() {
+            anyhow::bail!("refusing to record a pairing with an empty Endpoint ID");
+        }
+        self.update(endpoint_id, |r| r.paired = true)
+    }
+
+    /// Keep `history` as the peer's, **if it is further along** than what is
+    /// kept. A history that is not — a carrier handed over an old one — leaves
+    /// the record as it is; the head never moves back.
+    pub fn save_history(&self, history: &KeyHistory) -> anyhow::Result<()> {
+        self.update(history.endpoint_id(), |r| {
+            let kept = r.head.as_ref().map_or(0, |h| h.seq);
+            if history.head().seq > kept {
+                r.head = Some(history.head().clone());
+                r.digests = history.digests().to_vec();
+            }
+        })
+    }
+
+    /// Record that a connection to `endpoint_id` was pinned to its key.
+    pub fn mark_sticky(&self, endpoint_id: &str) -> anyhow::Result<()> {
+        self.update(endpoint_id, |r| r.sticky = true)
+    }
+
+    /// Change one record, creating it if absent, and write the store back.
+    fn update(
+        &self,
+        endpoint_id: &str,
+        change: impl FnOnce(&mut PeerRecord),
+    ) -> anyhow::Result<()> {
+        let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stored = self.load()?;
+        let record = stored.peers.entry(endpoint_id.to_owned()).or_default();
+        let before = record.clone();
+        change(record);
+        if *record == before {
+            return Ok(());
+        }
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create {}", dir.display()))?;
+        }
+        let json = serde_json::to_vec_pretty(&stored).expect("the store serializes");
+        crate::secret::write_secret(&self.path, &json)
+            .with_context(|| format!("failed to write {}", self.path.display()))
+    }
+
+    fn load(&self) -> anyhow::Result<Stored> {
+        let bytes = match std::fs::read(&self.path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Stored::default()),
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read {}", self.path.display()))
+            }
+        };
+        serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "{} does not parse. It records which peers have been pinned and how far \
+                 their key histories have been followed; delete it only to trust the proxy \
+                 again about every peer it lists",
+                self.path.display()
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointKey};
+    use isekai_p2p_core::key_log::Statement;
+
+    fn scratch(name: &str) -> PeerStore {
+        let dir =
+            std::env::temp_dir().join(format!("isekai-peer-store-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        PeerStore::in_dir(&dir, "test")
+    }
+
+    fn cleanup(store: &PeerStore) {
+        let _ = std::fs::remove_dir_all(store.path().parent().unwrap());
+    }
+
+    #[test]
+    fn an_empty_store_knows_nothing() {
+        let store = scratch("empty");
+        assert_eq!(store.record("ep:a").unwrap(), None);
+        assert!(store.sticky_peers().unwrap().is_empty());
+        assert_eq!(store.key_history("ep:a").unwrap().head().seq, 0);
+        assert!(!store.path().exists(), "reading writes nothing");
+    }
+
+    #[test]
+    fn pairing_and_pinning_are_kept() {
+        let store = scratch("kept");
+        store.remember_pairing("ep:a").unwrap();
+        store.mark_sticky("ep:b").unwrap();
+        let again = PeerStore::open(store.path());
+        assert!(again.record("ep:a").unwrap().unwrap().paired);
+        assert!(!again.record("ep:a").unwrap().unwrap().sticky);
+        assert_eq!(again.sticky_peers().unwrap(), ["ep:b"]);
+        assert!(store.remember_pairing("").is_err());
+        cleanup(&store);
+    }
+
+    /// The head moves forward only, and a kept history resumes.
+    #[test]
+    fn a_history_is_kept_and_never_moves_back() {
+        let store = scratch("history");
+        let keys: Vec<EndpointKey> = (0..4).map(|_| EndpointKey::generate()).collect();
+        let id = keys[0].derive_endpoint_id();
+        let t = |k: &EndpointKey| jwk_thumbprint(&k.public_jwk()).unwrap();
+        let s1 = Statement::sign(
+            &id,
+            1,
+            &keys[0].jkt(),
+            Some(&keys[0]),
+            &keys[1],
+            &t(&keys[2]),
+        );
+        let s2 = Statement::sign(&id, 2, &keys[1].jkt(), None, &keys[2], &t(&keys[3]));
+        let two = KeyHistory::new(&id).apply(&[s1.clone(), s2]).unwrap();
+        store.save_history(&two).unwrap();
+        assert_eq!(store.key_history(&id).unwrap(), two);
+
+        let one = KeyHistory::new(&id).apply(&[s1]).unwrap();
+        store.save_history(&one).unwrap();
+        assert_eq!(store.key_history(&id).unwrap(), two, "not moved back");
+        cleanup(&store);
+    }
+
+    /// A damaged store is an error that names the file, not an empty store
+    /// in which nothing is sticky.
+    #[test]
+    fn a_damaged_store_is_an_error() {
+        let store = scratch("damaged");
+        store.mark_sticky("ep:a").unwrap();
+        std::fs::write(store.path(), b"{ not json").unwrap();
+        let e = format!("{:#}", store.sticky_peers().unwrap_err());
+        assert!(e.contains(&store.path().display().to_string()), "{e}");
+        assert!(store.mark_sticky("ep:b").is_err(), "and is not overwritten");
+
+        std::fs::write(
+            store.path(),
+            br#"{"peers":{"ep:a":{"sticky":true,"digests":["x"]}}}"#,
+        )
+        .unwrap();
+        assert!(store.key_history("ep:a").is_err(), "digests without a head");
+        cleanup(&store);
+    }
+}

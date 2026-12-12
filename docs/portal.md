@@ -488,6 +488,28 @@ No listener id, no capability, and the same command works tomorrow and after the
 server has been restarted. Paired with more than one server, add
 `--peer ep:9z8y7x…`; the client says so, and lists them, if it needs telling.
 
+### Which server answers is checked
+
+**The server named is the one that has to answer**, whether it was named with
+`--peer` or by being let in. The proxy picks the connection's other end, and a
+client that took its word for it would connect wherever it was sent.
+
+The client also keeps, in `portal-peers.json` in the per-user configuration directory
+(`~/.config/isekai-link/` on Linux, `~/Library/Application Support/ISEKAI link/`
+on macOS, `%APPDATA%\ISEKAI link\` on Windows):
+
+- the servers it paired with;
+- how far each server's key has moved on, if it has been replaced;
+- which servers it has connected to with their key **pinned** — the server
+  signed for the key its connection presents.
+
+**A server pinned once is refused from then on without that signature**, rather
+than trusted by name, and when it is the only one pinned, `--map` alone names
+it. A refusal says which of these it was. Only one of them is cured by pairing
+again: *"its keys disagree, and it has to be paired again"*. The others mean the
+proxy's answer does not hold together. Deleting `portal-peers.json` forgets every pin
+and trusts the proxy again about every server; do that only on purpose.
+
 And then, from anything on that machine:
 
 ```sh

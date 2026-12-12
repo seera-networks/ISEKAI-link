@@ -796,6 +796,11 @@ pub fn connect(
                         wait: None,
                     },
                     portal_core::session::Routing::PreferDirect,
+                    // **Nothing kept yet** (key continuity P2b-2): the app has
+                    // no place for it to live that this side can name, and a
+                    // field for one reaches Kotlin. The paired server is still
+                    // held to `expected_endpoint`.
+                    None,
                     &shutdown,
                 ),
             )

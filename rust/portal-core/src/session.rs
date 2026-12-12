@@ -38,7 +38,8 @@ use isekai_p2p::agent::RelayOptions;
 use isekai_p2p::direct_path::{self, RelayLegs};
 use isekai_p2p::endpoint_cert;
 use isekai_p2p::listener::{run, ListenerCommand};
-use isekai_p2p::peer::{AttestedPeer, PeerSession};
+use isekai_p2p::peer::PeerSession;
+use isekai_p2p::peer_store::PeerStore;
 use isekai_p2p::{
     issue_endpoint_token, proxy_client, AcceptPolicy, InitiatorSession, ListenerSession, P2pConfig,
     PeerDirectory, SignalingEvent,
@@ -491,13 +492,33 @@ pub enum Routing {
     RelayOnly,
 }
 
+/// What this device keeps about the servers it connects to, in the per-user
+/// configuration directory beside the privacy consent: `portal-peers.json`.
+///
+/// Per user rather than per working directory, unlike the Endpoint key: which
+/// servers have been pinned is about whom this person trusts, and a pin that
+/// disappears depending on where the client was started from is no pin.
+pub fn peer_store() -> anyhow::Result<PeerStore> {
+    Ok(PeerStore::in_dir(&isekai_privacy::config_dir()?, "portal"))
+}
+
 /// Connect to a portal server and open the peer QUIC to it.
 ///
 /// See [`Reach`] for the two ways of being allowed to.
+///
+/// `peers` is what this device keeps about the servers it connects to
+/// (`isekai_p2p::peer_store`): their key histories and which have been pinned.
+/// With it, a grant that names no peer names the one pinned before
+/// ([`isekai_p2p::peer::name_the_peer`]), and a server pinned before is
+/// refused without its statement. `None` keeps nothing, as before key
+/// continuity P2b. Either way **the server named is the one that has to
+/// answer**: a refusal comes back as an [`isekai_p2p::peer::PinRefused`] in
+/// the error's chain.
 pub async fn connect(
     cfg: &P2pConfig,
     reach: Reach<'_>,
     routing: Routing,
+    peers: Option<&PeerStore>,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<Connected> {
     // **One registration for both, and it has to be made here.** msquic looks
@@ -507,14 +528,24 @@ pub async fn connect(
     // does not happen (`docs/p2p_mode_migration_plan.md` §2.2.3, §2.4).
     // `serve` does the same thing from the other end.
     let reg = Arc::new(Registration::new(&msquic::RegistrationConfig::default())?);
-    let session = match reach {
-        Reach::Grant { peer, wait } => connect_on_a_grant(cfg, peer, wait, reg.clone()).await?,
+    // **The peer this connect is for, when one is known**, which the answer
+    // is then held to. A capability handed over names a listener and no
+    // Endpoint, so it has none.
+    let (session, expected) = match reach {
+        Reach::Grant { peer, wait } => {
+            let named = isekai_p2p::peer::name_the_peer(peers, peer)?;
+            let session = connect_on_a_grant(cfg, named.as_deref(), wait, reg.clone()).await?;
+            (session, named)
+        }
         Reach::Capability {
             capability,
             listener_id,
-        } => connect_on_a_capability(cfg, capability, listener_id, reg.clone()).await?,
+        } => (
+            connect_on_a_capability(cfg, capability, listener_id, reg.clone()).await?,
+            None,
+        ),
     };
-    open_the_peer_connection(session, reg, routing, shutdown).await
+    open_the_peer_connection(session, reg, routing, peers, expected.as_deref(), shutdown).await
 }
 
 /// Find the listener this client is paired with, and connect to it.
@@ -763,6 +794,8 @@ async fn open_the_peer_connection(
     session: InitiatorSession,
     reg: Arc<Registration>,
     routing: Routing,
+    peers: Option<&PeerStore>,
+    expected: Option<&str>,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<Connected> {
     // A *name*, never an address: it is the per-endpoint FQDN the peer's relay
@@ -774,23 +807,25 @@ async fn open_the_peer_connection(
         None => ("127.0.0.1".to_owned(), false),
     };
 
-    // What the peer signed about its own key, if it has said anything. Absent
-    // is ordinary and changes nothing; present means the handshake has to
-    // produce that key (spec §8.6.5).
-    let pin = match AttestedPeer::from_connection(&session.connection()) {
-        Ok(pin) => {
-            tracing::info!(
-                peer = %pin.peer_endpoint,
-                "the peer signed for its portal key; the handshake has to present it",
-            );
-            Some(pin)
-        }
-        Err(why) => {
-            tracing::info!("{why}");
-            None
+    // Who answered, against who was named; and what the peer signed about its
+    // own key, held against what is kept about it (spec §8.6.5, §8.6.6).
+    // Absent is ordinary for a peer never pinned; present means the handshake
+    // has to produce that key.
+    //
+    // **The session is closed on a refusal**, rather than dropped: otherwise
+    // the server goes on holding a relay leg for a client that has refused it,
+    // and none of these refusals goes away on a retry.
+    let pin = match isekai_p2p::peer::check_peer(&session.connection(), peers, expected) {
+        Ok(pin) => pin,
+        Err(refused) => {
+            session.close().await;
+            return Err(refused.into());
         }
     };
-    isekai_p2p::peer::require_something_to_check(verify, pin.is_some())?;
+    if let Err(e) = isekai_p2p::peer::require_something_to_check(verify, pin.is_some()) {
+        session.close().await;
+        return Err(e);
+    }
 
     // Resolved before the dial: the connection has to be *configured* for a
     // direct path before `start`, and the handshake can take a long time by

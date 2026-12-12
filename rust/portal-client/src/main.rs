@@ -865,6 +865,15 @@ async fn run(
     let terminate = terminate_signal();
     tokio::pin!(terminate);
 
+    // Which servers have been pinned, and how far their keys have moved. A
+    // client with nowhere to keep it connects as before P2b, and says so.
+    let peers = match portal_core::session::peer_store() {
+        Ok(store) => Some(store),
+        Err(e) => {
+            tracing::warn!("{e:#}; no record of pinned servers is kept");
+            None
+        }
+    };
     let routing = match args.relay_only {
         true => portal_core::session::Routing::RelayOnly,
         false => portal_core::session::Routing::PreferDirect,
@@ -883,7 +892,7 @@ async fn run(
     // (`hard_exit_on_second_signal`), and the token cancelled so the grant
     // keeper finishes what it is doing before it is dropped.
     let connected = tokio::select! {
-        connected = portal_core::session::connect(&cfg, reach, routing, &shutdown) => {
+        connected = portal_core::session::connect(&cfg, reach, routing, peers.as_ref(), &shutdown) => {
             connected.context("connect to the portal server")?
         }
         _ = tokio::signal::ctrl_c() => {
@@ -1302,6 +1311,12 @@ async fn redeem(
         .context("redeem the pairing code")?;
     println!("paired with : {}", grant.owner_endpoint);
     println!("grant       : {}", grant.grant_id);
+    // Not fatal: the pairing stands, and a later `--peer` names it anyway.
+    if let Err(e) = portal_core::session::peer_store()
+        .and_then(|store| store.remember_pairing(&grant.owner_endpoint))
+    {
+        tracing::warn!("{e:#}; the pairing is not recorded on this device");
+    }
     if !then_connect {
         println!("\nConnect with --map alone; the listener is found for you.");
     }

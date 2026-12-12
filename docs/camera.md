@@ -298,6 +298,12 @@ Written next to wherever the app was started, and `0600`.
 `.gitignore` ignores `*.pem` and `*.pem.id`, so none of these can be committed by
 accident.
 
+The viewer also keeps `camera-peers.json` in the per-user configuration directory, beside
+the privacy consent: the cameras it paired with, how far each camera's key has
+moved on, and which it has connected to with their key pinned. **A camera pinned
+once is refused from then on without its signed statement.** An older
+`paired-endpoints.json` there is still read, and is no longer written.
+
 **The video TLS key never leaves the device.** Only a certificate request goes
 out — a public key and a name. The relay carries the video's ciphertext, so a
 key the proxy generated would leave that stretch encrypted against everyone
