@@ -22,13 +22,24 @@
 //! A proxy that drops a statement or serves a stale one is not attacking: the
 //! initiator is then left with nothing to pin, which is where everybody starts.
 //! What it cannot do is forge one.
+//!
+//! # After the key is replaced
+//!
+//! A replaced key no longer derives to the Endpoint ID, so the identity check
+//! follows the Endpoint's own key history instead ([`crate::key_log`]): the
+//! statement has to be by the history's head key. Still no call to Identity
+//! and no trust in the proxy — the history is signed by the Endpoint, rooted
+//! in the same derivation.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::endpoint::{EndpointIdentity, ThumbprintError, endpoint_id_from_jwk, verify_b64url};
+use crate::endpoint::{
+    EndpointIdentity, ThumbprintError, endpoint_id_from_jwk, jwk_thumbprint, verify_b64url,
+};
+use crate::key_log::KeyHistory;
 
 /// The first line of the signed string.
 ///
@@ -111,14 +122,26 @@ pub enum AttestationError {
     UnreadableExpiry(String),
     #[error("the statement's key cannot be read: {0}")]
     UnreadableKey(#[from] ThumbprintError),
+    /// Signed by a key that is not the head of the peer's key history — an
+    /// older one, which may have been replaced because it leaked, so a
+    /// statement by it is one anybody might have made.
+    #[error("signed by a key that is not the head of the peer's key history (seq {head_seq})")]
+    NotTheHeadKey { head_seq: u64 },
 }
 
-/// Check a statement about `spki_sha256`, for `hostname`, from
-/// `peer_endpoint`.
+/// Check a statement about `spki_sha256`, for `hostname`, from the peer whose
+/// keys `peer` holds.
 ///
-/// The order is the spec's (§8.6.5), and the order is the point: identity
-/// first, so that everything after it is known to be the named Endpoint's own
-/// words rather than something the proxy wrote.
+/// The order is the spec's (§8.6.5, with Proxy spec §8.6.6's step 2), and the
+/// order is the point: identity first, so that everything after it is known to
+/// be the named Endpoint's own words rather than something the proxy wrote.
+///
+/// **Identity is the head of the peer's key history.** At seq 0 — no rotation
+/// ever seen — that is the key the Endpoint ID derives from, which is the
+/// check this always made. After a rotation it is the head key, compared by
+/// thumbprint; a statement by any older key is refused. Either way the signed
+/// text carries `peer`'s Endpoint ID, the one paired with, not one derived
+/// from the statement's key.
 ///
 /// The hostname and the digest are not compared separately — they are inside
 /// the signed string, so a statement about a different name or a different key
@@ -128,20 +151,35 @@ pub enum AttestationError {
 /// time of the test's choosing.
 pub fn verify(
     attestation: &Attestation,
-    peer_endpoint: &str,
+    peer: &KeyHistory,
     hostname: &str,
     spki_sha256: &str,
     now: OffsetDateTime,
 ) -> Result<(), AttestationError> {
-    let signer = endpoint_id_from_jwk(&attestation.jwk)?;
-    if signer != peer_endpoint {
-        return Err(AttestationError::WrongEndpoint {
-            expected: peer_endpoint.to_owned(),
-            found: signer,
-        });
+    let head = peer.head();
+    match &head.jwk {
+        None => {
+            let signer = endpoint_id_from_jwk(&attestation.jwk)?;
+            if signer != peer.endpoint_id() {
+                return Err(AttestationError::WrongEndpoint {
+                    expected: peer.endpoint_id().to_owned(),
+                    found: signer,
+                });
+            }
+        }
+        Some(head_jwk) => {
+            if jwk_thumbprint(&attestation.jwk)? != jwk_thumbprint(head_jwk)? {
+                return Err(AttestationError::NotTheHeadKey { head_seq: head.seq });
+            }
+        }
     }
 
-    let message = canonical_string(&signer, hostname, spki_sha256, &attestation.expires_at);
+    let message = canonical_string(
+        peer.endpoint_id(),
+        hostname,
+        spki_sha256,
+        &attestation.expires_at,
+    );
     if !verify_b64url(&attestation.jwk, message.as_bytes(), &attestation.signature) {
         return Err(AttestationError::BadSignature);
     }
@@ -170,7 +208,10 @@ mod tests {
     fn a_statement_verifies_against_the_endpoint_that_signed_it() {
         let key = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, EXPIRES);
-        assert_eq!(verify(&a, key.endpoint_id(), HOST, SPKI, now()), Ok(()));
+        assert_eq!(
+            verify(&a, &KeyHistory::new(key.endpoint_id()), HOST, SPKI, now()),
+            Ok(())
+        );
     }
 
     /// The whole point. A proxy can obtain a valid certificate for the same
@@ -181,7 +222,13 @@ mod tests {
         let key = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, EXPIRES);
         assert_eq!(
-            verify(&a, key.endpoint_id(), HOST, "another-key", now()),
+            verify(
+                &a,
+                &KeyHistory::new(key.endpoint_id()),
+                HOST,
+                "another-key",
+                now()
+            ),
             Err(AttestationError::BadSignature),
         );
     }
@@ -192,7 +239,13 @@ mod tests {
         let key = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, EXPIRES);
         assert_eq!(
-            verify(&a, key.endpoint_id(), "other.p2p.isekai.tools", SPKI, now()),
+            verify(
+                &a,
+                &KeyHistory::new(key.endpoint_id()),
+                "other.p2p.isekai.tools",
+                SPKI,
+                now()
+            ),
             Err(AttestationError::BadSignature),
         );
     }
@@ -205,7 +258,7 @@ mod tests {
         let other = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, EXPIRES);
         assert!(matches!(
-            verify(&a, other.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, &KeyHistory::new(other.endpoint_id()), HOST, SPKI, now()),
             Err(AttestationError::WrongEndpoint { .. }),
         ));
     }
@@ -219,7 +272,7 @@ mod tests {
         let mut a = attest(&key, HOST, SPKI, EXPIRES);
         a.jwk = other.public_jwk();
         assert!(matches!(
-            verify(&a, key.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, &KeyHistory::new(key.endpoint_id()), HOST, SPKI, now()),
             Err(AttestationError::WrongEndpoint { .. }),
         ));
     }
@@ -229,7 +282,7 @@ mod tests {
         let key = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, "2020-01-01T00:00:00Z");
         assert_eq!(
-            verify(&a, key.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, &KeyHistory::new(key.endpoint_id()), HOST, SPKI, now()),
             Err(AttestationError::Expired("2020-01-01T00:00:00Z".to_owned())),
         );
     }
@@ -242,7 +295,7 @@ mod tests {
         let mut a = attest(&key, HOST, SPKI, "2020-01-01T00:00:00Z");
         a.expires_at = EXPIRES.to_owned();
         assert_eq!(
-            verify(&a, key.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, &KeyHistory::new(key.endpoint_id()), HOST, SPKI, now()),
             Err(AttestationError::BadSignature),
         );
     }
@@ -275,9 +328,51 @@ mod tests {
         let mut a = attest(&key, HOST, SPKI, EXPIRES);
         a.jwk.as_object_mut().unwrap().remove("y");
         assert!(matches!(
-            verify(&a, key.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, &KeyHistory::new(key.endpoint_id()), HOST, SPKI, now()),
             Err(AttestationError::UnreadableKey(_))
         ));
+    }
+
+    /// After a rotation the statement is checked against the head key, under
+    /// the Endpoint ID paired with — which the head key does not derive to.
+    #[test]
+    fn after_a_rotation_only_the_head_key_is_believed() {
+        use crate::endpoint::{EndpointKey, jwk_thumbprint};
+        use crate::key_log::Statement;
+        let origin = EndpointKey::generate();
+        let new = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let next = jwk_thumbprint(&EndpointKey::generate().public_jwk()).unwrap();
+        let s1 = Statement::sign(&id, 1, &origin.jkt(), Some(&origin), &new, &next);
+        let peer = KeyHistory::new(&id).apply(&[s1]).unwrap();
+
+        let by_head = EndpointIdentity::new(id.clone(), new).unwrap();
+        let a = attest(&by_head, HOST, SPKI, EXPIRES);
+        assert_eq!(verify(&a, &peer, HOST, SPKI, now()), Ok(()));
+        // Not believed at seq 0: the head key does not derive the ID.
+        assert!(matches!(
+            verify(&a, &KeyHistory::new(&id), HOST, SPKI, now()),
+            Err(AttestationError::WrongEndpoint { .. })
+        ));
+
+        // The origin key, replaced, is refused — however good its signature.
+        let by_origin = attest(&EndpointIdentity::first(origin), HOST, SPKI, EXPIRES);
+        assert_eq!(
+            verify(&by_origin, &peer, HOST, SPKI, now()),
+            Err(AttestationError::NotTheHeadKey { head_seq: 1 })
+        );
+
+        // And the head key signing under another name does not verify.
+        let elsewhere = EndpointIdentity::new(
+            EndpointKey::generate().derive_endpoint_id(),
+            by_head.key().clone(),
+        )
+        .unwrap();
+        let a = attest(&elsewhere, HOST, SPKI, EXPIRES);
+        assert_eq!(
+            verify(&a, &peer, HOST, SPKI, now()),
+            Err(AttestationError::BadSignature)
+        );
     }
 
     /// A PoP signature and this one use the same key and algorithm; only the

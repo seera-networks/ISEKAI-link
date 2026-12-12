@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::attestation::Attestation;
 use crate::endpoint::EndpointIdentity;
+use crate::key_log::{KeyLogError, Statement};
 use crate::pop;
 
 /// A raw HTTP response from the control plane.
@@ -1853,6 +1854,17 @@ struct ReachableListenerList {
 }
 
 impl PeerConnection {
+    /// The statements in [`PeerConnection::video_key_log`]: none when the
+    /// field is absent or `null`, and an error for anything else that is not
+    /// a list of statements.
+    pub fn key_log(&self) -> Result<Vec<Statement>, KeyLogError> {
+        match &self.video_key_log {
+            serde_json::Value::Null => Ok(Vec::new()),
+            log => serde_json::from_value(log.clone())
+                .map_err(|e| KeyLogError::Unreadable(e.to_string())),
+        }
+    }
+
     /// Who is on the other end, from `caller`'s point of view.
     ///
     /// Which field carries it depends on which call produced this: the connect
@@ -1969,6 +1981,19 @@ pub struct PeerConnection {
     /// opposite of ordinary and must stop the connection.
     #[serde(default)]
     pub video_attestation: Option<Attestation>,
+    /// The target's key history after the `known_key_seq` the request gave
+    /// (Proxy spec §8.6.6) — all of it when none was given. Empty for a target
+    /// that has never rotated, and from a proxy that does not carry the field.
+    ///
+    /// **Not to be believed because the proxy sent it**: it is self-verifying,
+    /// and [`crate::key_log::KeyHistory::apply`] is what checks it.
+    ///
+    /// **Kept as it arrived and read by [`PeerConnection::key_log`]**, so that
+    /// a history this build cannot read — `null`, or a statement of a shape it
+    /// does not know — fails the pin it would have fed, and not the whole
+    /// connect response. A connection with nothing to pin does not need it.
+    #[serde(default)]
+    pub video_key_log: serde_json::Value,
     #[serde(default)]
     pub candidates: Vec<Candidate>,
     #[serde(default)]
