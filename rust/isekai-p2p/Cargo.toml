@@ -62,6 +62,9 @@ base64 = { workspace = true }
 rand = { workspace = true }
 # `S256`: the PKCE challenge is the SHA-256 of the verifier (`auth0`).
 sha2 = { workspace = true }
+# The plaintext of a key being rotated to, wiped once it is used
+# (`key_continuity::rotation`).
+zeroize = { workspace = true }
 # CLI-only.
 argh = { workspace = true }
 serde = { workspace = true }

@@ -493,6 +493,42 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
 - `EndpointDetail::key_history`（§8.12.5）と `current_key_thumbprint`。`RetiredKey` に `alg`・
   `retired_at`。
 
+**P4c-2b で入れたもの**（`isekai-p2p::key_continuity::rotation`）:
+
+- `<key>.rotation.json`（0600、`.gitignore` 済み）に、手順 1〜3 の結果を **1 つのファイルとして
+  排他的に作って**残す: 開いた次の鍵（**平文**の seed。差し替えが通った後に失うと Endpoint を
+  失うため）、次の次の鍵を同じパスワードで封印したもの、seq n+1 の言明のバイト列、状態。
+  そこから履歴への追記と `<key>.next-key.json` の置き換えを行い、どちらも済んでいなければ次の
+  呼び出しでやり直す（途中で落ちても直る）。
+- `start_rotation(id, password, params)`（手順 1〜3。ネットワークに触れない）。拒むもの:
+  未発行、Identity が履歴を恒久に拒んだ（ephemeral）、頭が EC の鍵にコミットしている、回転が
+  既にある（1 度に 1 つ。完了したものも P6 で鍵を入れ替えるまで残る）、短いパスワード、
+  違うパスワード。
+- `advance_rotation(id, carriers, now)`（手順 4・5。呼ぶたびに続きから）。状態は
+  `Signed` → `Published`（Proxy が配っている）→ `Rotated { discard_old_after }`、
+  ほかに `Unconfirmed`（応答を取り逃し、`key_history` でまだ確かめられない）と
+  `Stuck { why }`（手順 5 の恒久の拒否）。
+  - Identity には Proxy が受け付けてから出す。1 回の呼び出しで Identity に差し替えを頼むのは
+    1 度だけ。
+  - 応答の取り逃し（`RotateAnswer::Lost`）は、**送り直さず** `current_key`（§8.12.5）で確かめる。
+    新しい鍵なら `Rotated`、古い鍵なら `Published` に戻して次の呼び出しで頼み直す。読めなければ
+    `Unconfirmed` のまま両方の鍵を保つ（無人の Endpoint）。
+  - `discard_old_after` は応答の `pop_accepted_until`。`key_history` で確かめたときは今から
+    `OLD_KEY_GRACE`（1 時間。トークンの寿命は最長 900 秒）。
+- `active_keys`: `Signed` まではどちらも今の鍵、`Published`・`Unconfirmed`・`Stuck` では
+  attestation が新しい鍵で PoP は今の鍵、`Rotated` ではどちらも新しい鍵。
+  `old_key_discardable(now)` は `Rotated` かつ `discard_old_after` を過ぎたときだけ真。
+  `rotated_key` は新しい鍵を返す。
+- 運び手は `RotationCarriers` トレイト（`publish` / `rotate` / `current_key`）で、試験は
+  モック: Proxy 役は受け取った履歴を initiator と同じ規則で根から検証し、attestation の鍵が
+  頭であることを確かめる。Identity 役は台本で答える。
+- 起動時の受け渡し（`hand_to_carriers` / `hand_again`）は、頭が回転の言明なら何もしない
+  （attestation 無しで Proxy に、回転としてでなく Identity に送ってしまうため）。
+- **P6 に残したもの**: 実際の運び手（Proxy の attestation には証明書のパラメータが要る。
+  Identity は `rotate_challenge` → `rotate`、`get_endpoint` の `current_key_thumbprint`）、
+  入口（CLI・GUI）、`<key>` の入れ替えと旧鍵の削除、回転ファイルの片付け、起動時に
+  `advance_rotation` を呼ぶこと。
+
 **P4a で入れたもの**:
 
 - `isekai_p2p_core::seal` — §5.4 の封印と開封。`KdfParams::calibrate` は 64 MiB に固定し、

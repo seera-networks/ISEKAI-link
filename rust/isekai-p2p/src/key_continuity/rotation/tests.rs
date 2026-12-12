@@ -1,0 +1,557 @@
+//! The rotation against carriers played here: a Proxy that checks what it is
+//! handed the way an initiator would, and an Identity that answers from a
+//! script.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
+
+use super::super::{Carrier, Status};
+use super::*;
+
+const CHEAP: KdfParams = KdfParams {
+    m_kib: seal::MIN_M_KIB,
+    t: 1,
+    p: 1,
+};
+const PASSWORD: &[u8] = b"twelve chars";
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::parse("2026-12-12T10:00:00Z", &Rfc3339).unwrap()
+}
+
+/// A history issued and held by both carriers at seq 1, ready to rotate.
+fn issued(name: &str) -> (PathBuf, KeyContinuity, EndpointIdentity) {
+    let dir =
+        std::env::temp_dir().join(format!("isekai-key-rotation-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let kept = KeyContinuity::beside(&dir.join("endpoint.pem"));
+    let endpoint = EndpointIdentity::generate();
+    kept.issue_first(&endpoint, PASSWORD, CHEAP).unwrap();
+    for carrier in Carrier::ALL {
+        kept.mark_delivered(endpoint.endpoint_id(), carrier, 1)
+            .unwrap();
+    }
+    (dir, kept, endpoint)
+}
+
+/// The carriers, played.
+struct Played {
+    endpoint_id: String,
+    /// What the Proxy answers instead of checking, while there is any.
+    proxy_says: Mutex<VecDeque<Handed>>,
+    /// The history the Proxy holds, checked from the root on every publish.
+    proxy_holds: Mutex<Vec<Statement>>,
+    identity_says: Mutex<VecDeque<RotateAnswer>>,
+    identity_asked: Mutex<Vec<String>>,
+    history_says: Mutex<VecDeque<CurrentKey>>,
+}
+
+impl Played {
+    fn new(endpoint_id: &str) -> Self {
+        Self {
+            endpoint_id: endpoint_id.to_owned(),
+            proxy_says: Mutex::default(),
+            proxy_holds: Mutex::default(),
+            identity_says: Mutex::default(),
+            identity_asked: Mutex::default(),
+            history_says: Mutex::default(),
+        }
+    }
+
+    fn identity(self, answers: impl IntoIterator<Item = RotateAnswer>) -> Self {
+        self.identity_says.lock().unwrap().extend(answers);
+        self
+    }
+
+    fn history(self, answers: impl IntoIterator<Item = CurrentKey>) -> Self {
+        self.history_says.lock().unwrap().extend(answers);
+        self
+    }
+
+    fn proxy(self, answers: impl IntoIterator<Item = Handed>) -> Self {
+        self.proxy_says.lock().unwrap().extend(answers);
+        self
+    }
+
+    fn times_identity_asked(&self) -> usize {
+        self.identity_asked.lock().unwrap().len()
+    }
+}
+
+fn rotated(until: &str) -> RotateAnswer {
+    RotateAnswer::Rotated {
+        pop_accepted_until: Some(until.into()),
+        token: None,
+    }
+}
+
+impl RotationCarriers for Played {
+    async fn publish(&self, statements: &[&RawValue], new_key: &NextKey) -> Handed {
+        if let Some(said) = self.proxy_says.lock().unwrap().pop_front() {
+            return said;
+        }
+        let statements: Vec<Statement> = statements
+            .iter()
+            .map(|raw| serde_json::from_str(raw.get()).unwrap())
+            .collect();
+        // What an initiator would do with it, and the attestation's key is
+        // the head it pins.
+        let history = KeyHistory::new(&self.endpoint_id)
+            .apply(&statements)
+            .expect("the history verifies from the root");
+        assert_eq!(history.head().jwk.as_ref(), Some(&new_key.public_jwk()));
+        let seq = history.head().seq;
+        *self.proxy_holds.lock().unwrap() = statements;
+        Handed::Accepted { seq }
+    }
+
+    async fn rotate(&self, statement: &RawValue, new_key: &NextKey) -> RotateAnswer {
+        let parsed: Statement = serde_json::from_str(statement.get()).unwrap();
+        assert_eq!(parsed.new_jwk, new_key.public_jwk());
+        self.identity_asked
+            .lock()
+            .unwrap()
+            .push(statement.get().to_owned());
+        self.identity_says
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("Identity was asked more often than the test expected")
+    }
+
+    async fn current_key(&self) -> CurrentKey {
+        self.history_says
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("the key history was read more often than the test expected")
+    }
+}
+
+/// **The whole of it.** The history moves to seq 2 under the ML-DSA key the
+/// password opened, verifies from the root, is held by both carriers, and
+/// commits to a new sealed key the same password opens.
+#[tokio::test]
+async fn a_rotation_moves_the_history_to_the_sealed_key() {
+    let (dir, kept, endpoint) = issued("whole");
+    let id = endpoint.endpoint_id();
+    let committed = kept.sealed().unwrap().open(id, 1, PASSWORD).unwrap();
+
+    let started = kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    assert_eq!(
+        started,
+        Rotation {
+            seq: 2,
+            phase: Phase::Signed
+        }
+    );
+    // Kept before anything is out: the history's head is seq 2, and the
+    // carriers do not have it.
+    assert_eq!(
+        kept.status(id).unwrap(),
+        Status::Issued {
+            seq: 2,
+            waiting_for: vec![Carrier::Proxy, Carrier::Identity],
+            refused_by: Vec::new(),
+        }
+    );
+    assert_eq!(
+        kept.rotated_key(id).unwrap().unwrap().public_jwk(),
+        committed.public_jwk()
+    );
+    // Handed over by the rotation, not by the start-up hand-over, which
+    // would send it with no attestation and to Identity as no rotation.
+    assert!(kept.rotating(id).unwrap());
+
+    let carriers = Played::new(id).identity([rotated("2026-12-12T10:15:00Z")]);
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(advanced.proxy, Some(Handed::Accepted { seq: 2 }));
+    assert_eq!(
+        advanced.rotation.phase,
+        Phase::Rotated {
+            discard_old_after: "2026-12-12T10:15:00Z".into()
+        }
+    );
+    // Identity got the statement as it was kept.
+    let read = kept.read(id).unwrap().unwrap();
+    assert_eq!(
+        carriers.identity_asked.lock().unwrap()[0],
+        read.stored.statements[1].get()
+    );
+    assert_eq!(
+        kept.status(id).unwrap(),
+        Status::Issued {
+            seq: 2,
+            waiting_for: Vec::new(),
+            refused_by: Vec::new(),
+        }
+    );
+    let history = KeyHistory::new(id).apply(&read.statements).unwrap();
+    assert_eq!(history.head().jwk.as_ref(), Some(&committed.public_jwk()));
+
+    // The new sealed key is the one seq 2 commits to, and the same password
+    // opens it.
+    let checked = kept.check_next_key(id, PASSWORD).unwrap();
+    assert_eq!(checked.alg, "ML-DSA-65");
+
+    assert_eq!(
+        kept.active_keys(id).unwrap(),
+        ActiveKeys {
+            pop: KeyInUse::Rotated,
+            attest: KeyInUse::Rotated
+        }
+    );
+    // The old key stays until the tokens bound to it have run out.
+    assert!(!kept.old_key_discardable(id, now()).unwrap());
+    let later = OffsetDateTime::parse("2026-12-12T10:15:00Z", &Rfc3339).unwrap();
+    assert!(kept.old_key_discardable(id, later).unwrap());
+
+    // Done is done: nothing more is asked, and no second rotation starts
+    // before this one is put in place.
+    kept.advance_rotation(id, &carriers, now()).await.unwrap();
+    assert_eq!(carriers.times_identity_asked(), 1);
+    assert!(matches!(
+        kept.start_rotation(id, PASSWORD, CHEAP),
+        Err(ContinuityError::RotationKept { seq: 2 })
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The key moved to is kept in plaintext, so its file is the owner's alone.
+#[cfg(unix)]
+#[test]
+fn the_rotation_file_is_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let (dir, kept, endpoint) = issued("mode");
+    kept.start_rotation(endpoint.endpoint_id(), PASSWORD, CHEAP)
+        .unwrap();
+    let mode = std::fs::metadata(kept.rotation_path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "mode {mode:o}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Until the Proxy takes it, Identity is not asked, and both keys are the
+/// current one: no initiator can have pinned the new key yet.
+#[tokio::test]
+async fn identity_waits_for_the_proxy() {
+    let (dir, kept, endpoint) = issued("proxy-first");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+
+    let carriers = Played::new(id).proxy([Handed::Failed("down".into()), Handed::NotYet]);
+    for expected in [Handed::Failed("down".into()), Handed::NotYet] {
+        let advanced = kept
+            .advance_rotation(id, &carriers, now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(advanced.proxy, Some(expected));
+        assert_eq!(advanced.rotation.phase, Phase::Signed);
+    }
+    assert_eq!(carriers.times_identity_asked(), 0);
+    assert_eq!(
+        kept.active_keys(id).unwrap(),
+        ActiveKeys {
+            pop: KeyInUse::Current,
+            attest: KeyInUse::Current
+        }
+    );
+
+    // A fork stops it the same way, and says so.
+    let carriers = Played::new(id).proxy([Handed::Fork("409".into())]);
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(advanced.proxy.unwrap().needs_attention());
+    assert_eq!(advanced.rotation.phase, Phase::Signed);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Once the Proxy serves it, attestations are the new key's while PoP stays
+/// with the old; Identity saying "not now" leaves it there, to ask again.
+#[tokio::test]
+async fn between_the_carriers_the_new_key_attests() {
+    let (dir, kept, endpoint) = issued("between");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+
+    let carriers = Played::new(id).identity([
+        RotateAnswer::NotRotated("410 challenge-expired".into()),
+        rotated("2026-12-12T10:15:00Z"),
+    ]);
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(advanced.rotation.phase, Phase::Published);
+    assert_eq!(advanced.identity.as_deref(), Some("410 challenge-expired"));
+    assert_eq!(
+        kept.active_keys(id).unwrap(),
+        ActiveKeys {
+            pop: KeyInUse::Current,
+            attest: KeyInUse::Rotated
+        }
+    );
+    assert_eq!(
+        kept.status(id).unwrap(),
+        Status::Issued {
+            seq: 2,
+            waiting_for: vec![Carrier::Identity],
+            refused_by: Vec::new(),
+        }
+    );
+
+    // The Proxy is not asked again; Identity is.
+    let carriers_again = Played::new(id)
+        .proxy([Handed::Failed("must not be asked".into())])
+        .identity([rotated("2026-12-12T10:15:00Z")]);
+    let advanced = kept
+        .advance_rotation(id, &carriers_again, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(advanced.proxy.is_none());
+    assert!(matches!(advanced.rotation.phase, Phase::Rotated { .. }));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **A lost answer is settled by the key history, never by asking again.**
+/// The history names the new key: the rotation happened, and the old key is
+/// kept for [`OLD_KEY_GRACE`], since no answer named the time.
+#[tokio::test]
+async fn a_lost_answer_that_did_switch() {
+    let (dir, kept, endpoint) = issued("lost-switched");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let new_jkt = kept.rotated_key(id).unwrap().unwrap().jkt();
+
+    let carriers = Played::new(id)
+        .identity([RotateAnswer::Lost("connection reset".into())])
+        .history([CurrentKey::Thumbprint(new_jkt)]);
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        advanced.rotation.phase,
+        Phase::Rotated {
+            discard_old_after: "2026-12-12T11:00:00Z".into()
+        }
+    );
+    assert_eq!(carriers.times_identity_asked(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The history still names the old key: it did not switch, and is asked
+/// again -- on the next call, not in a loop within this one.
+#[tokio::test]
+async fn a_lost_answer_that_did_not_switch() {
+    let (dir, kept, endpoint) = issued("lost-not");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+
+    let carriers = Played::new(id)
+        .identity([
+            RotateAnswer::Lost("timed out".into()),
+            rotated("2026-12-12T10:15:00Z"),
+        ])
+        .history([CurrentKey::Thumbprint(endpoint.key().jkt())]);
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(advanced.rotation.phase, Phase::Published);
+    assert_eq!(carriers.times_identity_asked(), 1);
+
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(advanced.rotation.phase, Phase::Rotated { .. }));
+    assert_eq!(carriers.times_identity_asked(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An Endpoint that cannot read the key history stays unconfirmed, keeps
+/// both keys, and is never asked to rotate again while it is.
+#[tokio::test]
+async fn a_lost_answer_that_cannot_be_checked() {
+    let (dir, kept, endpoint) = issued("lost-unattended");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+
+    let carriers = Played::new(id)
+        .identity([RotateAnswer::Lost("timed out".into())])
+        .history([
+            CurrentKey::CannotLook("needs the owner's sign-in".into()),
+            CurrentKey::Failed("503".into()),
+        ]);
+    for _ in 0..2 {
+        let advanced = kept
+            .advance_rotation(id, &carriers, now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(advanced.rotation.phase, Phase::Unconfirmed);
+        assert!(advanced.identity.is_some());
+    }
+    assert_eq!(carriers.times_identity_asked(), 1);
+    assert_eq!(
+        kept.active_keys(id).unwrap(),
+        ActiveKeys {
+            pop: KeyInUse::Current,
+            attest: KeyInUse::Rotated
+        }
+    );
+    assert!(!kept
+        .old_key_discardable(id, now() + time::Duration::days(365))
+        .unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Refused for good after the Proxy already serves it: stuck, the old key
+/// kept with no end date, and Identity not asked again.
+#[tokio::test]
+async fn a_refusal_after_publishing_is_stuck() {
+    let (dir, kept, endpoint) = issued("stuck");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+
+    let carriers = Played::new(id).identity([RotateAnswer::Refused("409 key-already-used".into())]);
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        advanced.rotation.phase,
+        Phase::Stuck {
+            why: "409 key-already-used".into()
+        }
+    );
+    assert!(advanced
+        .rotation
+        .to_string()
+        .contains("a person has to look"));
+    kept.advance_rotation(id, &carriers, now()).await.unwrap();
+    assert_eq!(carriers.times_identity_asked(), 1);
+    assert_eq!(
+        kept.active_keys(id).unwrap(),
+        ActiveKeys {
+            pop: KeyInUse::Current,
+            attest: KeyInUse::Rotated
+        }
+    );
+    assert!(!kept
+        .old_key_discardable(id, now() + time::Duration::days(365))
+        .unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A crash after the rotation file was written and before the history and
+/// the sealed key followed it: the next call puts both in place.
+#[tokio::test]
+async fn a_crash_between_the_files_is_mended() {
+    let (dir, kept, endpoint) = issued("crash");
+    let id = endpoint.endpoint_id();
+    let log_before = std::fs::read(kept.log_path()).unwrap();
+    let next_before = std::fs::read(kept.next_key_path()).unwrap();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    std::fs::write(kept.log_path(), &log_before).unwrap();
+    std::fs::write(kept.next_key_path(), &next_before).unwrap();
+    assert_eq!(kept.read(id).unwrap().unwrap().head(), 1);
+
+    let carriers = Played::new(id).identity([rotated("2026-12-12T10:15:00Z")]);
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(advanced.rotation.phase, Phase::Rotated { .. }));
+    assert_eq!(kept.read(id).unwrap().unwrap().head(), 2);
+    kept.check_next_key(id, PASSWORD).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What cannot rotate is refused before anything is written.
+#[test]
+fn what_cannot_rotate_is_refused_up_front() {
+    // Not issued.
+    let (dir, kept, _) = issued("refusals");
+    let other = EndpointIdentity::generate();
+    std::fs::remove_file(kept.log_path()).unwrap();
+    assert!(matches!(
+        kept.start_rotation(other.endpoint_id(), PASSWORD, CHEAP),
+        Err(ContinuityError::NotIssued)
+    ));
+    let _ = std::fs::remove_dir_all(dir);
+
+    // The wrong password.
+    let (dir, kept, endpoint) = issued("wrong-password");
+    assert!(matches!(
+        kept.start_rotation(endpoint.endpoint_id(), b"not the password", CHEAP),
+        Err(ContinuityError::Seal(_))
+    ));
+    assert!(!kept.rotation_path().exists());
+    let _ = std::fs::remove_dir_all(dir);
+
+    // Identity refused the history for good (an ephemeral Endpoint).
+    let (dir, kept, endpoint) = issued("ephemeral");
+    let id = endpoint.endpoint_id();
+    {
+        let mut read = kept.read(id).unwrap().unwrap();
+        *read.stored.refused.of(Carrier::Identity) = 1;
+        read.stored.delivered.identity = 0;
+        kept.write(&read.stored).unwrap();
+    }
+    assert!(matches!(
+        kept.start_rotation(id, PASSWORD, CHEAP),
+        Err(ContinuityError::CannotRotate(_))
+    ));
+    assert!(!kept.rotation_path().exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A history committed to an EC key, from before ML-DSA, cannot rotate:
+/// Identity never takes ES256 as the target.
+#[test]
+fn an_ec_commitment_cannot_rotate() {
+    let (dir, kept, endpoint) = issued("ec");
+    let id = endpoint.endpoint_id();
+    let origin = endpoint.key();
+    let next = NextKey::Es256(EndpointKey::generate());
+    std::fs::write(
+        kept.next_key_path(),
+        serde_json::to_vec(&seal::seal(&next, id, 1, PASSWORD, CHEAP).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let thumbprint = jwk_thumbprint(&next.public_jwk()).unwrap();
+    let statement = Statement::sign(id, 1, &origin.jkt(), Some(origin), origin, &thumbprint);
+    let mut read = kept.read(id).unwrap().unwrap();
+    read.stored.statements =
+        vec![RawValue::from_string(serde_json::to_string(&statement).unwrap()).unwrap()];
+    kept.write(&read.stored).unwrap();
+
+    let refused = kept.start_rotation(id, PASSWORD, CHEAP).unwrap_err();
+    assert!(matches!(refused, ContinuityError::CannotRotate(_)));
+    assert!(refused.to_string().contains("ES256"));
+    assert!(!kept.rotation_path().exists());
+    let _ = std::fs::remove_dir_all(dir);
+}

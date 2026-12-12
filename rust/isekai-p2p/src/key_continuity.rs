@@ -18,6 +18,8 @@
 //! - `<key>.next-key.json`: the next key, sealed under a password that is not
 //!   kept anywhere ([`isekai_p2p_core::seal`]). The statement at the head
 //!   commits to it; it is what the next rotation is signed with.
+//! - `<key>.rotation.json`: a rotation under way, or done and not yet put in
+//!   place -- including **the key it moves to, in plaintext** ([`rotation`]).
 //!
 //! # The order
 //!
@@ -26,12 +28,12 @@
 //! published commitment to a key that is nowhere. Once the statement is kept,
 //! it is sent as it is, to each carrier, until each has said yes.
 //!
-//! # Seq 1 only, for now
+//! # Seq 1, and the rotations after it
 //!
 //! Seq 1 keeps the key: the origin key signs a statement that names itself and
 //! commits to the next one, which is what closes the window the origin key
 //! alone leaves open (spec "seq 1 の弱さと、その塞ぎ方"). The rotation that
-//! changes the key (seq 2 onwards, P4c) builds on what is here.
+//! changes the key (seq 2 onwards) is [`rotation`].
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -48,6 +50,12 @@ use serde_json::value::RawValue;
 
 use crate::config::P2pConfig;
 use crate::secret::{create_secret, write_secret};
+
+mod rotation;
+pub use rotation::{
+    ActiveKeys, Advanced, CurrentKey, KeyInUse, Phase, RotateAnswer, Rotation, RotationCarriers,
+    OLD_KEY_GRACE,
+};
 
 /// Who an Endpoint's history is handed to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -343,6 +351,16 @@ pub enum ContinuityError {
     /// Writing failed.
     #[error("{0:#}")]
     Write(anyhow::Error),
+    /// A rotation is kept already -- under way, or done and waiting for its
+    /// key to be put in place (P6). One at a time.
+    #[error("a rotation to seq {seq} is kept already; it has to finish before another can start")]
+    RotationKept {
+        /// The statement it makes the head.
+        seq: u64,
+    },
+    /// This history cannot rotate, and waiting does not change that.
+    #[error("this Endpoint's key cannot be rotated: {0}")]
+    CannotRotate(String),
 }
 
 /// The history file, as written.
@@ -404,6 +422,7 @@ static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub struct KeyContinuity {
     log: PathBuf,
     next: PathBuf,
+    rotation: PathBuf,
 }
 
 /// `<key>` with `suffix` added to its file name.
@@ -419,6 +438,7 @@ impl KeyContinuity {
         Self {
             log: beside(key_path, ".key-log.json"),
             next: beside(key_path, ".next-key.json"),
+            rotation: beside(key_path, ".rotation.json"),
         }
     }
 
@@ -646,16 +666,32 @@ impl KeyContinuity {
     /// For an Endpoint starting up, and right after [`Self::issue_first`].
     /// Takes an Endpoint Token of its own for the Proxy. A carrier that cannot
     /// be reached is [`Handed::Failed`] rather than an error, so the other is
-    /// still tried. `Ok(empty)` when nothing is waiting, or nothing is issued.
+    /// still tried. `Ok(empty)` when nothing is waiting, or nothing is issued,
+    /// or the head is a rotation's ([`Self::advance_rotation`] hands that).
     pub async fn hand_to_carriers(
         &self,
         cfg: &P2pConfig,
     ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
+        if self.rotating(cfg.endpoint.endpoint_id())? {
+            return Ok(Vec::new());
+        }
         let waiting = match self.status(cfg.endpoint.endpoint_id())? {
             Status::Unissued => return Ok(Vec::new()),
             Status::Issued { waiting_for, .. } => waiting_for,
         };
         self.hand_to(cfg, waiting).await
+    }
+
+    /// Whether the head is a rotation's statement, which goes to the Proxy
+    /// with an attestation by the new key and to Identity as the rotation
+    /// itself -- [`Self::advance_rotation`]'s to hand over, not this file's.
+    fn rotating(&self, endpoint_id: &str) -> Result<bool, ContinuityError> {
+        Ok(match self.rotation(endpoint_id)? {
+            None => false,
+            Some(rotation) => self
+                .read(endpoint_id)?
+                .is_some_and(|read| read.head() == rotation.seq),
+        })
     }
 
     /// [`Self::hand_to_carriers`], and to the carriers that refused the head
@@ -666,6 +702,9 @@ impl KeyContinuity {
         &self,
         cfg: &P2pConfig,
     ) -> Result<Vec<(Carrier, Handed)>, ContinuityError> {
+        if self.rotating(cfg.endpoint.endpoint_id())? {
+            return Ok(Vec::new());
+        }
         let carriers = match self.status(cfg.endpoint.endpoint_id())? {
             Status::Unissued => return Ok(Vec::new()),
             Status::Issued {
@@ -718,10 +757,13 @@ impl KeyContinuity {
                 if head.statement.seq != 1
                     || jkt_of(&head.statement.new_jwk).as_deref() != Some(&current)
                 {
-                    return Handed::Failed(
-                        "only a seq 1 that keeps the key in use can be handed to Identity yet"
-                            .into(),
-                    );
+                    // A later statement reaches Identity as the rotation it
+                    // records (`advance_rotation`), and only that way.
+                    return Handed::Failed(format!(
+                        "seq {} goes to Identity with the rotation that makes it the head; only \
+                         a seq 1 that keeps the key in use is handed over on its own",
+                        head.statement.seq
+                    ));
                 }
                 match crate::config::hand_identity_statement(cfg, &head.raw).await {
                     Ok(accepted) => Handed::Accepted { seq: accepted.seq },
