@@ -47,8 +47,8 @@ pub use auth::{
     AssertionSource, Auth0TokenSource, Credential, Enrollment, StaticAuth0Token, TokenStoreError,
 };
 pub use config::{
-    issue_endpoint_token, list_policies, load_or_generate_key, policy_stream, proxy_client,
-    P2pConfig, PolicyStream,
+    endpoint_id_path, issue_endpoint_token, list_policies, load_endpoint,
+    load_or_generate_endpoint, policy_stream, proxy_client, P2pConfig, PolicyStream,
 };
 // **Named by `SessionError::Relay`**, so a caller that matches on it needs
 // this type too -- and a caller of `isekai-sdk` needs it without naming
@@ -148,8 +148,8 @@ pub mod agent {
     // **The public address's own bind** (`docs/public_listener_client_plan.md`
     // P1). Reached from outside this crate, by the example P4 asks for.
     pub use isekai_p2p_core::bind::{open_public_bind_session, BindSession, MasqueClientEvent};
-    pub use isekai_p2p_core::endpoint::EndpointKey;
     pub use isekai_p2p_core::endpoint::ENDPOINT_ID_PREFIX;
+    pub use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
     /// Whether a peer certificate names the host that was dialled (#134).
     pub use isekai_p2p_core::hostname::certificate_matches;
     pub use isekai_p2p_core::identity::{

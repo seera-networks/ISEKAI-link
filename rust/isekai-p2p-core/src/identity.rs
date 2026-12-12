@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::endpoint::EndpointKey;
+use crate::endpoint::EndpointIdentity;
 use crate::pop;
 use crate::proxy::ControlPlaneTransport;
 
@@ -264,7 +264,7 @@ pub enum RevokeAuth<'a> {
         /// **This Endpoint and no other.** The PoP signed with it is the
         /// proof, so a leaked enrolment key alone stops nothing — not the
         /// other Endpoints it grew, and not an attended one.
-        endpoint: &'a EndpointKey,
+        endpoint: &'a EndpointIdentity,
     },
 }
 
@@ -1069,7 +1069,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn register_challenge(
         &self,
         auth0_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
     ) -> Result<Challenge, IdentityError> {
         let body = json!({
             "endpoint_id": key.endpoint_id(),
@@ -1088,13 +1088,13 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn register(
         &self,
         auth0_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         challenge: &Challenge,
         device_name: Option<&str>,
     ) -> Result<Registration, IdentityError> {
         let endpoint_id = key.endpoint_id();
         let timestamp = now_rfc3339()?;
-        let signature = sign_challenge(key, &challenge.challenge, &endpoint_id, &timestamp);
+        let signature = sign_challenge(key, &challenge.challenge, endpoint_id, &timestamp);
         let mut body = json!({
             "challenge_id": challenge.challenge_id,
             "endpoint_id": endpoint_id,
@@ -1121,7 +1121,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn issue_token(
         &self,
         auth0_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         narrowing: &Narrowing,
         ttl: Option<i64>,
     ) -> Result<EndpointToken, IdentityError> {
@@ -1196,14 +1196,14 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn refresh_token(
         &self,
         auth: IdentityAuth<'_>,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         challenge: &Challenge,
         gateways: Option<&[String]>,
         ttl: Option<i64>,
     ) -> Result<EndpointToken, IdentityError> {
         let endpoint_id = key.endpoint_id();
         let timestamp = now_rfc3339()?;
-        let signature = sign_challenge(key, &challenge.challenge, &endpoint_id, &timestamp);
+        let signature = sign_challenge(key, &challenge.challenge, endpoint_id, &timestamp);
         let mut body = json!({
             "challenge_id": challenge.challenge_id,
             "endpoint_id": endpoint_id,
@@ -1234,7 +1234,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn enroll_challenge(
         &self,
         auth: IdentityAuth<'_>,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
     ) -> Result<Challenge, IdentityError> {
         let mut body = json!({
             "endpoint_id": key.endpoint_id(),
@@ -1271,14 +1271,14 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn enroll(
         &self,
         auth: IdentityAuth<'_>,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         challenge: &Challenge,
         device_name: Option<&str>,
         ttl: Option<i64>,
     ) -> Result<Enrolled, IdentityError> {
         let endpoint_id = key.endpoint_id();
         let timestamp = now_rfc3339()?;
-        let signature = sign_challenge(key, &challenge.challenge, &endpoint_id, &timestamp);
+        let signature = sign_challenge(key, &challenge.challenge, endpoint_id, &timestamp);
         let mut body = json!({
             "challenge_id": challenge.challenge_id,
             "endpoint_id": endpoint_id,
@@ -1321,7 +1321,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn policy_stream(
         &self,
         endpoint_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         after: Option<i64>,
     ) -> Result<tokio::sync::mpsc::Receiver<PolicyEvent>, IdentityError>
     where
@@ -1499,7 +1499,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn list_policies(
         &self,
         endpoint_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
     ) -> Result<PolicySnapshot, IdentityError> {
         let path = "/v1/policies";
         let pop = pop::sign_request(key, "GET", path, &[]);
@@ -1680,7 +1680,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         &self,
         path: &str,
         auth: IdentityAuth<'_>,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         body: Value,
     ) -> Result<R, IdentityError> {
         let bytes = serde_json::to_vec(&body).expect("json body serializes");
@@ -1787,7 +1787,7 @@ fn encode_query(value: &str) -> String {
 /// Sign a registration/refresh challenge (spec §4.3): a base64url(DER)
 /// signature over the concatenation `challenge ‖ endpoint_id ‖ timestamp`.
 pub fn sign_challenge(
-    key: &EndpointKey,
+    key: &EndpointIdentity,
     challenge: &str,
     endpoint_id: &str,
     timestamp: &str,
@@ -1846,14 +1846,14 @@ mod tests {
 
     #[test]
     fn challenge_signature_is_der_and_verifies() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let endpoint_id = key.endpoint_id();
-        let sig_b64 = sign_challenge(&key, "chal-value", &endpoint_id, "2026-07-13T00:00:00Z");
+        let sig_b64 = sign_challenge(&key, "chal-value", endpoint_id, "2026-07-13T00:00:00Z");
         let der = URL_SAFE_NO_PAD.decode(sig_b64).unwrap();
         let sig = Signature::from_der(&der).unwrap();
         let public = crate::endpoint::public_from_jwk(&key.public_jwk()).unwrap();
         let vk = p256::ecdsa::VerifyingKey::from(public);
-        let msg = signed_message("chal-value", &endpoint_id, "2026-07-13T00:00:00Z");
+        let msg = signed_message("chal-value", endpoint_id, "2026-07-13T00:00:00Z");
         assert!(vk.verify(&msg, &sig).is_ok());
     }
 

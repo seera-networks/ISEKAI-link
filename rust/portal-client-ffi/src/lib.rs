@@ -21,9 +21,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use isekai_sdk::{
-    redeems_as, Auth0Config, Auth0TokenSource, Auth0Tokens, Credential, Deadlines, EndpointKey,
-    Narrowing, P2pConfig, Redeemed, RefreshingAuth0Token, Sdk, ENROLLMENT_KEY_PREFIX,
-    PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
+    redeems_as, Auth0Config, Auth0TokenSource, Auth0Tokens, Credential, Deadlines,
+    EndpointIdentity, EndpointKey, Narrowing, P2pConfig, Redeemed, RefreshingAuth0Token, Sdk,
+    ENROLLMENT_KEY_PREFIX, PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
 };
 use portal_core::session::{connect as session_connect, Reach};
 use tokio::runtime::Runtime;
@@ -122,10 +122,16 @@ pub fn generate_endpoint_key_pem() -> Result<String, PortalError> {
         .map_err(|e| PortalError::InvalidKey(e.to_string()))
 }
 
+/// The Endpoint ID a PEM key derives to.
+///
+/// **The ID of an Endpoint whose first key this is** (seq 0). That is every
+/// key this app holds today, because nothing replaces one yet; once something
+/// does (`docs/pqc_key_continuity_plan.md`), the ID is the one stored the first
+/// time and this is only how that first value is made.
 #[uniffi::export]
 pub fn endpoint_id_of(pem: String) -> Result<String, PortalError> {
     EndpointKey::from_pkcs8_pem(&pem)
-        .map(|k| k.endpoint_id())
+        .map(|k| k.derive_endpoint_id())
         .map_err(|e| PortalError::InvalidKey(e.to_string()))
 }
 
@@ -181,7 +187,11 @@ fn build_p2p_config(
             named => named.to_owned(),
         }),
         token_ttl: None,
-        key,
+        // **As its first key**, which is what `endpoint_id_of` assumes too:
+        // the app does not store the ID beside the key yet. It has to before a
+        // key can be replaced -- the follow-up to P1 in
+        // `docs/pqc_key_continuity_plan.md`.
+        endpoint: EndpointIdentity::first(key),
         narrowing: Narrowing {
             // **Empty means the ceiling, not "no protocols".** `None` is what
             // asks for everything the user is entitled to, which is what this

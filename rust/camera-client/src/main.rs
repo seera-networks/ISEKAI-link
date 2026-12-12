@@ -266,8 +266,8 @@ impl MyApp {
     /// Load (or generate) the Endpoint key and show its id, so the operator can
     /// give it to the server before it issues a capability.
     fn load_endpoint_id(&mut self) {
-        match camera_core::load_or_generate_key(std::path::Path::new(&self.key_path)) {
-            Ok(key) => self.my_endpoint_id = Some(key.endpoint_id()),
+        match camera_core::load_or_generate_endpoint(std::path::Path::new(&self.key_path)) {
+            Ok(endpoint) => self.my_endpoint_id = Some(endpoint.endpoint_id().to_owned()),
             Err(e) => self.p2p_shared.lock().unwrap().status = format!("key error: {e:#}"),
         }
     }
@@ -551,7 +551,8 @@ impl MyApp {
     /// The config the control-plane calls need. Same values the connect uses;
     /// built here so listing and pairing do not have to wait for a connection.
     fn p2p_config(&self) -> anyhow::Result<P2pConfig> {
-        let key = camera_core::load_or_generate_key(std::path::Path::new(&self.key_path))?;
+        let endpoint =
+            camera_core::load_or_generate_endpoint(std::path::Path::new(&self.key_path))?;
         Ok(P2pConfig {
             narrowing: Default::default(),
             identity_url: self.identity_url.clone(),
@@ -571,7 +572,7 @@ impl MyApp {
             protocol: self.protocol.clone(),
             device_name: Some("camera-client".to_string()),
             token_ttl: None,
-            key,
+            endpoint,
         })
     }
 

@@ -258,7 +258,7 @@ pub async fn sign_in(common: &Common, device_name: &str) -> Result<P2pConfig, Fa
         protocol: PROTOCOL.to_owned(),
         device_name: Some(device_name.to_owned()),
         token_ttl: None,
-        key: isekai_sdk::load_or_generate_key(&common.key)?,
+        endpoint: isekai_sdk::load_or_generate_endpoint(&common.key)?,
         // Everything this account is entitled to. A narrowing is what an app
         // reaches for when a stolen token should not open the rest of a
         // person's access; it is not what an example needs.

@@ -59,7 +59,8 @@ use anyhow::Context as _;
 // it: `agent` is where this crate gathers the `isekai-p2p-core` names its API
 // speaks in.
 use crate::agent::{
-    attest, Attestation, EndpointKey, IssuedCertificate, MasqueH3Transport, ProxyClient, ProxyError,
+    attest, Attestation, EndpointIdentity, IssuedCertificate, MasqueH3Transport, ProxyClient,
+    ProxyError,
 };
 use crate::secret::write_secret;
 use isekai_p2p_core::outcome::{Outcome, Reading};
@@ -211,7 +212,7 @@ impl CertificateError {
 /// as it did before any of this existed.
 pub async fn issue(
     proxy: &ProxyClient<MasqueH3Transport>,
-    endpoint_key: &EndpointKey,
+    endpoint_key: &EndpointIdentity,
     key: &KeyPair,
 ) -> Result<Option<EndpointCert>, CertificateError> {
     let parameters =

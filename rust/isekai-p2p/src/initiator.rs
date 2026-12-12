@@ -526,7 +526,7 @@ impl PeerDirectory {
     pub fn open_with_token(cfg: &P2pConfig, endpoint_token: &str) -> anyhow::Result<Self> {
         let proxy = ProxyClient::new(
             MasqueH3Transport::connect(&cfg.proxy_url)?,
-            cfg.key.clone(),
+            cfg.endpoint.clone(),
             endpoint_token,
         );
         let renewal = Arc::new(spawn_token_renewal(cfg.clone(), proxy.clone(), None));
@@ -829,7 +829,7 @@ impl InitiatorSession {
             MasqueH3Transport::connect(&cfg.proxy_url).map_err(|e| {
                 SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT)
             })?,
-            cfg.key.clone(),
+            cfg.endpoint.clone(),
             endpoint_token,
         );
         Self::connect_over(
@@ -1201,7 +1201,7 @@ async fn attach(
     let handle = open_connect_relay(
         &cfg.proxy_url,
         &proxy.endpoint_token(),
-        &cfg.key,
+        &cfg.endpoint,
         &connection.connection_id,
         &relay.masque_uri,
         local_bind,

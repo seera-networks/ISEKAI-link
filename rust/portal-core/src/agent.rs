@@ -199,8 +199,7 @@ async fn revoke_now(cfg: &isekai_p2p::P2pConfig) -> anyhow::Result<()> {
     if !cfg.credential.may_have_registered() {
         return Ok(());
     }
-    let endpoint_id = cfg.key.endpoint_id();
-    let endpoint_id = endpoint_id.as_str();
+    let endpoint_id = cfg.endpoint_id();
     let token = cfg
         .credential
         .current_auth0_token()
@@ -484,7 +483,7 @@ mod tests {
             protocol: "isekai-portal-v1".to_owned(),
             device_name: None,
             token_ttl: None,
-            key: isekai_p2p::agent::EndpointKey::generate(),
+            endpoint: isekai_p2p::agent::EndpointIdentity::generate(),
             narrowing: Default::default(),
         };
         assert!(!cfg.credential.may_have_registered());

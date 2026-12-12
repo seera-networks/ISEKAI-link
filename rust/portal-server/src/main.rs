@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use isekai_p2p::agent::{set_excluded_local_prefixes, ExcludedPrefixes};
 use isekai_p2p::agent::{MasqueH3Transport, ProxyClient};
-use isekai_p2p::{load_or_generate_key, AcceptPolicy, P2pConfig};
+use isekai_p2p::{load_or_generate_endpoint, AcceptPolicy, P2pConfig};
 use tokio_util::sync::CancellationToken;
 
 /// Forward local TCP and UDP services to authorised peers over ISEKAI link.
@@ -216,9 +216,10 @@ struct Args {
     /// device display name recorded at registration
     #[argh(option)]
     device_name: Option<String>,
-    /// path to this Endpoint's signing key. Generated on first use; keep it,
-    /// because a new one is a new Endpoint ID and every capability issued for
-    /// the old one stops meaning anything. Not needed with --example-config
+    /// path to this Endpoint's signing key. Generated on first use, with the
+    /// Endpoint ID stored beside it as `<path>.id`; keep both, because a new
+    /// key is a new Endpoint ID and every capability issued for the old one
+    /// stops meaning anything. Not needed with --example-config
     #[argh(option, default = "PathBuf::from(\"portal-server.pem\")")]
     key: PathBuf,
     /// path to the certificate key this device keeps. Defaults to the Endpoint
@@ -1360,7 +1361,7 @@ async fn config(args: &Args, tokens: &std::path::Path) -> anyhow::Result<P2pConf
         // asks for a current Auth0 token instead of reusing one that expired.
         isekai_p2p::Credential::auth0(auth.token, auth.source, args.register)
     };
-    let key = load_or_generate_key(&args.key)?;
+    let endpoint = load_or_generate_endpoint(&args.key)?;
     Ok(P2pConfig {
         narrowing: Default::default(),
         identity_url: args.identity_url.clone(),
@@ -1370,7 +1371,7 @@ async fn config(args: &Args, tokens: &std::path::Path) -> anyhow::Result<P2pConf
         protocol: args.protocol.clone(),
         device_name: args.device_name.clone(),
         token_ttl: None,
-        key,
+        endpoint,
     })
 }
 

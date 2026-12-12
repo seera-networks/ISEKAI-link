@@ -25,7 +25,7 @@ use std::time::Duration;
 use isekai_p2p_core::bind::{
     open_bind_session, BindSession, InboundActivity, MasqueClientEvent, RelayOptions,
 };
-use isekai_p2p_core::endpoint::EndpointKey;
+use isekai_p2p_core::endpoint::EndpointIdentity;
 use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
 use isekai_p2p_core::proxy::{
     reading, Capability, ConnectionStateFilter, Grant, ListenerEvent, PairingCode, PeerConnection,
@@ -55,7 +55,7 @@ pub struct ListenerSession {
     /// This Endpoint's id.
     pub endpoint_id: String,
     proxy_url: String,
-    key: EndpointKey,
+    key: EndpointIdentity,
     forward_to: SocketAddr,
     proxy: ProxyClient<MasqueH3Transport>,
     protocol: String,
@@ -448,7 +448,7 @@ impl ListenerSession {
             MasqueH3Transport::connect(&cfg.proxy_url).map_err(|e| {
                 SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::LISTENER_CREATE)
             })?,
-            cfg.key.clone(),
+            cfg.endpoint.clone(),
             endpoint_token,
         );
         let listener = proxy
@@ -470,9 +470,9 @@ impl ListenerSession {
         );
         Ok(Self {
             listener_id: listener.listener_id,
-            endpoint_id: cfg.endpoint_id(),
+            endpoint_id: cfg.endpoint_id().to_owned(),
             proxy_url: cfg.proxy_url.clone(),
-            key: cfg.key.clone(),
+            key: cfg.endpoint.clone(),
             forward_to,
             proxy,
             protocol: cfg.protocol.clone(),

@@ -28,7 +28,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::endpoint::{EndpointKey, endpoint_id_from_jwk, verify_b64url};
+use crate::endpoint::{EndpointIdentity, ThumbprintError, endpoint_id_from_jwk, verify_b64url};
 
 /// The first line of the signed string.
 ///
@@ -73,18 +73,23 @@ fn canonical_string(
     format!("{DOMAIN}\n{endpoint_id}\n{hostname}\n{spki_sha256}\n{expires_at}")
 }
 
-/// Sign a statement about the certificate `key`'s Endpoint is asking for.
+/// Sign a statement about the certificate `endpoint` is asking for.
+///
+/// **Under the Endpoint's stored ID, not one derived from the key.** The two
+/// are the same until the key is replaced; after that the derived one names
+/// nobody, and a verifier that pins the Endpoint by its key history checks
+/// the statement against the name it paired with.
 pub fn attest(
-    key: &EndpointKey,
+    endpoint: &EndpointIdentity,
     hostname: &str,
     spki_sha256: &str,
     expires_at: &str,
 ) -> Attestation {
-    let message = canonical_string(&key.endpoint_id(), hostname, spki_sha256, expires_at);
+    let message = canonical_string(endpoint.endpoint_id(), hostname, spki_sha256, expires_at);
     Attestation {
-        jwk: key.public_jwk(),
+        jwk: endpoint.public_jwk(),
         expires_at: expires_at.to_owned(),
-        signature: key.sign_b64url(message.as_bytes()),
+        signature: endpoint.sign_b64url(message.as_bytes()),
     }
 }
 
@@ -104,6 +109,8 @@ pub enum AttestationError {
     Expired(String),
     #[error("the expiry ({0}) cannot be read")]
     UnreadableExpiry(String),
+    #[error("the statement's key cannot be read: {0}")]
+    UnreadableKey(#[from] ThumbprintError),
 }
 
 /// Check a statement about `spki_sha256`, for `hostname`, from
@@ -126,7 +133,7 @@ pub fn verify(
     spki_sha256: &str,
     now: OffsetDateTime,
 ) -> Result<(), AttestationError> {
-    let signer = endpoint_id_from_jwk(&attestation.jwk);
+    let signer = endpoint_id_from_jwk(&attestation.jwk)?;
     if signer != peer_endpoint {
         return Err(AttestationError::WrongEndpoint {
             expected: peer_endpoint.to_owned(),
@@ -161,9 +168,9 @@ mod tests {
 
     #[test]
     fn a_statement_verifies_against_the_endpoint_that_signed_it() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, EXPIRES);
-        assert_eq!(verify(&a, &key.endpoint_id(), HOST, SPKI, now()), Ok(()));
+        assert_eq!(verify(&a, key.endpoint_id(), HOST, SPKI, now()), Ok(()));
     }
 
     /// The whole point. A proxy can obtain a valid certificate for the same
@@ -171,10 +178,10 @@ mod tests {
     /// cannot sign as the target's Endpoint.
     #[test]
     fn a_statement_about_another_key_does_not_verify() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, EXPIRES);
         assert_eq!(
-            verify(&a, &key.endpoint_id(), HOST, "another-key", now()),
+            verify(&a, key.endpoint_id(), HOST, "another-key", now()),
             Err(AttestationError::BadSignature),
         );
     }
@@ -182,16 +189,10 @@ mod tests {
     /// Naming a different host does not let a statement be replayed onto it.
     #[test]
     fn a_statement_for_another_host_does_not_verify() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, EXPIRES);
         assert_eq!(
-            verify(
-                &a,
-                &key.endpoint_id(),
-                "other.p2p.isekai.tools",
-                SPKI,
-                now()
-            ),
+            verify(&a, key.endpoint_id(), "other.p2p.isekai.tools", SPKI, now()),
             Err(AttestationError::BadSignature),
         );
     }
@@ -200,11 +201,11 @@ mod tests {
     /// known to be the named Endpoint's own words.
     #[test]
     fn a_statement_from_another_endpoint_is_rejected_as_such() {
-        let key = EndpointKey::generate();
-        let other = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
+        let other = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, EXPIRES);
         assert!(matches!(
-            verify(&a, &other.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, other.endpoint_id(), HOST, SPKI, now()),
             Err(AttestationError::WrongEndpoint { .. }),
         ));
     }
@@ -213,22 +214,22 @@ mod tests {
     /// which is caught before the signature is even looked at.
     #[test]
     fn the_signer_is_taken_from_the_key_and_not_from_a_field() {
-        let key = EndpointKey::generate();
-        let other = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
+        let other = EndpointIdentity::generate();
         let mut a = attest(&key, HOST, SPKI, EXPIRES);
         a.jwk = other.public_jwk();
         assert!(matches!(
-            verify(&a, &key.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, key.endpoint_id(), HOST, SPKI, now()),
             Err(AttestationError::WrongEndpoint { .. }),
         ));
     }
 
     #[test]
     fn an_expired_statement_is_refused() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let a = attest(&key, HOST, SPKI, "2020-01-01T00:00:00Z");
         assert_eq!(
-            verify(&a, &key.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, key.endpoint_id(), HOST, SPKI, now()),
             Err(AttestationError::Expired("2020-01-01T00:00:00Z".to_owned())),
         );
     }
@@ -237,13 +238,46 @@ mod tests {
     /// extending the statement.
     #[test]
     fn the_expiry_cannot_be_pushed_out_afterwards() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let mut a = attest(&key, HOST, SPKI, "2020-01-01T00:00:00Z");
         a.expires_at = EXPIRES.to_owned();
         assert_eq!(
-            verify(&a, &key.endpoint_id(), HOST, SPKI, now()),
+            verify(&a, key.endpoint_id(), HOST, SPKI, now()),
             Err(AttestationError::BadSignature),
         );
+    }
+
+    /// The statement is made under the stored ID. For a first key that is the
+    /// derived one, which is what keeps today's verifier (P2 changes it)
+    /// accepting it; for a replaced key it is the name, not the derivation.
+    #[test]
+    fn a_statement_is_signed_under_the_stored_id() {
+        use crate::endpoint::EndpointKey;
+        let key = EndpointKey::generate();
+        let stored = EndpointKey::generate().derive_endpoint_id();
+        let endpoint = EndpointIdentity::new(stored.clone(), key.clone()).unwrap();
+        let a = attest(&endpoint, HOST, SPKI, EXPIRES);
+        let under_stored = canonical_string(&stored, HOST, SPKI, EXPIRES);
+        assert!(verify_b64url(&a.jwk, under_stored.as_bytes(), &a.signature));
+        let under_derived = canonical_string(&key.derive_endpoint_id(), HOST, SPKI, EXPIRES);
+        assert!(!verify_b64url(
+            &a.jwk,
+            under_derived.as_bytes(),
+            &a.signature
+        ));
+    }
+
+    /// A key the thumbprint cannot cover is refused as unreadable, rather than
+    /// derived to the ID of an empty key.
+    #[test]
+    fn a_statement_with_an_unreadable_key_is_refused() {
+        let key = EndpointIdentity::generate();
+        let mut a = attest(&key, HOST, SPKI, EXPIRES);
+        a.jwk.as_object_mut().unwrap().remove("y");
+        assert!(matches!(
+            verify(&a, key.endpoint_id(), HOST, SPKI, now()),
+            Err(AttestationError::UnreadableKey(_))
+        ));
     }
 
     /// A PoP signature and this one use the same key and algorithm; only the

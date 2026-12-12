@@ -19,7 +19,7 @@ use camera_core::{
     new_registration, receive_frames_with, InitiatorSession, Narrowing, P2pConfig, PathEvent,
     RelayOptions, VideoRecvOptions,
 };
-use isekai_p2p_core::endpoint::EndpointKey;
+use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -698,8 +698,7 @@ fn directory_config(
         protocol: config.protocol.clone(),
         device_name: device_name_of(config),
         token_ttl: None,
-        key: EndpointKey::from_pkcs8_pem(endpoint_key_pem)
-            .map_err(|e| ClientError::InvalidKey(e.to_string()))?,
+        endpoint: endpoint_of_pem(endpoint_key_pem)?,
         narrowing: narrowing_of(config),
     })
 }
@@ -848,10 +847,27 @@ pub fn generate_endpoint_key_pem() -> Result<String, ClientError> {
 
 /// Derive the Endpoint ID (`ep:...`) from a PKCS#8 PEM key — the value the
 /// camera server authorizes when issuing a capability.
+///
+/// **The ID of an Endpoint whose first key this is** (seq 0). That is every
+/// key this app holds today, because nothing replaces one yet; once something
+/// does (`docs/pqc_key_continuity_plan.md`), the ID is the one stored the first
+/// time and this is only how that first value is made.
 #[uniffi::export]
 pub fn endpoint_id_of(pem: String) -> Result<String, ClientError> {
     EndpointKey::from_pkcs8_pem(&pem)
-        .map(|k| k.endpoint_id())
+        .map(|k| k.derive_endpoint_id())
+        .map_err(|e| ClientError::InvalidKey(e.to_string()))
+}
+
+/// The Endpoint a PEM key from the app's store names.
+///
+/// **As its first key**, which is what [`endpoint_id_of`] assumes too: the app
+/// does not store the ID beside the key yet. It has to before a key can be
+/// replaced, and the follow-up to P1 in `docs/pqc_key_continuity_plan.md` is
+/// where that is done.
+fn endpoint_of_pem(pem: &str) -> Result<EndpointIdentity, ClientError> {
+    EndpointKey::from_pkcs8_pem(pem)
+        .map(EndpointIdentity::first)
         .map_err(|e| ClientError::InvalidKey(e.to_string()))
 }
 
@@ -882,8 +898,7 @@ pub fn connect(
     // layer. Production leaves it unset so real certificates are validated.
     apply_insecure_skip_verify(config.insecure_skip_verify);
 
-    let key = EndpointKey::from_pkcs8_pem(&endpoint_key_pem)
-        .map_err(|e| ClientError::InvalidKey(e.to_string()))?;
+    let endpoint = endpoint_of_pem(&endpoint_key_pem)?;
     check_narrowing(&config)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -916,7 +931,7 @@ pub fn connect(
         ),
         protocol: config.protocol,
         token_ttl: None,
-        key,
+        endpoint,
     };
 
     let local_bind = "127.0.0.1:0"

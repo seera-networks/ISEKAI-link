@@ -131,8 +131,9 @@ public deployment:
 Tick **`Register endpoint on open`** the first time, when the key is new — that
 is what introduces this device to the Identity API. Leave it off afterwards.
 
-**Keep `camera-server-endpoint.pem`.** A new key is a new Endpoint ID, and every
-device paired against the old one stops being able to connect.
+**Keep `camera-server-endpoint.pem`**, and the `camera-server-endpoint.pem.id`
+written beside it. A new key is a new Endpoint ID, and every device paired
+against the old one stops being able to connect.
 
 Press **`🔌 Open`**. The app creates its Peer Listener and reports:
 
@@ -287,12 +288,15 @@ Written next to wherever the app was started, and `0600`.
 | File | What it is |
 | --- | --- |
 | `camera-server-endpoint.pem` | The camera's Endpoint key. **A long-lived secret; do not copy it anywhere.** |
+| `camera-server-endpoint.pem.id` | The camera's Endpoint ID, derived from its first key and kept. Not a secret; keep it with the key. |
 | `camera-server-endpoint-video-tls.pem` | The TLS key for the video connection. **Generated on the device and never sent.** |
 | `camera-server-auth0.json` | The saved sign-in. A refresh token mints access tokens until it is revoked. |
 | `camera-client-endpoint.pem` | The viewer's Endpoint key. |
+| `camera-client-endpoint.pem.id` | The viewer's Endpoint ID. |
 | `camera-client-auth0.json` | The viewer's saved sign-in. |
 
-`.gitignore` ignores `*.pem`, so none of these can be committed by accident.
+`.gitignore` ignores `*.pem` and `*.pem.id`, so none of these can be committed by
+accident.
 
 **The video TLS key never leaves the device.** Only a certificate request goes
 out — a public key and a name. The relay carries the video's ciphertext, so a
