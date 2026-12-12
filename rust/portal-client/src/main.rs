@@ -205,7 +205,9 @@ struct Args {
     #[argh(option)]
     label: Option<String>,
     /// which paired server to connect to, by its Endpoint ID. Only needed when
-    /// paired with more than one
+    /// paired with more than one. With --pair, the server the code has to
+    /// belong to: the Endpoint ID the server printed beside it, which the
+    /// pairing is then held to
     #[argh(option)]
     peer: Option<String>,
     /// the server's listener id. Only for the one-shot --capability path; a
@@ -724,9 +726,12 @@ async fn run(
     // is what says which peer, so naming one as well is either redundant or
     // wrong -- and finding out which would mean using up a single-use ticket
     // first, only to stop.
-    if args.peer.is_some()
-        && (args.pair.is_some() || args.redeem.is_some() || provisioning.is_some())
-    {
+    //
+    // **Except with --pair**, where it is the ID the server printed beside the
+    // code, and the pairing is held to it (Proxy spec §8.6.6). That is the
+    // same check as a URI carrying `&ep=`, in a form no shell splits: the
+    // `&` in a URI ends the command in cmd.exe and in an unquoted paste.
+    if args.peer.is_some() && (args.redeem.is_some() || provisioning.is_some()) {
         anyhow::bail!("--peer is not needed here: being let in is what names the peer");
     }
     if let Some(code) = &args.pair {
@@ -804,7 +809,8 @@ async fn run(
     let mut _keeper = None;
     let admitted_by = match (&args.pair, &ticket, &provisioning) {
         (Some(code), _, _) => {
-            Some(redeem(&cfg, code, args.label.as_deref(), !maps.is_empty()).await?)
+            let input = pairing_input(code, args.peer.as_deref())?;
+            Some(redeem(&cfg, &input, args.label.as_deref(), !maps.is_empty()).await?)
         }
         (None, Some(transfer), _) => {
             Some(redeem_ticket(&cfg, transfer, args.label.as_deref(), !maps.is_empty()).await?)
@@ -1287,6 +1293,30 @@ fn what_it_is(prefix: &str) -> &'static str {
         isekai_p2p::agent::ENROLLMENT_KEY_PREFIX => "an Enrollment Key",
         _ => "a secret",
     }
+}
+
+/// What `--pair` hands to the pairing: the code as given, held to `--peer`
+/// when there is one.
+///
+/// `--peer` is checked here, before anything is sent: an ID that is not one in
+/// full would otherwise be left out of the URI (`pairing_uri` drops it) and
+/// the pairing would trust the proxy while the operator believes it does not.
+/// A URI that already names an Endpoint has to name the same one.
+fn pairing_input(code: &str, peer: Option<&str>) -> anyhow::Result<String> {
+    let Some(peer) = peer else {
+        return Ok(code.to_owned());
+    };
+    if !isekai_p2p::agent::is_full_endpoint_id(peer) {
+        anyhow::bail!(
+            "--peer {peer} is not an Endpoint ID in full; give the whole `ep:` ID the server \
+             printed, which the pairing is held to"
+        );
+    }
+    let read = isekai_p2p::agent::PairingInput::parse(code)?;
+    if let Some(named) = read.endpoint.as_deref().filter(|named| *named != peer) {
+        anyhow::bail!("the pairing URI names {named}, but --peer names {peer}; which is it?");
+    }
+    Ok(isekai_p2p::agent::pairing_uri(&read.code, peer))
 }
 
 /// Redeem a pairing code, and say what it paired with.
@@ -2317,5 +2347,24 @@ mod tests {
         ] {
             assert_eq!(revoke_reason(&args_with(Some(text))).unwrap(), expected);
         }
+    }
+
+    /// `--pair CODE --peer ID` holds the pairing to the server's ID the same
+    /// way a URI's `&ep=` does, and an ID that would be dropped is refused.
+    #[test]
+    fn pair_with_peer_holds_the_pairing_to_it() {
+        let id = format!("ep:{}", "0123456789abcdef".repeat(4));
+        let other = format!("ep:{}", "f".repeat(64));
+        assert_eq!(pairing_input("K7QM-3XPD", None).unwrap(), "K7QM-3XPD");
+        let held = pairing_input("K7QM-3XPD", Some(&id)).unwrap();
+        let read = isekai_p2p::agent::PairingInput::parse(&held).unwrap();
+        assert_eq!(read.code, "K7QM-3XPD");
+        assert_eq!(read.endpoint.as_deref(), Some(id.as_str()));
+        // The same ID twice is fine; two different ones are not.
+        let uri = isekai_p2p::agent::pairing_uri("K7QM-3XPD", &id);
+        assert_eq!(pairing_input(&uri, Some(&id)).unwrap(), uri);
+        assert!(pairing_input(&uri, Some(&other)).is_err());
+        // Cut short would be dropped from the URI, so it is refused.
+        assert!(pairing_input("K7QM-3XPD", Some("ep:0123")).is_err());
     }
 }

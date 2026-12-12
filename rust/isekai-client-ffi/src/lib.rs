@@ -831,6 +831,12 @@ pub fn pair_with_code(
 /// is `None`. What counts is the `isekai://pair?code=...` a camera puts in its
 /// own QR, and the prefix is defined once, in the core.
 ///
+/// **Ask here, but pair with the scan itself**: hand `scanned` to
+/// [`pair_with_code`], not this function's answer. The camera's QR names its
+/// Endpoint beside the code (`&ep=`), and `pair_with_code` holds the pairing
+/// to it (Proxy spec §8.6.6); the code alone throws that away and trusts the
+/// proxy about which camera it belongs to. The apps still pass the code (P8).
+///
 /// A code someone read off the screen and typed goes straight to
 /// [`pair_with_code`], which takes bare codes as well.
 #[uniffi::export]

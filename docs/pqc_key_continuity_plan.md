@@ -394,8 +394,11 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
 - **食い違ったとき、作られた Grant は initiator からは取り下げられない**（Proxy 仕様 §8.8.3:
   失効は owner だけ）。記録も接続もしない。残る Grant は、この端末からその Endpoint へ
   届く権利だけ。
-- 表示側: `camera-server` の QR、`portal-server --pair` の URI（引用符付きの
-  `portal-client --pair '<URI>'` を案内する）。
+- 表示側: `camera-server` の QR、`portal-server --pair` の ID と URI。案内するのは
+  `portal-client --pair <コード> --peer <ID>`（URI の `&` は cmd.exe や引用符なしの貼り付けで
+  コマンドを切り、照合なしのペアリングが黙って成功するため。URI は QR 用）。
+  `--pair` と `--peer` を併せると、`--peer` が「このコードの持ち主でなければならない ID」に
+  なる。完全形でない ID は送る前に拒否する。
 - 読み取り側: `camera-client`、`portal-client`、`isekai-client-ffi` の `pair_with_code`
   （食い違いは `ClientError::WrongPeer`）、`portal-client-ffi`（`Sdk::redeem` 経由）。
 - **モバイルの QR 読み取りはまだ ID を渡さない**: アプリの `pairingCodeInScan` がコードだけを
