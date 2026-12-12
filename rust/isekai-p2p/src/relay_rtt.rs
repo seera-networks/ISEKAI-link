@@ -1059,6 +1059,32 @@ pub async fn measure_for_connect(
     (samples, reach)
 }
 
+/// Report the relay a session's leg just died on as unreachable from here,
+/// unless this round heard from it.
+///
+/// **Why the round itself does not say so.** On the connect path the probes
+/// get what is left of half of [`ProbeOptions::initiator_defaults`]' budget,
+/// which is shorter than its `per_relay`. A relay that answers lands well
+/// inside that, but a silent one is still waiting for its own limit when the
+/// window closes, and the window closing is "not measured", not
+/// "unreachable". So an initiator could never condemn a dead relay, and the
+/// control plane chose it again on the target's stale word alone
+/// (`decided_by="one-measured"`, testbed 2026-12-12): the replacement leg went
+/// back to the relay that had just failed and timed out.
+///
+/// Its own leg dying is a measurement this end already holds. A fresh sample
+/// wins over it either way: an answer means the relay is back, and a null
+/// already says the same thing.
+pub(crate) fn condemn_unless_heard(samples: &mut Vec<RelayRttSample>, dp_id: &str) {
+    if samples.iter().any(|sample| sample.dp_id == dp_id) {
+        return;
+    }
+    samples.push(RelayRttSample {
+        dp_id: dp_id.to_owned(),
+        rtt_ms: None,
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1079,6 +1105,59 @@ mod tests {
         // the tight path could never produce a measurement at all.
         assert!(opts.per_relay <= opts.budget);
         assert!(opts.budget <= Duration::from_secs(2));
+    }
+
+    #[test]
+    fn on_the_connect_path_silence_is_cut_before_it_is_a_verdict() {
+        // What `condemn_unless_heard` exists for. `measure_for_connect` probes
+        // inside half the budget at most, and a relay is only called
+        // unreachable once its own `per_relay` runs out -- so a silent relay is
+        // always left out there, never reported null. If this stops holding,
+        // the connect path can condemn by itself and that rule can be revisited.
+        let opts = ProbeOptions::initiator_defaults();
+        assert!(opts.per_relay > opts.budget / 2);
+    }
+
+    #[test]
+    fn the_relay_a_leg_died_on_is_reported_unreachable() {
+        let mut samples = vec![RelayRttSample {
+            dp_id: "dp_near".into(),
+            rtt_ms: Some(20),
+        }];
+        condemn_unless_heard(&mut samples, "dp_dead");
+        assert_eq!(
+            samples,
+            vec![
+                RelayRttSample {
+                    dp_id: "dp_near".into(),
+                    rtt_ms: Some(20),
+                },
+                RelayRttSample {
+                    dp_id: "dp_dead".into(),
+                    rtt_ms: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fresh_answer_from_that_relay_wins() {
+        // It came back: what this round heard is newer than the dead leg.
+        let mut samples = vec![RelayRttSample {
+            dp_id: "dp_back".into(),
+            rtt_ms: Some(35),
+        }];
+        condemn_unless_heard(&mut samples, "dp_back");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].rtt_ms, Some(35));
+
+        // And a null from this round is left as the one entry, not doubled.
+        let mut samples = vec![RelayRttSample {
+            dp_id: "dp_dead".into(),
+            rtt_ms: None,
+        }];
+        condemn_unless_heard(&mut samples, "dp_dead");
+        assert_eq!(samples.len(), 1);
     }
 
     #[tokio::test]

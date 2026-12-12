@@ -897,6 +897,7 @@ impl InitiatorSession {
             local_bind,
             opts.clone(),
             &ended,
+            None,
         )
         .await?;
         let renewal = renewal
@@ -1158,6 +1159,9 @@ async fn attach(
     local_bind: SocketAddr,
     opts: RelayOptions,
     ended: &CancellationToken,
+    // The relay the leg this replaces died on, if it was a registered one.
+    // `None` for a first connect.
+    gone: Option<&str>,
 ) -> Result<Attachment, SessionError> {
     // **Measured here, in front of the request that decides**
     // (the relay proximity plan §4). The relay is chosen once, during
@@ -1168,12 +1172,28 @@ async fn attach(
     // Bounded tightly and never fatal: this sits in front of a connection
     // somebody is waiting on. Measuring nothing means the target's
     // measurements decide alone, which is a worse relay and not a failure.
-    let (relay_rtt, relay_reach) = crate::relay_rtt::measure_for_connect(
+    let (mut relay_rtt, relay_reach) = crate::relay_rtt::measure_for_connect(
         proxy,
         &crate::relay_rtt::ProbeOptions::initiator_defaults(),
         listener_id,
     )
     .await;
+    // **A replacement says which relay just failed it**, because the round
+    // above cannot: a silent relay is cut by its window before it is called
+    // unreachable. Without this the control plane can pick the dead relay
+    // again on the target's last report alone.
+    if let Some(dp_id) = gone {
+        crate::relay_rtt::condemn_unless_heard(&mut relay_rtt, dp_id);
+        tracing::info!(
+            listener_id,
+            dp_id,
+            unreachable = relay_rtt
+                .iter()
+                .any(|sample| sample.dp_id == dp_id && sample.rtt_ms.is_none()),
+            "asking for a replacement leg; the relay the last one died on is reported \
+             unreachable from here unless it just answered",
+        );
+    }
     let connection = match auth {
         Authorization::Capability(capability) => proxy
             .peer_connect_measured(
@@ -1392,6 +1412,13 @@ async fn supervise(
         }
         let was = attachment.connection.connection_id.clone();
         let relay_origin = attachment.relay.relay_origin().to_owned();
+        // Which registered relay the dead leg was on, to report it as such
+        // when asking for the next one (`relay_rtt::condemn_unless_heard`).
+        let gone = attachment
+            .connection
+            .relay
+            .as_ref()
+            .and_then(|relay| relay.dp_id.clone());
         let age = stood_up.elapsed();
         if let Some(why) = inputs.refusal() {
             tracing::warn!(
@@ -1425,8 +1452,16 @@ async fn supervise(
         // against whatever an Endpoint may hold at once, and would cost both
         // of those for as long as the relay stayed down: if it never came
         // back, for the rest of the session.
-        let Some(replacement) =
-            stand_up_again(&inputs, &proxy, &ended, &shutdown, &no_replacing, age).await
+        let Some(replacement) = stand_up_again(
+            &inputs,
+            &proxy,
+            &ended,
+            &shutdown,
+            &no_replacing,
+            age,
+            gone.as_deref(),
+        )
+        .await
         else {
             // Nothing replaced it, or the session is being closed. Either way
             // this is where P1 left things: running on whatever path it has,
@@ -1470,6 +1505,7 @@ async fn stand_up_again(
     shutdown: &CancellationToken,
     no_replacing: &CancellationToken,
     age: Duration,
+    gone: Option<&str>,
 ) -> Option<Attachment> {
     // **Held rather than raised at each attempt.** A relay that is restarting
     // refuses in several different ways on the way back up, and reporting each
@@ -1528,6 +1564,7 @@ async fn stand_up_again(
                 inputs.local_bind,
                 inputs.opts.clone(),
                 ended,
+                gone,
             ) => made,
         };
         match made {
