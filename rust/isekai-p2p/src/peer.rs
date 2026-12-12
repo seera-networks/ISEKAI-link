@@ -35,6 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use isekai_p2p_core::attestation::Attestation;
+use isekai_p2p_core::key_log::{KeyHistory, KeyLogError};
 use isekai_p2p_core::proxy::PeerConnection;
 use time::OffsetDateTime;
 use tokio::time::{sleep, Instant};
@@ -372,6 +373,15 @@ pub struct AttestedPeer {
     pub peer_endpoint: String,
     /// The name being dialed, which is inside the signed text.
     pub hostname: String,
+    /// The peer's key history as the response's `video_key_log` makes it,
+    /// applied from the root — or why it was refused.
+    ///
+    /// **Refused means no certificate is accepted**, the same as a statement
+    /// that does not verify: a history that is present and wrong is what this
+    /// exists to catch, not a reason to fall back to the name. Nothing is kept
+    /// between connections yet (`docs/pqc_key_continuity_plan.md`, P2b), so
+    /// each connect walks the history from seq 0.
+    keys: Result<KeyHistory, KeyLogError>,
 }
 
 impl AttestedPeer {
@@ -403,10 +413,12 @@ impl AttestedPeer {
         // The wire field is the protocol's `video_host`; everything above it
         // calls this a hostname.
         let hostname = connection.video_host.clone().ok_or(Unpinnable::NoHost)?;
+        let keys = KeyHistory::new(&peer_endpoint).apply(&connection.video_key_log);
         Ok(Self {
             attestation,
             peer_endpoint,
             hostname,
+            keys,
         })
     }
 
@@ -420,9 +432,10 @@ impl AttestedPeer {
     fn accepts(&self, der: &[u8]) -> Result<(), String> {
         let spki = isekai_p2p_core::certificate::spki_sha256_of_certificate(der)
             .ok_or_else(|| "the peer's certificate could not be read".to_owned())?;
+        let keys = self.keys.as_ref().map_err(|e| format!("{e}"))?;
         isekai_p2p_core::attestation::verify(
             &self.attestation,
-            &self.peer_endpoint,
+            keys,
             &self.hostname,
             &spki,
             OffsetDateTime::now_utc(),
@@ -1239,6 +1252,74 @@ mod tests {
         ] {
             assert_eq!(permanent_verdict(&e), None, "{e:?}");
         }
+    }
+
+    /// A peer that has rotated its key (Proxy spec §8.6.6): its certificate
+    /// is believed through the history the response carries, and not without
+    /// it, and not through a history that does not verify.
+    #[test]
+    fn a_rotated_peer_is_pinned_through_its_key_history() {
+        use isekai_p2p_core::attestation::attest;
+        use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointIdentity, EndpointKey};
+        use isekai_p2p_core::key_log::Statement;
+
+        const HOST: &str = "e4f9c3.p2p.isekai.tools";
+        let certified = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
+        let der = certified.cert.der().to_vec();
+        let spki = isekai_p2p_core::certificate::spki_sha256_of_certificate(&der).unwrap();
+
+        let origin = EndpointKey::generate();
+        let rotated = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let next = jwk_thumbprint(&EndpointKey::generate().public_jwk()).unwrap();
+        let s1 = Statement::sign(&id, 1, &origin.jkt(), Some(&origin), &rotated, &next);
+        let by_head = EndpointIdentity::new(id.clone(), rotated).unwrap();
+        let statement = attest(&by_head, HOST, &spki, "2099-01-01T00:00:00Z");
+
+        let response = |log: serde_json::Value, statement: &Attestation| -> PeerConnection {
+            serde_json::from_value(serde_json::json!({
+                "connection_id": "c", "state": "relay", "listener_id": "pl_1",
+                "peer_endpoint": id, "protocol": "mjpeg", "relay_session_id": "s",
+                "candidates": [], "peer_candidates": [],
+                "video_host": HOST,
+                "video_attestation": statement,
+                "video_key_log": log,
+            }))
+            .expect("a connect response")
+        };
+
+        let pin = AttestedPeer::from_connection(&response(serde_json::json!([s1]), &statement))
+            .expect("something to pin");
+        assert_eq!(pin.accepts(&der), Ok(()));
+
+        // Without the history the head is seq 0, and the rotated key does not
+        // derive the ID.
+        let stripped =
+            AttestedPeer::from_connection(&response(serde_json::json!([]), &statement)).unwrap();
+        let refused = stripped.accepts(&der).unwrap_err();
+        assert!(refused.contains("signed by"), "{refused}");
+
+        // A history that does not verify refuses every certificate.
+        let mut forged = s1.clone();
+        forged.new_signature = s1.prev_signature.clone().unwrap();
+        let broken =
+            AttestedPeer::from_connection(&response(serde_json::json!([forged]), &statement))
+                .unwrap();
+        let refused = broken.accepts(&der).unwrap_err();
+        assert!(refused.contains("key history"), "{refused}");
+
+        // The replaced key's statement is not believed once the history moved
+        // past it.
+        let by_origin = attest(
+            &EndpointIdentity::first(origin),
+            HOST,
+            &spki,
+            "2099-01-01T00:00:00Z",
+        );
+        let stale =
+            AttestedPeer::from_connection(&response(serde_json::json!([s1]), &by_origin)).unwrap();
+        let refused = stale.accepts(&der).unwrap_err();
+        assert!(refused.contains("not the head"), "{refused}");
     }
 
     /// The three ways there is nothing to pin are told apart, because only one

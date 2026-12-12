@@ -18,6 +18,7 @@ use tokio::sync::mpsc;
 
 use crate::attestation::Attestation;
 use crate::endpoint::EndpointIdentity;
+use crate::key_log::Statement;
 use crate::pop;
 
 /// A raw HTTP response from the control plane.
@@ -1969,6 +1970,14 @@ pub struct PeerConnection {
     /// opposite of ordinary and must stop the connection.
     #[serde(default)]
     pub video_attestation: Option<Attestation>,
+    /// The target's key history after the `known_key_seq` the request gave
+    /// (Proxy spec §8.6.6) — all of it when none was given. Empty for a target
+    /// that has never rotated, and from a proxy that does not carry the field.
+    ///
+    /// **Not to be believed because the proxy sent it**: it is self-verifying,
+    /// and [`crate::key_log::KeyHistory::apply`] is what checks it.
+    #[serde(default)]
+    pub video_key_log: Vec<Statement>,
     #[serde(default)]
     pub candidates: Vec<Candidate>,
     #[serde(default)]
