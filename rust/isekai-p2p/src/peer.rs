@@ -381,6 +381,11 @@ pub struct AttestedPeer {
     /// exists to catch, not a reason to fall back to the name. Nothing is kept
     /// between connections yet (`docs/pqc_key_continuity_plan.md`, P2b), so
     /// each connect walks the history from seq 0.
+    ///
+    /// **Rooted in `peer_endpoint`, which the proxy names.** Until P2b checks
+    /// it against the Endpoint paired with, a proxy that names another
+    /// Endpoint can have that one pinned, as it always could; the history
+    /// makes this no worse.
     keys: Result<KeyHistory, KeyLogError>,
 }
 
@@ -413,7 +418,9 @@ impl AttestedPeer {
         // The wire field is the protocol's `video_host`; everything above it
         // calls this a hostname.
         let hostname = connection.video_host.clone().ok_or(Unpinnable::NoHost)?;
-        let keys = KeyHistory::new(&peer_endpoint).apply(&connection.video_key_log);
+        let keys = connection
+            .key_log()
+            .and_then(|log| KeyHistory::new(&peer_endpoint).apply(&log));
         Ok(Self {
             attestation,
             peer_endpoint,
@@ -1307,6 +1314,19 @@ mod tests {
                 .unwrap();
         let refused = broken.accepts(&der).unwrap_err();
         assert!(refused.contains("key history"), "{refused}");
+
+        // A history this build cannot read fails the pin, not the response:
+        // the response still parses, and its certificate is refused.
+        let unreadable = response(serde_json::json!([{ "seq": "one" }]), &statement);
+        assert!(unreadable.key_log().is_err());
+        let refused = AttestedPeer::from_connection(&unreadable)
+            .unwrap()
+            .accepts(&der)
+            .unwrap_err();
+        assert!(refused.contains("cannot be read"), "{refused}");
+        // And `null` is no history.
+        let null = response(serde_json::Value::Null, &statement);
+        assert_eq!(null.key_log(), Ok(Vec::new()));
 
         // The replaced key's statement is not believed once the history moved
         // past it.

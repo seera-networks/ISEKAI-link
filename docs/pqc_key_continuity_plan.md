@@ -291,20 +291,27 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
 - **P2a（実装済み）— 状態を持たない検証と適用。**
   - `isekai_p2p_core::key_log`:
     - `Statement`（Proxy と同じ形）。`Statement::sign` は P4 の署名側でもそのまま使う。
-    - `Statement::digest`: キーを並べ替えた正規の JSON の SHA-256。運び手ごとにメンバの
-      順が違っても同じ値になる。
+    - `Statement::digest`: **署名が覆うものだけ**（`seq`、seq 1 の `prev_jkt`、`new_jkt`、
+      `next_digest`）の SHA-256。言明の JSON 全体を対象にすると、運び手が JWK にメンバを
+      足すか ECDSA の署名をもう一方の有効な形に替えるだけで、検証の通るまま値が変わり、
+      偽の分岐（= 再ペアリングの要求）を作れてしまう。
     - `KeyHistory`（ペアリング時の ID・頭・受け入れた言明のダイジェスト）と、その
       `apply`。上の拒否規則をすべて入れた（seq 2 以降の `prev_*`、自分の鍵への
       コミット、`d` を含む JWK、32 件超、頭の後ろの欠け、seq 0）。分岐は
       `KeyLogError::Fork`。頭より短い履歴は何も変えない。検証できない鍵型（ML-DSA）は
       署名の失敗ではなく、その理由で拒否する。
-    - `merge`: どの `seq` でも食い違わないときだけ最長を採る。
+    - `merge`: どの `seq` でも食い違わないときだけ、**`seq` ごとの和集合**を採る（件数の
+      多い写しを採ると、同じ言明を繰り返した写しが後の段を隠せる）。
   - `attestation::verify` は `&KeyHistory` を取る。頭が seq 0 なら今までどおり導出と
     比べ、それ以後は頭の鍵の `jkt` と比べる（古い鍵は `NotTheHeadKey`）。署名文字列には
     `KeyHistory` の Endpoint ID を入れる（P1 で `attest` 側も保存した ID に替えてあるので、
     seq 0 では今までと同じバイト列）。
-  - `PeerConnection::video_key_log`。`AttestedPeer` は応答の履歴を根から適用し、
-    **通らなければどの証明書も受け入れない**（呼び出し側は変えずに fail closed）。
+  - `PeerConnection::video_key_log` は受け取ったままの JSON で持ち、`key_log()` で読む。
+    `null` は空、読めない形はピンだけを失敗させる（接続応答全体を壊さない）。
+    `AttestedPeer` は応答の履歴を根から適用し、**通らなければどの証明書も受け入れない**
+    （呼び出し側は変えずに fail closed）。
+  - **履歴の根の ID は、まだ Proxy が名指す `peer_endpoint`**（今までと同じ）。ペアリング時の
+    ID との照合は P2b で入れる。
   - 状態を持たないので、`known_key_seq` は送らず（= 全部を受け取る）、毎回 seq 0 から
     たどる。これで回転した相手には今すぐ繋がり、守りは今より弱くならない。履歴を
     剥がされれば頭は seq 0 に戻り、導出のピン（今と同じ）になる。古い Proxy は

@@ -151,49 +151,45 @@ impl Statement {
         }
     }
 
-    /// SHA-256 of the statement, base64url: what an initiator keeps for each
-    /// statement it accepted, to tell a later different one at the same `seq`.
+    /// What an initiator keeps for each statement it accepted, to tell a
+    /// later different one at the same `seq`: SHA-256, base64url, of
     ///
-    /// Over a canonical JSON (keys sorted, no whitespace), so that the same
-    /// statement handed over by two carriers — whose JSON may order members
-    /// differently — has one digest.
-    pub fn digest(&self) -> String {
-        let value = serde_json::to_value(self).expect("a statement serializes");
-        let mut text = String::new();
-        canonical_json(&value, &mut text);
-        URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes()))
+    /// ```text
+    /// isekai-endpoint-key-rotation-digest-v1
+    /// <seq>
+    /// <prev_jkt>       seq 1 only (of prev_jwk); empty after that
+    /// <new_jkt>
+    /// <next_digest>
+    /// ```
+    ///
+    /// **Only what the signatures commit to**, not the statement as sent. A
+    /// carrier can add a member to a JWK (a thumbprint ignores it) or replace
+    /// an ECDSA signature by its other valid form without breaking anything
+    /// that verifies; hashing the JSON would read either as a fork, which
+    /// tells the user to re-pair with a peer that did nothing. After seq 1 the
+    /// previous key is fixed by the chain, so it is left out and the digest
+    /// needs no history to compute.
+    ///
+    /// `None` for a key whose thumbprint cannot be taken; such a statement
+    /// never verifies either.
+    pub fn digest(&self) -> Option<String> {
+        let jkt = |jwk: &Value| jwk_thumbprint(jwk).ok().map(|t| URL_SAFE_NO_PAD.encode(t));
+        let prev_jkt = match (self.seq, &self.prev_jwk) {
+            (1, Some(origin)) => jkt(origin)?,
+            _ => String::new(),
+        };
+        let text = format!(
+            "{DIGEST_CONTEXT}\n{}\n{prev_jkt}\n{}\n{}",
+            self.seq,
+            jkt(&self.new_jwk)?,
+            self.next_digest
+        );
+        Some(URL_SAFE_NO_PAD.encode(Sha256::digest(text.as_bytes())))
     }
 }
 
-fn canonical_json(value: &Value, out: &mut String) {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            out.push('{');
-            for (i, key) in keys.into_iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                out.push_str(&serde_json::to_string(key).expect("a string serializes"));
-                out.push(':');
-                canonical_json(&map[key], out);
-            }
-            out.push('}');
-        }
-        Value::Array(items) => {
-            out.push('[');
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
-                }
-                canonical_json(item, out);
-            }
-            out.push(']');
-        }
-        other => out.push_str(&other.to_string()),
-    }
-}
+/// First line of what [`Statement::digest`] hashes.
+const DIGEST_CONTEXT: &str = "isekai-endpoint-key-rotation-digest-v1";
 
 /// The key a history ends in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +221,9 @@ pub enum KeyLogError {
          Re-pair to continue"
     )]
     Fork(u64),
+    /// The carrier's history is not a list of statements this build can read.
+    #[error("the key history cannot be read: {0}")]
+    Unreadable(String),
     /// More than [`MAX_STATEMENTS`].
     #[error("the key history is longer than {MAX_STATEMENTS} statements")]
     TooLong,
@@ -296,7 +295,7 @@ impl KeyHistory {
             }
             if s.seq <= next.head.seq {
                 let held = &next.digests[(s.seq - 1) as usize];
-                if *held != s.digest() {
+                if Some(held) != s.digest().as_ref() {
                     return Err(KeyLogError::Fork(s.seq));
                 }
                 continue;
@@ -386,7 +385,10 @@ impl KeyHistory {
             return Err(invalid(seq, "new_signature does not verify"));
         }
 
-        self.digests.push(s.digest());
+        self.digests.push(
+            s.digest()
+                .expect("a statement that verified has thumbprints"),
+        );
         self.head = Head {
             seq,
             jwk: Some(s.new_jwk.clone()),
@@ -398,30 +400,34 @@ impl KeyHistory {
 
 /// The history to apply, from several carriers' copies of it.
 ///
-/// **The longest only if none of them disagrees anywhere.** Two copies that
-/// differ at any `seq` are a fork, however long either is: whoever holds the
-/// next key of each step of a branch can make that branch as long as they
-/// like, so "the longest that verifies" would hand the choice to them.
-/// Verification is [`KeyHistory::apply`]'s; this only compares.
-pub fn merge<'a>(copies: &[&'a [Statement]]) -> Result<&'a [Statement], KeyLogError> {
-    let mut longest: &[Statement] = &[];
-    let mut by_seq: std::collections::BTreeMap<u64, String> = std::collections::BTreeMap::new();
+/// **Every step any copy has, and only if none of them disagrees anywhere.**
+/// Two statements for one `seq` that differ ([`Statement::digest`]) are a
+/// fork, however long either copy is: whoever holds the next key of each step
+/// of a branch can make that branch as long as they like, so "the longest that
+/// verifies" would hand the choice to them. The result is the union by `seq`,
+/// not any one copy — a copy that repeats a statement is not longer for it, and
+/// one carrier hiding a step does not hide it from the others.
+///
+/// Verification, including gaps, is [`KeyHistory::apply`]'s; this only
+/// compares.
+pub fn merge(copies: &[&[Statement]]) -> Result<Vec<Statement>, KeyLogError> {
+    let mut by_seq: std::collections::BTreeMap<u64, (String, &Statement)> =
+        std::collections::BTreeMap::new();
     for copy in copies {
         for s in copy.iter() {
-            let digest = s.digest();
+            let digest = s
+                .digest()
+                .ok_or_else(|| invalid(s.seq, "unusable key in a statement"))?;
             match by_seq.get(&s.seq) {
-                Some(seen) if *seen != digest => return Err(KeyLogError::Fork(s.seq)),
+                Some((seen, _)) if *seen != digest => return Err(KeyLogError::Fork(s.seq)),
                 Some(_) => {}
                 None => {
-                    by_seq.insert(s.seq, digest);
+                    by_seq.insert(s.seq, (digest, s));
                 }
             }
         }
-        if copy.len() > longest.len() {
-            longest = copy;
-        }
     }
-    Ok(longest)
+    Ok(by_seq.into_values().map(|(_, s)| s.clone()).collect())
 }
 
 fn invalid(seq: u64, why: &str) -> KeyLogError {
@@ -514,7 +520,7 @@ mod tests {
             .unwrap();
         assert_eq!(history.head().seq, 1);
         assert_eq!(history.head().jwk, Some(origin.public_jwk()));
-        assert_eq!(history.digests(), [s1.digest()]);
+        assert_eq!(history.digests(), [s1.digest().unwrap()]);
     }
 
     #[test]
@@ -677,36 +683,52 @@ mod tests {
         assert!(why(KeyHistory::new(&id).apply(&[s1])).contains("cannot verify yet"));
     }
 
-    /// The same statement from two carriers, with members in another order,
-    /// is the same statement.
+    /// The same statement from two carriers is the same statement, whatever
+    /// a carrier did to what the signatures do not cover: extra JWK members,
+    /// another signature.
     #[test]
-    fn the_digest_does_not_depend_on_member_order() {
-        let (_, _, statements) = chain(1);
+    fn the_digest_covers_only_what_is_signed() {
+        let (_, id, statements) = chain(2);
         let s = &statements[0];
-        let reordered: Statement = serde_json::from_str(&format!(
-            r#"{{"new_signature":{},"next_digest":{},"new_jwk":{{"y":{},"x":{},"kty":"EC","crv":"P-256"}},"prev_signature":{},"prev_jwk":{},"seq":1}}"#,
-            serde_json::to_string(&s.new_signature).unwrap(),
-            serde_json::to_string(&s.next_digest).unwrap(),
-            s.new_jwk["y"],
-            s.new_jwk["x"],
-            serde_json::to_string(&s.prev_signature).unwrap(),
-            s.prev_jwk.as_ref().unwrap(),
-        ))
-        .unwrap();
-        assert_eq!(reordered.digest(), s.digest());
+        let mut padded = s.clone();
+        padded.new_jwk["kid"] = serde_json::json!("x");
+        padded.prev_jwk.as_mut().unwrap()["use"] = serde_json::json!("sig");
+        padded.new_signature = statements[1].new_signature.clone();
+        assert_eq!(padded.digest(), s.digest());
+
+        // Applied after the original, it is the same step and not a fork.
+        let held = KeyHistory::new(&id).apply(&statements).unwrap();
+        assert_eq!(held.apply(std::slice::from_ref(&padded)).unwrap(), held);
+
+        // What is signed does move it.
         let mut other = s.clone();
-        other.next_digest = statements[0].new_signature.clone();
+        other.next_digest = next_digest(&thumbprint(&EndpointKey::generate()));
         assert_ne!(other.digest(), s.digest());
+        let mut renumbered = statements[1].clone();
+        renumbered.seq = 3;
+        assert_ne!(renumbered.digest(), statements[1].digest());
     }
 
     #[test]
-    fn merging_takes_the_longest_only_when_nothing_disagrees() {
+    fn merging_takes_every_step_only_when_nothing_disagrees() {
         let (keys, id, statements) = chain(3);
         let short: &[Statement] = &statements[..1];
         let long: &[Statement] = &statements;
-        assert_eq!(merge(&[short, long]).unwrap(), long);
-        assert_eq!(merge(&[long, short]).unwrap(), long);
-        assert_eq!(merge(&[]).unwrap(), &[] as &[Statement]);
+        assert_eq!(merge(&[short, long]).unwrap(), statements);
+        assert_eq!(merge(&[long, short]).unwrap(), statements);
+        assert!(merge(&[]).unwrap().is_empty());
+
+        // A copy padded with repeats does not win over a longer one.
+        let padded = vec![statements[0].clone(); 3];
+        assert_eq!(
+            merge(&[&statements[..2], &padded]).unwrap(),
+            statements[..2]
+        );
+        // And the steps two carriers each have part of are put together.
+        assert_eq!(
+            merge(&[&statements[..1], &statements[1..]]).unwrap(),
+            statements
+        );
 
         // A branch that is longer but differs anywhere is a fork, not a
         // longer history.
