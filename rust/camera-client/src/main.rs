@@ -392,20 +392,28 @@ impl MyApp {
                 Some(host) => (host.to_string(), true),
                 None => ("127.0.0.1".to_string(), false),
             };
-            // What the peer signed about its own key, if it has said anything.
-            // Absent is ordinary and changes nothing; present means the
-            // handshake has to produce that key (§8.6.5).
-            let pin = match camera_core::AttestedPeer::from_connection(&session.connection()) {
-                Ok(pin) => {
-                    tracing::info!(
-                        peer = %pin.peer_endpoint,
-                        "the peer signed for its video key; the handshake has to present it",
-                    );
-                    Some(pin)
-                }
-                Err(why) => {
-                    tracing::info!("{why}");
+            // What the peer signed about its own key, if it has said anything,
+            // held against what this device keeps about it: its key history
+            // and whether it has been pinned before (§8.6.5, §8.6.6). Absent
+            // is ordinary for a peer never pinned; for one that has been, it
+            // is refused.
+            let store = match camera_core::paired::store() {
+                Ok(store) => Some(store),
+                Err(e) => {
+                    // No configuration directory: nothing is kept, as before
+                    // P2b, and said so.
+                    tracing::warn!("{e:#}; no record of pinned peers is kept");
                     None
+                }
+            };
+            let pin = match camera_core::check_peer(&session.connection(), store.as_ref(), None) {
+                Ok(pin) => pin,
+                Err(e) => {
+                    shared.lock().unwrap().status = format!("refused: {e}");
+                    tracing::error!("{e}");
+                    // Closed for the same reason as a wrong peer above.
+                    session.close().await;
+                    return;
                 }
             };
             if let Err(e) = camera_core::require_something_to_check(verify, pin.is_some()) {

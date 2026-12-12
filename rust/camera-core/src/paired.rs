@@ -14,6 +14,15 @@
 //! What is remembered is what was learned then, and later connections are held
 //! against it.
 //!
+//! # Kept in the shared [`PeerStore`]
+//!
+//! As of key continuity P2b (`docs/pqc_key_continuity_plan.md`, D6), a pairing
+//! is recorded in [`store`] — `camera-peers.json`, beside the file this used to
+//! write — which also keeps each peer's key history and whether it has been
+//! pinned. **The old `paired-endpoints.json` is still read**, and what it
+//! lists counts as paired, so a device paired before this needs nothing done;
+//! it is no longer written.
+//!
 //! # Only for cameras that were paired
 //!
 //! A capability entered by hand is a legitimate way to reach a camera and comes
@@ -25,7 +34,7 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use anyhow::Context as _;
+use isekai_p2p::peer_store::PeerStore;
 use serde::{Deserialize, Serialize};
 
 /// What is on disk.
@@ -36,8 +45,36 @@ struct Record {
     endpoints: BTreeSet<String>,
 }
 
+/// Where the paired list was kept before [`store`]. Read, never written.
 fn path() -> anyhow::Result<PathBuf> {
     Ok(crate::privacy::config_dir()?.join("paired-endpoints.json"))
+}
+
+/// What this device keeps about its peers: pairings, key histories, pins.
+///
+/// In the per-user configuration directory, beside the privacy consent.
+pub fn store() -> anyhow::Result<PeerStore> {
+    Ok(PeerStore::in_dir(&crate::privacy::config_dir()?, "camera"))
+}
+
+/// Every Endpoint paired with: the old list and the store's together.
+fn paired() -> BTreeSet<String> {
+    let mut endpoints = load().endpoints;
+    match store().and_then(|s| s.records()) {
+        Ok(records) => endpoints.extend(
+            records
+                .into_iter()
+                .filter(|(_, r)| r.paired)
+                .map(|(id, _)| id),
+        ),
+        // Said, as for the old file: a check that has quietly stopped is the
+        // failure nobody notices. The pin's own check refuses on this.
+        Err(e) => tracing::error!(
+            "{e:#}; connections cannot be checked against the Endpoints this device \
+             paired with"
+        ),
+    }
+    endpoints
 }
 
 fn load() -> Record {
@@ -72,8 +109,9 @@ fn load() -> Record {
 
 /// Remember that this device paired with `endpoint`.
 ///
-/// Called on a successful pairing. Idempotent: pairing with the same camera
-/// again records the same thing.
+/// Called on a successful pairing. Pairing with the same camera again records
+/// the same pairing, **and drops its kept key history and pin**, so that it is
+/// the way out of a fork.
 pub fn remember(endpoint: &str) -> anyhow::Result<()> {
     // The Endpoint is the proxy's JSON. An empty one would go in as an entry
     // that matches the "nothing selected" case, and every hand-carried
@@ -82,34 +120,21 @@ pub fn remember(endpoint: &str) -> anyhow::Result<()> {
     if endpoint.is_empty() {
         anyhow::bail!("the grant named no endpoint, so there is nothing to remember");
     }
-    let mut record = load();
-    if !record.endpoints.insert(endpoint.to_owned()) {
-        return Ok(());
-    }
-    let path = path()?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    let json = serde_json::to_vec_pretty(&record).context("failed to encode the paired list")?;
+    // **Every time, already paired or not**: pairing again starts the
+    // camera's record over, which is the way out of a fork
+    // (`PeerStore::remember_pairing`).
+    let store = store()?;
     tracing::info!(
         endpoint,
         "remembering a paired Endpoint in {}",
-        path.display()
+        store.path().display()
     );
-    // Through a temporary and a rename, because this is read-modify-write: a
-    // write interrupted halfway leaves a file that does not parse, and what
-    // follows is not a loud failure but a check that silently passes
-    // everything. `write_secret` is stricter than this needs (0600 on a list of
-    // public identifiers) but it is the atomicity that is wanted, and writing
-    // the dance out a second time is how the two come to differ.
-    isekai_p2p::secret::write_secret(&path, &json)
-        .with_context(|| format!("failed to write {}", path.display()))
+    store.remember_pairing(endpoint)
 }
 
 /// Whether `endpoint` is one this device paired with.
 pub fn is_paired(endpoint: &str) -> bool {
-    load().endpoints.contains(endpoint)
+    paired().contains(endpoint)
 }
 
 /// Why a connection was refused before it was made.
@@ -188,7 +213,7 @@ impl std::fmt::Display for Checked {
 /// older proxy — and stripping the field is how the check would otherwise be
 /// stepped around.
 pub fn check(intended: &str, answered: Option<&str>) -> Result<Checked, WrongPeer> {
-    decide(&load().endpoints, intended, answered)
+    decide(&paired(), intended, answered)
 }
 
 /// The decision itself, apart from where the list is kept.

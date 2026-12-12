@@ -32,6 +32,7 @@ pub mod listener;
 pub mod membership;
 /// Where an unattended job's workload identity assertion comes from.
 pub mod oidc;
+pub mod peer_store;
 /// Publishing a UDP service at a public address
 /// (`docs/public_listener_client_plan.md`).
 pub mod public;
@@ -160,6 +161,9 @@ pub mod agent {
     pub use isekai_p2p_core::identity::{
         Membership, PolicyConstraints, PolicyEvent, PolicySnapshot,
     };
+    /// A peer's key history (Proxy spec §8.6.6), which `peer_store` keeps
+    /// and `peer::check_peer` applies.
+    pub use isekai_p2p_core::key_log::{Head, KeyHistory, KeyLogError, Statement};
     pub use isekai_p2p_core::observed::{ObservedAddress, ObservedAddressWatch, ObservedAddresses};
     // **The reading, not a replacement for `ProxyError`.** Both go out: an
     // `Outcome` says what a caller can do, and the error it was read from is

@@ -124,6 +124,13 @@ Identity の登録簿ではなく、**Endpoint 自身が署名した回転の言
   Android（arm64）と iOS で aws-lc-sys が組めるかを試し、組めないプラットフォームがあった
   ときだけ RustCrypto の `ml-dsa` を検討する。
 
+**決定（2026-12-12）:**
+
+- **D6: 案 A。** `isekai-p2p` に共通の `PeerStore` を置く。既定の置き場所は `config_dir()`。
+- **D7: 案 A。** 接続のエラーに型付きの理由（`PinRefused`）を足し、`Outcome` は変えない。
+  `Outcome` は制御プレーンの応答の読み方で、手元の検証の結果はそこを通らない。
+- P2b はデスクトップ（P2b-1）とモバイル（P2b-2）に分ける。
+
 **サーバ側の待ち（決めることではなく、順序の制約）:**
 
 - **ML-DSA を含む言明は Proxy が `400 key-log-invalid` で拒否する**（Proxy 仕様 §8.6.6、
@@ -134,8 +141,11 @@ Identity の登録簿ではなく、**Endpoint 自身が署名した回転の言
   Proxy 仕様 §13 はまだ「Identity 側の引き当て API はまだ無い」と書いている。`cnf.jkt` を
   実際に載せるのはまだ（Identity 仕様 §4.5 段階 0 の残り）。
 - **出す順序は Proxy・Identity が先、ISEKAI-link が後**（Proxy 仕様 §8.6.6）。Proxy 側は
-  **実装済み**（Proxy 仕様 §13）。**本番に配備されているかは書かれていない**ので、P2 を出す前に
-  `known_key_seq` を付けた接続で確かめる。
+  **実装済み**（Proxy 仕様 §13）だが、**本番の Proxy は `video_key_log` をまだ返さない**
+  （2026-12-12 確認）。P2 の initiator は欠けた欄を空の履歴として扱うので、先に出しても今と
+  同じ導出のピンになる。**実際の Proxy との相互運用は、テストベッドで P4 と合わせて確かめる**
+  （target が seq 1 を `POST /v1/peer/key-log` で出せるようになってから。それまでは運ぶ
+  履歴が無く、確かめるものが無い）。
 
 → **EC だけの履歴（鍵を替えない seq 1 と、その検証・適用）は今すぐ作って試せる。
 ML-DSA への回転は P6 で、サーバの待ちが解けてから。**
@@ -318,9 +328,47 @@ Proxy 側は実装済み（Proxy 仕様 §13）。本番への配備を確かめ
     `video_key_log` を返さないので、空として扱われる。
   - 言明の無い接続では履歴を見ない（固定するものが無い）。言明が無くても履歴を検証して
     頭を進めるのは、保存先ができる P2b から。
-- **P2b（次）— 状態と粘着。** `PeerStore`（D6）、頭の永続化と `known_key_seq`、
-  ペアリング時の ID（portal 系の照合を含む）、名指しなしの接続の制限、`sticky` の関門、
-  分岐の表示（D7）。
+- **P2b — 状態と粘着。** さらに 2 つに分けた（2026-12-12 決定: D6・D7 とも案 A）。
+  - **P2b-1（実装済み）— Rust とデスクトップ。**
+    - **D6 = A**: `isekai_p2p::peer_store::PeerStore`。アプリごとに 1 つの JSON（`camera-peers.json`・`portal-peers.json`。名指しなしの
+      接続を粘着した相手で絞るので、viewer のカメラを portal の候補にしない）に、
+      相手ごとの `paired`・`sticky`・頭・ダイジェスト。`write_secret` で原子的に書き、
+      頭は進んだときだけ（戻さない）。**読めないファイルは空ではなくエラー**（空は「何も
+      粘着していない」状態なので、壊れたファイルを空と読むと守りが黙って外れる）。
+      **ペアリングし直すと、その相手の記録（頭・ダイジェスト・`sticky`）を始めからにする**
+      ので、分岐から抜ける道になる。壊れたファイルはペアリングの時だけ `.damaged` へ退けて
+      作り直す。
+      保存した頭からの再開は `KeyHistory::resume`（部品が噛み合わなければエラー）。
+      置き場所は `config_dir()`（camera の旧 `paired-endpoints.json` と同じ）。旧ファイルは
+      読み続け、書かない。
+    - **D7 = A**: `isekai_p2p::peer::PinRefused`（`WrongPeer`・`NameThePeer`・`Fork`・
+      `Stripped`・`BadHistory`・`Store`・`Certificate`）。`Outcome` は変えない。接続の
+      `anyhow::Error` の中にあり、`PinRefused::find` で取り出す。再ペアリングで直るのは
+      `Fork` だけ。
+    - `check_peer(connection, store, expected)`: 名指した相手との照合、保存した履歴への
+      適用（**言明が無くても**。ただし拒否するのは言明があるか `sticky` の相手のときだけ。
+      どちらでもなければ名前での検証しかしないので、読めない履歴（未知の鍵型など）で
+      止めず、ログに出して頭は動かさない）、進んだ頭の即時保存、頭へのピン、`sticky` の相手で言明が
+      無ければ `Stripped`。`require_something_to_check` とは別の関門で、
+      `ISEKAI_INSECURE_SKIP_VERIFY` でも外れない。`sticky` は**握手でピンが通ってから**
+      立てる（偽の言明だけで相手を粘着させない）。
+    - `name_the_peer`: 名指しなしで、**ペアリング済みかつ**粘着した相手が 1 件ならそれを
+      名指し、複数なら `NameThePeer`（capability で固定しただけの相手を Grant の接続で
+      名指すと、無い Grant を探しに行く）。portal の Grant の接続だけに使う（手渡しの
+      capability は対象外）。名指しが無くても、**選んだリスナーの持ち主**と応答を照合する。
+    - 組み込み: camera-client、portal-core（`connect` に `peers` 引数、`peer_store()`）、
+      portal-client（`--pair` でペアリングを記録）。camera の `paired` は `PeerStore` へ。
+      SDK は `check_peer`・`name_the_peer`・`PinRefused`・`PeerStore`・`PeerRecord` と
+      `KeyHistory` などを再輸出。
+    - **portal 系にも、ペアリング時の ID との照合が入った**（名指した相手と応答の
+      `peer_endpoint` が違えば中止）。portal の FFI も `expected_endpoint` で照合する。
+    - **FFI は状態を持たない**（`None`）: 置き場所をホストアプリから受け取るにはレコードの
+      フィールドが要り、Kotlin・Swift に及ぶ。P2b-2 で。
+    - **`known_key_seq` はまだ送らない。** 帯域の最適化で、正しさは依存しない（保存した頭に
+      全履歴を当てても、持っている段はダイジェストで照合される）。送るには、接続のすべての
+      経路に相手の ID を通す必要がある。**本番の Proxy は `video_key_log` をまだ返さない**
+      ので、本番では空の履歴になる（今と同じ）。テストベッドでの確認は P4 で。
+  - **P2b-2（次）— モバイル。** FFI に保存先を渡し、分岐などの表示を出す（P8 と合流）。
 
 ### P3 QR による起点の強化
 

@@ -37,6 +37,8 @@ use std::time::Duration;
 use isekai_p2p_core::attestation::Attestation;
 use isekai_p2p_core::key_log::{KeyHistory, KeyLogError};
 use isekai_p2p_core::proxy::PeerConnection;
+
+use crate::peer_store::PeerStore;
 use time::OffsetDateTime;
 use tokio::time::{sleep, Instant};
 use tokio_util::sync::CancellationToken;
@@ -382,11 +384,15 @@ pub struct AttestedPeer {
     /// between connections yet (`docs/pqc_key_continuity_plan.md`, P2b), so
     /// each connect walks the history from seq 0.
     ///
-    /// **Rooted in `peer_endpoint`, which the proxy names.** Until P2b checks
-    /// it against the Endpoint paired with, a proxy that names another
-    /// Endpoint can have that one pinned, as it always could; the history
-    /// makes this no worse.
+    /// **Rooted in `peer_endpoint`, which the proxy names.** [`check_peer`]
+    /// holds that against the Endpoint the caller named; without one, a proxy
+    /// that names another Endpoint can have that one pinned, as it always
+    /// could.
     keys: Result<KeyHistory, KeyLogError>,
+    /// Where to record, once a handshake has presented the pinned key, that
+    /// this peer has been pinned ([`PeerStore::mark_sticky`]). `None` from
+    /// [`AttestedPeer::from_connection`], which keeps nothing.
+    store: Option<PeerStore>,
 }
 
 impl AttestedPeer {
@@ -426,7 +432,23 @@ impl AttestedPeer {
             peer_endpoint,
             hostname,
             keys,
+            store: None,
         })
+    }
+
+    /// Record that a handshake presented the key this pins, so that a later
+    /// connection to the peer without a statement is refused. Nothing to do
+    /// without a store, and a failure to write is said rather than fatal: the
+    /// connection it is about has already been checked.
+    fn pinned(&self) {
+        let Some(store) = &self.store else { return };
+        if let Err(e) = store.mark_sticky(&self.peer_endpoint) {
+            tracing::warn!(
+                peer = %self.peer_endpoint,
+                "{e:#}; this peer is pinned for this connection, but a later one without \
+                 its statement will not be refused",
+            );
+        }
     }
 
     /// Whether `der` is the certificate this peer signed for.
@@ -448,6 +470,253 @@ impl AttestedPeer {
             OffsetDateTime::now_utc(),
         )
         .map_err(|e| format!("{e}"))
+    }
+}
+
+/// Why a peer was refused for who it is or for the key it holds.
+///
+/// **Typed so that a caller can tell the user what to do** (D7): only
+/// [`Self::Fork`] needs a new pairing, while the others say that the proxy's
+/// answer, or this device's own record, does not hold. None of them is cured
+/// by trying again.
+///
+/// Arrives inside the `anyhow::Error` of a dial or a connect; find it with
+/// `downcast_ref::<PinRefused>()` or [`PinRefused::find`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PinRefused {
+    /// The Endpoint that answered is not the one the caller named.
+    #[error(
+        "{expected} was named, but the proxy answered with {}; refusing to connect",
+        actual.as_deref().unwrap_or("no endpoint at all")
+    )]
+    WrongPeer {
+        /// The Endpoint named.
+        expected: String,
+        /// The Endpoint the proxy answered with.
+        actual: Option<String>,
+    },
+    /// No peer was named, and more than one has been pinned before, so
+    /// which one is meant cannot be decided here.
+    #[error(
+        "no peer was named, and this device has pinned more than one ({}); name the one \
+         to connect to",
+        pinned.join(", ")
+    )]
+    NameThePeer {
+        /// The peers pinned before.
+        pinned: Vec<String>,
+    },
+    /// Two different statements for one step of the peer's key history.
+    /// **Pairing again is the way on.**
+    #[error(
+        "the key history of {peer} has two different statements for seq {seq}; its keys \
+         disagree, and it has to be paired again"
+    )]
+    Fork {
+        /// The peer.
+        peer: String,
+        /// The step with two statements.
+        seq: u64,
+    },
+    /// The peer has been pinned before, and this connection carries no
+    /// statement about its key to pin to.
+    #[error(
+        "{peer} has been pinned before, but the proxy's answer carries no statement about \
+         its key ({why}); refusing rather than trusting the proxy about it"
+    )]
+    Stripped {
+        /// The peer.
+        peer: String,
+        /// What was missing.
+        why: String,
+    },
+    /// The peer's key history does not verify.
+    #[error("the key history of {peer} does not verify: {why}")]
+    BadHistory {
+        /// The peer.
+        peer: String,
+        /// Why.
+        why: String,
+    },
+    /// What this device keeps about its peers cannot be read, so whether
+    /// this one must be pinned cannot be told.
+    #[error("{0}")]
+    Store(String),
+    /// The handshake presented a certificate that is not the one the peer
+    /// signed for, or not for the name dialed.
+    #[error("the peer's certificate was refused, so this is not the peer it claims to be: {0}")]
+    Certificate(String),
+}
+
+impl PinRefused {
+    /// The [`PinRefused`] somewhere in `error`'s chain, if there is one.
+    pub fn find(error: &anyhow::Error) -> Option<&PinRefused> {
+        error.chain().find_map(|e| e.downcast_ref::<PinRefused>())
+    }
+}
+
+/// The peer to name, when the caller named none (plan P2b).
+///
+/// A connect that names no peer takes whichever Endpoint the proxy answers
+/// with, and an Endpoint the proxy picks is not one that has been pinned, so
+/// **leaving the name out would step around every pin**. So: a name given is
+/// kept; with none, the one peer pinned before is named; with several, the
+/// caller has to choose ([`PinRefused::NameThePeer`]). Only with none pinned
+/// does the connect go unnamed.
+///
+/// **Only peers paired with on this device count** — paired and pinned
+/// ([`PeerStore::paired_pinned_peers`]). A server pinned on a capability
+/// handed over was never this device's server, and naming it would send a
+/// grant connect looking for a grant that is not there.
+///
+/// For connects that pick their peer from a listing. A capability handed over
+/// names its listener and is not narrowed by this.
+pub fn name_the_peer(
+    store: Option<&PeerStore>,
+    named: Option<&str>,
+) -> Result<Option<String>, PinRefused> {
+    if let Some(named) = named.filter(|n| !n.is_empty()) {
+        return Ok(Some(named.to_owned()));
+    }
+    let Some(store) = store else { return Ok(None) };
+    let mut pinned = store
+        .paired_pinned_peers()
+        .map_err(|e| PinRefused::Store(format!("{e:#}")))?;
+    match pinned.len() {
+        0 => Ok(None),
+        1 => {
+            let only = pinned.remove(0);
+            tracing::info!(peer = %only, "no peer named; naming the one this device paired with and pinned");
+            Ok(Some(only))
+        }
+        _ => Err(PinRefused::NameThePeer { pinned }),
+    }
+}
+
+/// What the handshake has to present, from the connect response and what is
+/// kept about the peer — or why the connection is refused before it is dialed.
+///
+/// The initiator's steps 1–4 and 6 of `docs/pqc_key_continuity_plan.md` §5.3:
+///
+/// 1. **`expected`**, the Endpoint the caller named (from a pairing, or typed
+///    in), has to be the one that answered.
+/// 2. The response's key history is applied on top of the one kept for the
+///    peer — **with or without a statement** — and refused if it does not
+///    verify; a different statement for a step already kept is a
+///    [`PinRefused::Fork`]. Refused only where it decides something: with a
+///    statement, or for a peer pinned before. Otherwise it is said and the
+///    connection goes on, validated by name as it would have been.
+/// 3. A history that moved on is kept at once, not after the handshake.
+/// 4. A statement is pinned to the head ([`AttestedPeer`]), and the peer is
+///    recorded as pinned once a handshake presents its key.
+/// 6. **A peer pinned before must have a statement.** Not
+///    [`require_something_to_check`]'s rule, which a valid name satisfies and
+///    `ISEKAI_INSECURE_SKIP_VERIFY` turns off: neither does here.
+///
+/// `store` `None` keeps nothing, and is [`AttestedPeer::from_connection`]
+/// plus step 1.
+pub fn check_peer(
+    connection: &PeerConnection,
+    store: Option<&PeerStore>,
+    expected: Option<&str>,
+) -> Result<Option<AttestedPeer>, PinRefused> {
+    let answered = connection
+        .peer_endpoint
+        .as_deref()
+        .or(connection.target_endpoint.as_deref());
+    if let Some(expected) = expected.filter(|e| !e.is_empty()) {
+        if answered != Some(expected) {
+            return Err(PinRefused::WrongPeer {
+                expected: expected.to_owned(),
+                actual: answered.map(str::to_owned),
+            });
+        }
+    }
+    let Some(store) = store else {
+        return Ok(log_unpinnable(AttestedPeer::from_connection(connection)));
+    };
+    // Nobody named: no pin to hold, and nothing to look up.
+    let Some(peer) = answered else {
+        return Ok(log_unpinnable(AttestedPeer::from_connection(connection)));
+    };
+    let store_err = |e: anyhow::Error| PinRefused::Store(format!("{e:#}"));
+    let record = store.record(peer).map_err(store_err)?.unwrap_or_default();
+    let kept = store.key_history(peer).map_err(store_err)?;
+    let pin = AttestedPeer::from_connection(connection);
+    let history = match connection.key_log().and_then(|log| kept.apply(&log)) {
+        Ok(history) => history,
+        // **Refused only where it decides something**: a statement to pin,
+        // or a peer that has to have one. A peer never pinned and with no
+        // statement is validated by name whatever its history says, and
+        // refusing it over a history this build cannot read — a key type it
+        // does not know yet — would break a connection pinning never
+        // protected. The kept head is not moved.
+        Err(e) if pin.is_err() && !record.sticky => {
+            tracing::warn!(
+                peer,
+                "{e}; nothing is pinned on this connection, so going on"
+            );
+            kept.clone()
+        }
+        Err(KeyLogError::Fork(seq)) => {
+            return Err(PinRefused::Fork {
+                peer: peer.to_owned(),
+                seq,
+            })
+        }
+        Err(other) => {
+            return Err(PinRefused::BadHistory {
+                peer: peer.to_owned(),
+                why: other.to_string(),
+            })
+        }
+    };
+    if history.head().seq > kept.head().seq {
+        tracing::info!(peer, seq = history.head().seq, "the peer's key moved on");
+        if let Err(e) = store.save_history(&history) {
+            // Not fatal: the next connect walks the steps again from the
+            // older head, and checks them as it goes.
+            tracing::warn!(
+                peer,
+                "{e:#}; the next connect will verify these steps again"
+            );
+        }
+    }
+    match pin {
+        Ok(mut pin) => {
+            pin.keys = Ok(history);
+            pin.store = Some(store.clone());
+            tracing::info!(
+                peer,
+                seq = pin.keys.as_ref().map_or(0, |k| k.head().seq),
+                "the peer signed for its key; the handshake has to present it",
+            );
+            Ok(Some(pin))
+        }
+        Err(why) if record.sticky => Err(PinRefused::Stripped {
+            peer: peer.to_owned(),
+            why: why.to_string(),
+        }),
+        Err(why) => {
+            tracing::info!("{why}");
+            Ok(None)
+        }
+    }
+}
+
+fn log_unpinnable(found: Result<AttestedPeer, Unpinnable>) -> Option<AttestedPeer> {
+    match found {
+        Ok(pin) => {
+            tracing::info!(
+                peer = %pin.peer_endpoint,
+                "the peer signed for its key; the handshake has to present it",
+            );
+            Some(pin)
+        }
+        Err(why) => {
+            tracing::info!("{why}");
+            None
+        }
     }
 }
 
@@ -915,10 +1184,15 @@ pub async fn dial(
             // Deliberately not naming the attestation: the same slot carries a
             // name mismatch, and pointing an operator at a statement the peer
             // never published sends them to the wrong problem.
-            anyhow::bail!("the peer's certificate was refused, so this is not the peer it claims to be: {reason}");
+            return Err(PinRefused::Certificate(reason).into());
         }
         match result {
-            Ok(()) => return Ok(PeerSession::new(conn, config, reg)),
+            Ok(()) => {
+                if let Some(pin) = &pin {
+                    pin.pinned();
+                }
+                return Ok(PeerSession::new(conn, config, reg));
+            }
             Err(e) => {
                 let observed = conn
                     .get_stats()
@@ -1373,5 +1647,285 @@ mod tests {
             Unpinnable::NoHost,
             "a statement with nowhere to dial is not the camera's doing",
         );
+    }
+
+    /// What [`check_peer`] does with a store, across connections.
+    mod kept {
+        use super::super::*;
+        use isekai_p2p_core::attestation::attest;
+        use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointIdentity, EndpointKey};
+        use isekai_p2p_core::key_log::Statement;
+
+        const HOST: &str = "e4f9c3.p2p.isekai.tools";
+
+        struct Peer {
+            id: String,
+            s1: Statement,
+            statement: Attestation,
+            der: Vec<u8>,
+            origin: EndpointKey,
+        }
+
+        fn peer() -> Peer {
+            let certified = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
+            let der = certified.cert.der().to_vec();
+            let spki = isekai_p2p_core::certificate::spki_sha256_of_certificate(&der).unwrap();
+            let origin = EndpointKey::generate();
+            let rotated = EndpointKey::generate();
+            let id = origin.derive_endpoint_id();
+            let next = jwk_thumbprint(&EndpointKey::generate().public_jwk()).unwrap();
+            let s1 = Statement::sign(&id, 1, &origin.jkt(), Some(&origin), &rotated, &next);
+            let by_head = EndpointIdentity::new(id.clone(), rotated).unwrap();
+            let statement = attest(&by_head, HOST, &spki, "2099-01-01T00:00:00Z");
+            Peer {
+                id,
+                s1,
+                statement,
+                der,
+                origin,
+            }
+        }
+
+        fn response(
+            id: &str,
+            log: serde_json::Value,
+            statement: Option<&Attestation>,
+        ) -> PeerConnection {
+            serde_json::from_value(serde_json::json!({
+                "connection_id": "c", "state": "relay", "listener_id": "pl_1",
+                "peer_endpoint": id, "protocol": "mjpeg", "relay_session_id": "s",
+                "candidates": [], "peer_candidates": [],
+                "video_host": HOST,
+                "video_attestation": statement,
+                "video_key_log": log,
+            }))
+            .expect("a connect response")
+        }
+
+        fn scratch(name: &str) -> PeerStore {
+            let dir = std::env::temp_dir()
+                .join(format!("isekai-check-peer-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            PeerStore::in_dir(&dir, "test")
+        }
+
+        #[test]
+        fn the_named_peer_has_to_be_the_one_that_answered() {
+            let p = peer();
+            let r = response(&p.id, serde_json::json!([]), None);
+            let err = check_peer(&r, None, Some("ep:someone-else")).unwrap_err();
+            assert_eq!(
+                err,
+                PinRefused::WrongPeer {
+                    expected: "ep:someone-else".into(),
+                    actual: Some(p.id.clone())
+                }
+            );
+            assert!(check_peer(&r, None, Some(&p.id)).unwrap().is_none());
+            // An empty name is no name.
+            assert!(check_peer(&r, None, Some("")).unwrap().is_none());
+        }
+
+        /// The history moves the head on and is kept with no statement in the
+        /// response; the next connect is pinned to that head, and a peer once
+        /// pinned is refused without its statement.
+        #[test]
+        fn a_kept_history_and_a_pin_carry_over() {
+            let p = peer();
+            let store = scratch("carry");
+
+            let first = check_peer(
+                &response(&p.id, serde_json::json!([p.s1]), None),
+                Some(&store),
+                None,
+            )
+            .unwrap();
+            assert!(first.is_none(), "no statement, nothing to pin");
+            assert_eq!(
+                store.key_history(&p.id).unwrap().head().seq,
+                1,
+                "kept at once"
+            );
+
+            // The proxy now hides the history: the kept head still holds.
+            let pin = check_peer(
+                &response(&p.id, serde_json::json!([]), Some(&p.statement)),
+                Some(&store),
+                Some(&p.id),
+            )
+            .unwrap()
+            .expect("a pin");
+            assert_eq!(pin.accepts(&p.der), Ok(()));
+            assert!(
+                !store.record(&p.id).unwrap().unwrap().sticky,
+                "not before a handshake"
+            );
+            pin.pinned();
+            assert!(store.record(&p.id).unwrap().unwrap().sticky);
+
+            // A statement by the origin key is no longer the peer's.
+            let spki = isekai_p2p_core::certificate::spki_sha256_of_certificate(&p.der).unwrap();
+            let by_origin = attest(
+                &EndpointIdentity::first(p.origin),
+                HOST,
+                &spki,
+                "2099-01-01T00:00:00Z",
+            );
+            let stale = check_peer(
+                &response(&p.id, serde_json::json!([]), Some(&by_origin)),
+                Some(&store),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(stale.accepts(&p.der).unwrap_err().contains("not the head"));
+
+            // And without a statement it is refused, whatever validates by name.
+            let stripped = check_peer(
+                &response(&p.id, serde_json::json!([]), None),
+                Some(&store),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(stripped, PinRefused::Stripped { .. }),
+                "{stripped}"
+            );
+            let _ = std::fs::remove_dir_all(store.path().parent().unwrap());
+        }
+
+        /// A step already kept, answered with a different statement, is a fork
+        /// on a later connect — the case only a store can catch.
+        #[test]
+        fn a_different_statement_for_a_kept_step_is_a_fork() {
+            let p = peer();
+            let store = scratch("fork");
+            check_peer(
+                &response(&p.id, serde_json::json!([p.s1]), None),
+                Some(&store),
+                None,
+            )
+            .unwrap();
+
+            let other = EndpointKey::generate();
+            let next = jwk_thumbprint(&EndpointKey::generate().public_jwk()).unwrap();
+            let s1b = Statement::sign(&p.id, 1, &p.origin.jkt(), Some(&p.origin), &other, &next);
+            let fork = PinRefused::Fork {
+                peer: p.id.clone(),
+                seq: 1,
+            };
+            let err = check_peer(
+                &response(&p.id, serde_json::json!([s1b]), Some(&p.statement)),
+                Some(&store),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err, fork);
+            // Without a statement it decides nothing, for a peer never pinned:
+            // said, and the connection goes on. Once pinned, it is refused.
+            let s1b_log = serde_json::json!([s1b]);
+            assert!(matches!(
+                check_peer(&response(&p.id, s1b_log.clone(), None), Some(&store), None),
+                Ok(None)
+            ));
+            store.mark_sticky(&p.id).unwrap();
+            let err = check_peer(&response(&p.id, s1b_log, None), Some(&store), None).unwrap_err();
+            assert_eq!(err, fork);
+
+            // Pairing again starts the peer over, which is the way out.
+            store.remember_pairing(&p.id).unwrap();
+            let after = check_peer(
+                &response(&p.id, serde_json::json!([s1b]), None),
+                Some(&store),
+                None,
+            );
+            assert!(matches!(after, Ok(None)), "{after:?}");
+            assert_eq!(store.key_history(&p.id).unwrap().head().seq, 1);
+
+            // A history that does not verify is refused where it decides
+            // something — a statement to pin — and only said where it does not.
+            let mut forged = p.s1.clone();
+            forged.new_signature = forged.prev_signature.clone().unwrap();
+            let fresh = scratch("forged");
+            let err = check_peer(
+                &response(&p.id, serde_json::json!([forged]), Some(&p.statement)),
+                Some(&fresh),
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(err, PinRefused::BadHistory { .. }), "{err}");
+            let unpinned = check_peer(
+                &response(&p.id, serde_json::json!([forged]), None),
+                Some(&fresh),
+                None,
+            );
+            assert!(matches!(unpinned, Ok(None)), "{unpinned:?}");
+            assert_eq!(fresh.key_history(&p.id).unwrap().head().seq, 0, "not moved");
+            for s in [store, fresh] {
+                let _ = std::fs::remove_dir_all(s.path().parent().unwrap());
+            }
+        }
+
+        #[test]
+        fn an_unreadable_store_refuses() {
+            let p = peer();
+            let store = scratch("unreadable");
+            std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+            std::fs::write(store.path(), b"not json").unwrap();
+            let err = check_peer(
+                &response(&p.id, serde_json::json!([]), None),
+                Some(&store),
+                None,
+            )
+            .unwrap_err();
+            assert!(matches!(err, PinRefused::Store(_)), "{err}");
+            assert!(matches!(
+                name_the_peer(Some(&store), None),
+                Err(PinRefused::Store(_))
+            ));
+            let _ = std::fs::remove_dir_all(store.path().parent().unwrap());
+        }
+
+        #[test]
+        fn an_unnamed_connect_names_the_one_peer_pinned() {
+            let store = scratch("name");
+            assert_eq!(name_the_peer(Some(&store), None), Ok(None));
+            assert_eq!(name_the_peer(None, None), Ok(None));
+            store.remember_pairing("ep:paired-only").unwrap();
+            store.remember_pairing("ep:a").unwrap();
+            store.remember_pairing("ep:b").unwrap();
+            // Pinned on a capability, never paired: not a candidate.
+            store.mark_sticky("ep:capability").unwrap();
+            assert_eq!(
+                name_the_peer(Some(&store), None),
+                Ok(None),
+                "paired is not pinned"
+            );
+            store.mark_sticky("ep:a").unwrap();
+            assert_eq!(name_the_peer(Some(&store), None), Ok(Some("ep:a".into())));
+            assert_eq!(
+                name_the_peer(Some(&store), Some("ep:x")),
+                Ok(Some("ep:x".into()))
+            );
+            store.mark_sticky("ep:b").unwrap();
+            assert_eq!(
+                name_the_peer(Some(&store), Some("")),
+                Err(PinRefused::NameThePeer {
+                    pinned: vec!["ep:a".into(), "ep:b".into()]
+                })
+            );
+            let _ = std::fs::remove_dir_all(store.path().parent().unwrap());
+        }
+
+        #[test]
+        fn a_refusal_is_found_in_an_error_chain() {
+            let e =
+                anyhow::Error::from(PinRefused::Certificate("x".into())).context("peer connect");
+            assert_eq!(
+                PinRefused::find(&e),
+                Some(&PinRefused::Certificate("x".into()))
+            );
+            assert_eq!(PinRefused::find(&anyhow::anyhow!("other")), None);
+        }
     }
 }

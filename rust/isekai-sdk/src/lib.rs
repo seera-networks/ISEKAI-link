@@ -235,6 +235,9 @@ pub mod listener {
 /// `isekai_p2p::path::keep_on_the_best_path` does, and a reader looking at one
 /// of these functions should not have to work out which layer it came from.
 pub mod quic {
+    /// What this device keeps about its peers between connections, and the
+    /// key history it keeps for each.
+    pub use isekai_p2p::agent::{Head, KeyHistory, KeyLogError, Statement};
     /// What the leg reports, and whether a direct path can be built from it.
     ///
     /// `SocketBinding::Unconnected` is the only mode one can: asking for an
@@ -260,9 +263,17 @@ pub mod quic {
     /// What a peer connection is, what pins it, and how to put it down.
     ///
     /// `drain_registration` is not optional: see [`registration`].
+    ///
+    /// [`check_peer`] is [`AttestedPeer::from_connection`] held against a
+    /// [`PeerStore`] — the peer's key history kept between connections, and
+    /// whether it has been pinned before — and against the peer the caller
+    /// named. A refusal is a [`PinRefused`], which says whether pairing again
+    /// is what helps.
     pub use isekai_p2p::peer::{
-        drain_registration, require_something_to_check, AttestedPeer, PeerSession,
+        check_peer, drain_registration, name_the_peer, require_something_to_check, AttestedPeer,
+        PeerSession, PinRefused,
     };
+    pub use isekai_p2p::peer_store::{PeerRecord, PeerStore};
     /// The connection itself, and the types an application frames on top of it.
     pub use isekai_p2p::transport::{
         bind, connect, registration, ConnectOptions, Connection, Listener, Registration, Stream,

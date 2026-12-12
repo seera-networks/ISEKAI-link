@@ -192,7 +192,7 @@ impl Statement {
 const DIGEST_CONTEXT: &str = "isekai-endpoint-key-rotation-digest-v1";
 
 /// The key a history ends in.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Head {
     /// 0 until a statement has been accepted.
     pub seq: u64,
@@ -256,6 +256,36 @@ impl KeyHistory {
             },
             digests: Vec::new(),
         }
+    }
+
+    /// A history kept from an earlier connection: its head and the digest of
+    /// each statement accepted on the way ([`KeyHistory::digests`]).
+    ///
+    /// **Taken as verified**, since it was when it was kept. What is checked is
+    /// only that the parts fit together — one digest per step, a key exactly
+    /// when past seq 0 — so that a damaged file reads as an error rather than
+    /// as a shorter history, which would put the pin back on an older key.
+    pub fn resume(
+        endpoint_id: impl Into<String>,
+        head: Head,
+        digests: Vec<String>,
+    ) -> Result<Self, KeyLogError> {
+        let fits = digests.len() as u64 == head.seq
+            && head.seq as usize <= MAX_STATEMENTS
+            && head.jwk.is_some() == (head.seq > 0)
+            && head.next_digest.is_some() == (head.seq > 0);
+        if !fits {
+            return Err(KeyLogError::Unreadable(format!(
+                "a kept key history does not hold together (head seq {}, {} digests)",
+                head.seq,
+                digests.len()
+            )));
+        }
+        Ok(Self {
+            endpoint_id: endpoint_id.into(),
+            head,
+            digests,
+        })
     }
 
     /// The peer's Endpoint ID.
@@ -489,6 +519,30 @@ mod tests {
             Err(KeyLogError::Invalid { why, .. }) => why,
             other => panic!("expected Invalid, got {other:?}"),
         }
+    }
+
+    /// A kept history picks up where it stopped, and one whose parts do not
+    /// fit is refused rather than read as shorter.
+    #[test]
+    fn a_kept_history_resumes() {
+        let (_, id, statements) = chain(3);
+        let first = KeyHistory::new(&id).apply(&statements[..2]).unwrap();
+        let resumed =
+            KeyHistory::resume(&id, first.head().clone(), first.digests().to_vec()).unwrap();
+        assert_eq!(resumed, first);
+        assert_eq!(
+            resumed.apply(&statements).unwrap(),
+            KeyHistory::new(&id).apply(&statements).unwrap()
+        );
+
+        let mut short = first.digests().to_vec();
+        short.pop();
+        assert!(KeyHistory::resume(&id, first.head().clone(), short).is_err());
+        let keyless = Head {
+            jwk: None,
+            ..first.head().clone()
+        };
+        assert!(KeyHistory::resume(&id, keyless, first.digests().to_vec()).is_err());
     }
 
     #[test]
