@@ -353,8 +353,7 @@ impl KeyHistory {
     /// Verify `s` as the statement after the head, and make it the head.
     fn extend(&mut self, s: &Statement) -> Result<(), KeyLogError> {
         let seq = s.seq;
-        if s.new_jwk.get("d").is_some() || s.prev_jwk.as_ref().is_some_and(|k| k.get("d").is_some())
-        {
+        if carries_private_key(&s.new_jwk) || s.prev_jwk.as_ref().is_some_and(carries_private_key) {
             return Err(invalid(seq, "a jwk carries a private key"));
         }
         if URL_SAFE_NO_PAD.decode(&s.next_digest).map(|b| b.len()).ok() != Some(32) {
@@ -471,6 +470,16 @@ fn invalid(seq: u64, why: &str) -> KeyLogError {
         seq,
         why: why.to_owned(),
     }
+}
+
+/// Whether `jwk` holds private key material: `d` for EC (RFC 7518 §6.2.2),
+/// `priv` for AKP (RFC 9964 -- for ML-DSA, the seed).
+///
+/// **Either member, whatever `kty` says.** A thumbprint ignores both, so a
+/// statement carrying one verifies like any other, and would be kept and
+/// served by every carrier and stored by every initiator.
+fn carries_private_key(jwk: &Value) -> bool {
+    jwk.get("d").is_some() || jwk.get("priv").is_some()
 }
 
 fn thumbprint_of(seq: u64, jwk: &Value) -> Result<[u8; 32], KeyLogError> {
@@ -723,6 +732,35 @@ mod tests {
         statements[0].new_jwk["d"] = serde_json::json!("secret");
         assert!(why(KeyHistory::new(&id).apply(&statements)).contains("private key"));
         let _ = keys;
+    }
+
+    /// An ML-DSA key's private part is `priv`, its seed; a statement whose
+    /// new key carries it verifies (the thumbprint ignores it) and is refused
+    /// all the same.
+    #[test]
+    fn an_ml_dsa_seed_is_never_taken_in() {
+        use crate::ml_dsa::MlDsaKey;
+        let origin = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let second = MlDsaKey::generate();
+        let third = MlDsaKey::generate();
+        let print = |key: &MlDsaKey| jwk_thumbprint(&key.public_jwk()).unwrap();
+        let s1 = Statement::sign(
+            &id,
+            1,
+            &origin.jkt(),
+            Some(&origin),
+            &origin,
+            &print(&second),
+        );
+        let mut s2 = Statement::sign(&id, 2, &origin.jkt(), None, &second, &print(&third));
+        s2.new_jwk["priv"] = URL_SAFE_NO_PAD.encode(second.seed()).into();
+        assert!(why(KeyHistory::new(&id).apply(&[s1.clone(), s2])).contains("private key"));
+
+        // On the origin, at seq 1, as well.
+        let mut s1 = s1;
+        s1.prev_jwk.as_mut().unwrap()["priv"] = "secret".into();
+        assert!(why(KeyHistory::new(&id).apply(&[s1])).contains("private key"));
     }
 
     /// A key type this build does not know is refused with its cause, rather
