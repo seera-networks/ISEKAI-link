@@ -349,7 +349,7 @@ class MainActivity : ComponentActivity() {
 fun PortalScreen(keyFile: File, pairedFile: File) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // Which app this is: ISEKAI LMChat (chat) or ISEKAI Companion.
+    // Which app this is: ISEKAI LocalLine (chat) or ISEKAI Companion.
     // Set per app module in res/values; see portal-shared/build.gradle.kts.
     val isCompanionApp = context.resources.getBoolean(R.bool.is_companion)
     val authStore = remember { AuthStore.shared(context) }
@@ -1080,7 +1080,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     }
 
     // When each action is allowed. These were on the buttons themselves; they
-    // are here because LMChat reaches them from a menu and a dialog too.
+    // are here because LocalLine reaches them from a menu and a dialog too.
     val canPair = !busy && !connecting && canAuthenticate &&
         pairingCode.isNotBlank() && session == null
     // **`canAuthenticate` is new here, and it is not new in spirit.**
@@ -1186,7 +1186,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         return
     }
 
-    // --- ISEKAI LMChat ---------------------------------------------------
+    // --- ISEKAI LocalLine ------------------------------------------------
     // The screen is the chat. Above it, one panel says whether there is a
     // connection and offers the one next step (sign in, pair, connect or
     // disconnect); everything else -- account, pairing, this phone's Endpoint

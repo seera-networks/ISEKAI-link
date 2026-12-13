@@ -1,4 +1,5 @@
-// ISEKAI LMChat, the chat app: a thin app around `:portal-shared`, which holds all the code and
+// ISEKAI LocalLine, the chat app (the module and package keep the earlier
+// working name, LMChat): a thin app around `:portal-shared`, which holds all the code and
 // the Rust core. This file only says which app it is: applicationId, name
 // (src/main/res/values), signing. `:companion` is the other app; keep the two
 // files in step.

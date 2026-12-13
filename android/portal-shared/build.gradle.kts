@@ -1,4 +1,4 @@
-// The code both Portal apps run -- ISEKAI LMChat (`:lmchat`) and ISEKAI
+// The code both Portal apps run -- ISEKAI LocalLine (`:lmchat`) and ISEKAI
 // Companion (`:companion`) -- and the one build of the Rust core they share.
 // The two app modules are thin: an applicationId, a name, signing. Which app
 // is running is read at runtime from `R.bool.is_companion`, which each app

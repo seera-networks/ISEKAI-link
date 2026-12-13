@@ -402,7 +402,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: IsekaiPortalClient-debug-apk
-          # Two apps since #428: ISEKAI LMChat and ISEKAI Companion.
+          # Two apps since #428: ISEKAI LocalLine (module `lmchat`) and ISEKAI Companion.
           path: |
             android/lmchat/build/outputs/apk/debug/*.apk
             android/companion/build/outputs/apk/debug/*.apk
