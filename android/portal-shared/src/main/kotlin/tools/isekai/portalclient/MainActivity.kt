@@ -1306,7 +1306,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(chatScroll, reverseScrolling = true),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (chatLog.isEmpty()) {
                 Text(
@@ -1489,45 +1489,45 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 }
 
 /**
- * One chat entry: the person's own messages on the right in teal, the
- * model's on the left in glass with its service named above, errors in red.
+ * One chat message. Your own prompts are bubbles on the right; replies are
+ * plain text across the full width, with no bubble and no name label, so a
+ * long answer fits more words a line (a bubble capped at 85% plus its own
+ * padding left replies only ~70% of the screen). An error keeps a small
+ * "error" label so it isn't told apart by colour alone.
  */
 @Composable
 private fun ChatBubble(who: String, text: String) {
     val mine = who == "you"
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart,
-    ) {
-        val shape = RoundedCornerShape(
-            topStart = 16.dp,
-            topEnd = 16.dp,
-            bottomStart = if (mine) 16.dp else 4.dp,
-            bottomEnd = if (mine) 4.dp else 16.dp,
-        )
+    if (!mine) {
+        val isError = who == "error"
         Column(
-            modifier = Modifier
-                .fillMaxWidth(0.85f)
-                .wrapContentWidth(if (mine) Alignment.End else Alignment.Start)
-                .then(if (mine) Modifier.ownBubble(shape) else Modifier.glass(shape))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            if (!mine) {
-                Text(
-                    who,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (who == "error") MaterialTheme.colorScheme.error else IsekaiColors.Mint,
-                )
+            if (isError) {
+                Text(who, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
             }
             Text(
                 text.ifEmpty { "…" },
                 style = MaterialTheme.typography.bodyMedium,
-                color = when {
-                    who == "error" -> MaterialTheme.colorScheme.error
-                    mine -> IsekaiColors.NavyDeep
-                    else -> MaterialTheme.colorScheme.onSurface
-                },
+                color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            )
+        }
+        return
+    }
+    val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 4.dp)
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.85f)
+                .wrapContentWidth(Alignment.End)
+                .ownBubble(shape)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+        ) {
+            Text(
+                text.ifEmpty { "…" },
+                style = MaterialTheme.typography.bodyMedium,
+                color = IsekaiColors.NavyDeep,
             )
         }
     }
