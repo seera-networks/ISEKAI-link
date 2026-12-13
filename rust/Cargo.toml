@@ -70,7 +70,7 @@ futures-concurrency = "7.6.3"
 h3 = { package = "seera-h3", version = "0.0.9-p1" }
 h3-datagram = { package = "seera-h3-datagram", version = "0.0.3-p1" }
 h3-quinn = { package = "seera-h3-quinn", version = "0.0.11-p1" }
-h3-util = { package = "seera-h3-util", version = "0.0.7-p1", path = "../submodules/tonic-h3/h3-util", default-features = false }
+h3-util = { package = "seera-h3-util", version = "0.0.7-p2", path = "../submodules/tonic-h3/h3-util", default-features = false }
 http = "1"
 http-body = "1"
 http-body-util = "0.1.3"

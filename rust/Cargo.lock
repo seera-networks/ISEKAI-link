@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "h3-msquic-async"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "futures",
@@ -2656,7 +2656,6 @@ dependencies = [
  "seera-h3",
  "seera-h3-datagram",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -5415,7 +5414,7 @@ dependencies = [
 
 [[package]]
 name = "seera-h3-util"
-version = "0.0.7-p1"
+version = "0.0.7-p2"
 dependencies = [
  "bytes",
  "futures",
