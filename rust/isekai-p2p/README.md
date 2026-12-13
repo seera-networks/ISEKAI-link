@@ -31,7 +31,8 @@ Both are configured by a `P2pConfig` and start from the same
 | | |
 | --- | --- |
 | `peer` | the peer QUIC connection: the dial, the certificate check, the pin (`check_peer`, held against what is kept about the peer, and `PinRefused` when it is refused), the teardown rules — and `drain_registration`, which a process that has carried traffic has to call before it exits |
-| `peer_store` | `PeerStore` — what this device keeps about its peers between runs: pairings, each peer's key history, and whether it has been pinned |
+| `peer_store` | `PeerStore` — what this device keeps about its peers between runs: pairings, each peer's key history, whether it has been pinned, a fork seen, and when it was last cross-checked |
+| `cross_check` | cross-checking a peer's key history with Identity's copy (`GET /v1/endpoints/{id}/key-log`, no credentials), off the connect path: keeps what the proxy withheld, records a fork until the peer is paired again. Once a day per paired or pinned peer (`check_due`) |
 | `transport` | an application's own QUIC, configured so the traffic can leave the relay later: `bind`, `connect`, and the one shared `registration` both halves need |
 | `direct_path` | the two halves of leaving the relay — the initiator offers a candidate, the listener advertises where its leg is bound. One half alone leaves the session relayed with nothing in either log to say why |
 | `path` | `keep_on_the_best_path` — watch a connection's paths and move the traffic onto the best one, reporting what it did |

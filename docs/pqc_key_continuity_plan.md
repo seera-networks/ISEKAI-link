@@ -638,6 +638,38 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
 - Proxy の `video_key_log` と P2 の併合関数で突き合わせ、食い違えば分岐として扱う。
 - 前提: identity#105 のマージ。
 
+**決めたこと（2026-12-13）**: P5a（ライブラリ）と P5b（呼び出す場所）に分ける。
+
+- **照合する相手は paired か sticky の相手だけ。** どちらでもない相手は何も固定していないので、
+  隠された言明に崩されるものが無い。
+- **分岐は記録し、再ペアリングまで接続を拒否する**（`PeerRecord.forked_at`）。Proxy の応答で
+  見つけた分岐も同じく記録する。記録しないと、もう一方の枝を配るのをやめた Proxy が分岐を
+  消せてしまう。
+- **定期の照合は長く動くプロセスの中で**、起動から数分のランダムな遅延の後と 24 時間ごと。
+  ペアリングの直後と `--check-key-logs`（手動）でも照合する。一回きりの接続では取りに
+  行かない。Android / iOS はモバイルの作業とまとめて後に回す。
+
+**P5a で入れたもの**:
+
+- `IdentityClient::key_log`（`GET /v1/endpoints/{id}/key-log`、資格を一切付けない）。空の
+  一覧は答えであって誤りではない（Identity は知らない ID・失効・未公開を同じ空で返す）。
+- `isekai_p2p::cross_check::check_with_identity` / `check_due`（`CHECK_EVERY` = 24 時間）。
+  Identity の履歴を保存した履歴に重ね、結果を 4 つに分ける:
+
+  | Identity の履歴 | 扱い |
+  | --- | --- |
+  | 保存した頭より先まであり、検証できる | 保存する（`MovedOn`）。Proxy が隠していれば次の接続で `NotTheHeadKey` |
+  | 同じ、短い、空 | 何もしない（`Agrees`）。回転は Proxy に先に出すので、遅れは正常 |
+  | 保存した段と違う言明 | 分岐として記録（`Forked`）。再ペアリングまで接続を拒否 |
+  | 検証できない・読めない | 何も保存しない（`Unusable`）。照合した時刻は記録する |
+
+  取得の失敗（ネットワーク、`5xx`、レート制限）はエラーで、時刻を記録しないので次の機会に
+  また期限が来ている。
+- `PeerRecord` に `forked_at` と `identity_checked_at`（どちらも省略可能。P5 以前のファイルは
+  そのまま読める）。`PeerStore::mark_forked`（最初の分岐を保つ）、`mark_identity_checked`、
+  `due_for_identity_check`。`remember_pairing` は記録をやり直すので分岐も消える。
+- `check_peer` は `forked_at` のある相手を、履歴を重ねる前に `PinRefused::Fork` で拒否する。
+
 ### P6 ML-DSA
 
 - 鍵型 `ML-DSA-65`（既定）/ `ML-DSA-87`。JWK は RFC 9964 の AKP（`kty`・`alg`・`pub`、

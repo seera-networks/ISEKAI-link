@@ -20,6 +20,8 @@
 pub mod auth;
 pub mod auth0;
 pub mod config;
+/// Cross-checking a peer's key history with Identity's copy (P5).
+pub mod cross_check;
 /// Reading and retiring the Endpoints an account owns (§8.1.3 / §8.1.4 / §8.7).
 pub mod endpoints;
 /// Managing Enrollment Keys from the owner's side (§8.8.2 / §8.8.9).

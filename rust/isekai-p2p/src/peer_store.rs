@@ -8,6 +8,12 @@
 //!   stood the last time one was applied ([`KeyHistory`]). Kept so that the
 //!   next connect asks the proxy only for what is newer (`known_key_seq`), and
 //!   so that a different statement for a step already seen is caught as a fork.
+//! - **`forked_at`** — two different statements for one step of this peer's
+//!   key history have been seen, from the proxy or from Identity
+//!   ([`crate::cross_check`]). Every connection to it is refused until it is
+//!   paired again ([`PeerStore::remember_pairing`] starts the record over).
+//! - **`identity_checked_at`** — when the key history was last cross-checked
+//!   with Identity's copy ([`crate::cross_check`]).
 //! - **`sticky`** — a connection to this peer has been pinned to its key at
 //!   least once (Proxy spec §8.6.6, "固定の粘着"). From then on a connection
 //!   without a verifiable statement is refused rather than validated by name:
@@ -49,6 +55,13 @@ pub struct PeerRecord {
     /// The digest of each statement accepted, seq 1 first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub digests: Vec<String>,
+    /// The step at which two different statements were seen. Set, every
+    /// connection to the peer is refused until it is paired again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at: Option<u64>,
+    /// When the key history was last cross-checked with Identity (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_checked_at: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -198,6 +211,61 @@ impl PeerStore {
                 r.digests = history.digests().to_vec();
             }
         })
+    }
+
+    /// Record that `endpoint_id`'s key history forks at `seq`. The first
+    /// fork seen is kept; only pairing again clears it.
+    pub fn mark_forked(&self, endpoint_id: &str, seq: u64) -> anyhow::Result<()> {
+        self.update(endpoint_id, |r| {
+            r.forked_at.get_or_insert(seq);
+        })
+    }
+
+    /// Record that `endpoint_id`'s key history was cross-checked with
+    /// Identity at `at`.
+    pub fn mark_identity_checked(
+        &self,
+        endpoint_id: &str,
+        at: time::OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        let at = at
+            .format(&time::format_description::well_known::Rfc3339)
+            .context("formatting the time of a cross-check")?;
+        self.update(endpoint_id, |r| r.identity_checked_at = Some(at))
+    }
+
+    /// The peers whose key history is due a cross-check with Identity at
+    /// `now`: last checked `every` or longer ago, or never.
+    ///
+    /// **Only peers paired with or pinned**: for any other, nothing is held
+    /// that a withheld statement could undo. A peer already forked is not
+    /// asked about again; pairing again is what it needs. A check time that
+    /// does not parse counts as never.
+    pub fn due_for_identity_check(
+        &self,
+        now: time::OffsetDateTime,
+        every: std::time::Duration,
+    ) -> anyhow::Result<Vec<String>> {
+        let every = time::Duration::try_from(every).unwrap_or(time::Duration::MAX);
+        Ok(self
+            .load()?
+            .peers
+            .into_iter()
+            .filter(|(_, r)| (r.paired || r.sticky) && r.forked_at.is_none())
+            .filter(|(_, r)| {
+                r.identity_checked_at
+                    .as_deref()
+                    .and_then(|at| {
+                        time::OffsetDateTime::parse(
+                            at,
+                            &time::format_description::well_known::Rfc3339,
+                        )
+                        .ok()
+                    })
+                    .is_none_or(|at| now - at >= every)
+            })
+            .map(|(id, _)| id)
+            .collect())
     }
 
     /// Record that a connection to `endpoint_id` was pinned to its key.
@@ -374,6 +442,28 @@ mod tests {
         )
         .unwrap();
         assert!(store.key_history("ep:a").is_err(), "digests without a head");
+        cleanup(&store);
+    }
+
+    /// The first fork seen is the one kept, a store from before P5 reads
+    /// with neither field, and pairing again clears the fork.
+    #[test]
+    fn a_fork_is_kept_until_pairing_again() {
+        let store = scratch("forked");
+        std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        std::fs::write(
+            store.path(),
+            br#"{"peers":{"ep:a":{"paired":true,"sticky":true}}}"#,
+        )
+        .unwrap();
+        let before = store.record("ep:a").unwrap().unwrap();
+        assert_eq!((before.forked_at, before.identity_checked_at), (None, None));
+
+        store.mark_forked("ep:a", 3).unwrap();
+        store.mark_forked("ep:a", 1).unwrap();
+        assert_eq!(store.record("ep:a").unwrap().unwrap().forked_at, Some(3));
+        store.remember_pairing("ep:a").unwrap();
+        assert_eq!(store.record("ep:a").unwrap().unwrap().forked_at, None);
         cleanup(&store);
     }
 }
