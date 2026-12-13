@@ -487,16 +487,16 @@ fn thumbprint_of(seq: u64, jwk: &Value) -> Result<[u8; 32], KeyLogError> {
 }
 
 /// Whether this build can check a signature by `jwk`: EC P-256, and AKP
-/// ML-DSA-65 (what a history rotates to). Said apart from a bad signature so
-/// that the failure names the cause.
+/// ML-DSA-65 or ML-DSA-87 (what a history rotates to). Said apart from a bad
+/// signature so that the failure names the cause.
 fn verifiable(seq: u64, jwk: &Value) -> Result<(), KeyLogError> {
     let field = |k: &str| jwk.get(k).and_then(Value::as_str);
     match (field("kty"), field("alg")) {
         (Some("EC"), _) => Ok(()),
-        (Some("AKP"), Some(crate::ml_dsa::ML_DSA_65)) => Ok(()),
+        (Some("AKP"), Some(alg)) if crate::ml_dsa::verifies(alg) => Ok(()),
         _ => Err(invalid(
             seq,
-            "a key type this build cannot verify (EC P-256 and ML-DSA-65 are supported)",
+            "a key type this build cannot verify (EC P-256, ML-DSA-65 and ML-DSA-87 are supported)",
         )),
     }
 }
@@ -778,7 +778,7 @@ mod tests {
             &origin,
             &thumbprint(&next),
         );
-        s1.new_jwk = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA"});
+        s1.new_jwk = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-44", "pub": "AAAA"});
         assert!(why(KeyHistory::new(&id).apply(&[s1])).contains("cannot verify"));
     }
 
@@ -817,6 +817,49 @@ mod tests {
         let mut swapped = s2.clone();
         swapped.new_signature = second.sign_b64url(b"something else");
         assert!(why(KeyHistory::new(&id).apply(&[s1, swapped])).contains("does not verify"));
+    }
+
+    /// **A head this build did not make**: EC → ML-DSA-65 → ML-DSA-87, the
+    /// shape the Proxy already takes (link-server 0.11.0-pre2). An initiator
+    /// must follow it, or the target it pinned is cut off when it moves to 87.
+    #[test]
+    fn a_history_rotates_on_from_ml_dsa_65_to_87() {
+        use crate::endpoint::EndpointSigner;
+        use crate::ml_dsa::{MlDsa87TestKey, MlDsaKey};
+        let origin = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let second = MlDsaKey::generate();
+        let third = MlDsa87TestKey::generate();
+        let fourth = MlDsa87TestKey::generate();
+        let print = |key: &dyn EndpointSigner| jwk_thumbprint(&key.public_jwk()).unwrap();
+        let s1 = Statement::sign(
+            &id,
+            1,
+            &origin.jkt(),
+            Some(&origin),
+            &origin,
+            &print(&second),
+        );
+        let s2 = Statement::sign(&id, 2, &origin.jkt(), None, &second, &print(&third));
+        let s3 = Statement::sign(&id, 3, &second.jkt(), None, &third, &print(&fourth));
+        let history = KeyHistory::new(&id)
+            .apply(&[s1.clone(), s2.clone(), s3.clone()])
+            .unwrap();
+        assert_eq!(history.head().seq, 3);
+        assert_eq!(history.head().jwk.as_ref(), Some(&third.public_jwk()));
+        assert_eq!(history.head().jwk.as_ref().unwrap()["alg"], "ML-DSA-87");
+
+        // Signed by an 87 key it did not commit to, it is refused.
+        let impostor = MlDsa87TestKey::generate();
+        let forged = Statement::sign(&id, 3, &second.jkt(), None, &impostor, &print(&fourth));
+        assert!(
+            why(KeyHistory::new(&id).apply(&[s1.clone(), s2.clone(), forged]))
+                .contains("committed to")
+        );
+        // The committed key relabelled 65 is another key, and refused as one.
+        let mut relabelled = s3;
+        relabelled.new_jwk["alg"] = "ML-DSA-65".into();
+        assert!(KeyHistory::new(&id).apply(&[s1, s2, relabelled]).is_err());
     }
 
     /// The same statement from two carriers is the same statement, whatever

@@ -141,6 +141,10 @@ Identity の登録簿ではなく、**Endpoint 自身が署名した回転の言
 - **ML-DSA を含む言明は Proxy が `400 key-log-invalid` で拒否する**（Proxy 仕様 §8.6.6、
   Proxy 仕様 §13）。Proxy の ML-DSA の PoP 検証と AKP の thumbprint は未実装。`POST /v1/peer/key-log`
   の本文の上限も当面 64 KiB（ML-DSA の検証とともに 256 KiB）。
+  → **link-server 0.11.0-pre2（ISEKAI-link-server #358）で解消**: ML-DSA-65 / ML-DSA-87 の
+  言明・attestation・PoP を検証し、key-log の本文の上限は **384 KiB**（32 件の履歴を
+  一括で再送しても収まる。他の経路は 64 KiB のまま）。ML-DSA-44 は拒否。テストベッドの
+  `897e548` で確認。
 - **Identity の `cnf.jkt` と鍵の引き当て（Identity 仕様 §8.12.4）**: Identity 側は引き当てを
   実装済み（Identity 仕様 §4.5 段階 0 の行が「Identity 側は済」と書く。`94ccb2a`, #104）だが、
   Proxy 仕様 §13 はまだ「Identity 側の引き当て API はまだ無い」と書いている。`cnf.jkt` を
@@ -536,6 +540,17 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
   頭であることを確かめる。Identity 役は台本で答える。
 - 起動時の受け渡し（`hand_to_carriers` / `hand_again`）は、頭が回転の言明なら何もしない
   （attestation 無しで Proxy に、回転としてでなく Identity に送ってしまうため）。
+**ML-DSA-87 の検証を先に入れたもの**（P6 より前、2026-12-13）:
+
+- Proxy は 0.11.0-pre2 で ML-DSA-87 の頭を受け付ける。一方、それまでの initiator は
+  `key_log::verifiable` が 65 しか知らず、87 の頭を「検証できない鍵の型」として拒否した
+  （テストベッド `897e548` の T8）。**固定（粘着）した相手が 87 に回転すると、古い
+  initiator はその相手と繋がらなくなる。** だから 87 の検証は、87 を作る版（P6）より先に
+  配る。
+- `ml_dsa::verify_b64url` は `alg` で 65 / 87 を選び、公開鍵の長さ（1952 / 2592 B）も確かめる。
+  `key_log::verifiable` と attestation の検証はこれを通る。`KeyAlg::MlDsa87` は型として
+  加えたが、試験の外で 87 の鍵を作るものは無い。
+
 - **P6 に残したもの**: 実際の運び手（Proxy の attestation には証明書のパラメータが要る。
   Identity は `rotate_challenge` → `rotate`、`get_endpoint` の `current_key_thumbprint`）、
   入口（CLI・GUI）、`<key>` の入れ替えと旧鍵の削除、回転ファイルの片付け、起動時に
@@ -655,7 +670,8 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
 - **ヘッダの大きさを自分のクライアントで試す**: `ML-DSA-87` の PoP は単一ヘッダで約 6.2 KB
   （Identity 仕様 §4.1.1）。Identity（h1 / h2 / h3）と Proxy（制御プレーンと、MASQUE の
   CONNECT-UDP の署名, `bind.rs` の `sign_connect_udp`）へ通ることを確かめる。
-- 前提: D4、Proxy の ML-DSA の PoP 検証と AKP thumbprint、key-log の本文 256 KiB、
+- 前提: D4、Proxy の ML-DSA の PoP 検証と AKP thumbprint（link-server 0.11.0-pre2 で済。
+  key-log の本文は 384 KiB）、
   Identity の段階 0 の残り（`cnf.jkt`）。
 
 ### P7 相手 Endpoint からの直接受け取り
@@ -763,6 +779,9 @@ dev-dependency）を通じて試験のときだけ有効になっており、`ca
   持たせ、読みは後方互換、書きは一方向にする。古いビルドに戻すと読めない場合があることを
   リリースノートに書く。
 - **粘着は遡及しない**: 更新した initiator は、相手ごとに初めて固定に成功した時点から粘着する。
+- **検証は生成より先に配る**: initiator が読めない鍵の型に相手が回転すると、粘着した
+  initiator はその相手を失う。新しい鍵の型は、まず検証だけを入れた版を配り、行き渡って
+  から作る側（回転）を出す。ML-DSA-87 はこの順で入れた（§4 P4c）。
 
 ## 8. リスク
 

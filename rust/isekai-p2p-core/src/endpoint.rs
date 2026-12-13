@@ -39,8 +39,8 @@ pub enum EndpointError {
 /// The signature algorithm of an Endpoint key, as JOSE names it (`alg`).
 ///
 /// So that what depends on the algorithm asks the key, rather than assuming
-/// P-256. ML-DSA-87 is not here: nothing makes one (`docs/pqc_key_continuity_plan.md`,
-/// P6).
+/// P-256. Nothing outside tests makes an ML-DSA-87 key yet
+/// (`docs/pqc_key_continuity_plan.md`, P6); its signatures are verified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KeyAlg {
@@ -49,14 +49,18 @@ pub enum KeyAlg {
     /// ML-DSA-65 (FIPS 204; RFC 9964's AKP JWK). What a key history rotates
     /// to (#470).
     MlDsa65,
+    /// ML-DSA-87. Verified as a head another Endpoint rotated to; not made
+    /// here before P6.
+    MlDsa87,
 }
 
 impl KeyAlg {
-    /// The JOSE `alg` value: `ES256` or `ML-DSA-65`.
+    /// The JOSE `alg` value: `ES256`, `ML-DSA-65` or `ML-DSA-87`.
     pub fn as_str(self) -> &'static str {
         match self {
             KeyAlg::Es256 => "ES256",
             KeyAlg::MlDsa65 => crate::ml_dsa::ML_DSA_65,
+            KeyAlg::MlDsa87 => crate::ml_dsa::ML_DSA_87,
         }
     }
 }
@@ -367,8 +371,8 @@ pub fn is_full_endpoint_id(id: &str) -> bool {
 ///
 /// - `EC`: base64url of an ASN.1 DER ECDSA P-256 signature
 ///   ([`EndpointKey::sign_b64url`]).
-/// - `AKP` with `alg` `ML-DSA-65`: base64url of a pure ML-DSA-65 signature
-///   with an empty context (Identity spec §4.4.3; [`crate::ml_dsa`]).
+/// - `AKP` with `alg` `ML-DSA-65` or `ML-DSA-87`: base64url of a pure ML-DSA
+///   signature with an empty context (Identity spec §4.4.3; [`crate::ml_dsa`]).
 ///
 /// Anything it cannot parse is `false` — a signature that cannot be read is
 /// not one that verified — and so is any other key type.
