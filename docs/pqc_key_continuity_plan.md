@@ -501,20 +501,32 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
   そこから履歴への追記と `<key>.next-key.json` の置き換えを行い、どちらも済んでいなければ次の
   呼び出しでやり直す（途中で落ちても直る）。
 - `start_rotation(id, password, params)`（手順 1〜3。ネットワークに触れない）。拒むもの:
-  未発行、Identity が履歴を恒久に拒んだ（ephemeral）、頭が EC の鍵にコミットしている、回転が
+  未発行、Identity が履歴を恒久に拒んだ（ephemeral）、**Identity がまだ頭を受け取っていない**
+  （`NotHeldYet`。Identity は seq n の上にしか seq n+1 を受けず、回転の言明が頭になると起動時の
+  受け渡しは身を引くので、seq n が届く道が無くなる）、頭が EC の鍵にコミットしている、回転が
   既にある（1 度に 1 つ。完了したものも P6 で鍵を入れ替えるまで残る）、短いパスワード、
   違うパスワード。
+- 回転ファイルを書くもの（`start_rotation` と `advance_rotation`）は、呼び出しの間ずっと
+  `<key>.rotation.lock` の OS のファイルロック（`File::try_lock`。開いたファイルごとなので
+  同じプロセス内の 2 つの呼び出しも排他になり、プロセスと一緒に外れる）を持つ。取れなければ
+  `RotationBusy`。2 つが同時に `Published` を読むと両方が Identity に頼み、後の方が
+  `Stuck` を先の方の `Rotated` に上書きしうるため。状態の書き込みは読んだときから変わって
+  いないことも確かめる。ロックの下で、書き込みの途中で落ちたときの一時ファイル（平文の seed を
+  含む）を消す。
 - `advance_rotation(id, carriers, now)`（手順 4・5。呼ぶたびに続きから）。状態は
   `Signed` → `Published`（Proxy が配っている）→ `Rotated { discard_old_after }`、
   ほかに `Unconfirmed`（応答を取り逃し、`key_history` でまだ確かめられない）と
   `Stuck { why }`（手順 5 の恒久の拒否）。
   - Identity には Proxy が受け付けてから出す。1 回の呼び出しで Identity に差し替えを頼むのは
-    1 度だけ。
+    1 度だけ。**頼む前に状態を `Unconfirmed` と書く** — 要求の途中や、Identity が切り替えてから
+    記録するまでの間にプロセスが終わっても、次は頼み直さずに `key_history` で確かめる。
   - 応答の取り逃し（`RotateAnswer::Lost`）は、**送り直さず** `current_key`（§8.12.5）で確かめる。
     新しい鍵なら `Rotated`、古い鍵なら `Published` に戻して次の呼び出しで頼み直す。読めなければ
     `Unconfirmed` のまま両方の鍵を保つ（無人の Endpoint）。
-  - `discard_old_after` は応答の `pop_accepted_until`。`key_history` で確かめたときは今から
+  - `discard_old_after` は応答の `pop_accepted_until`（受け取った時点で RFC 3339 として読み、
+    読めなければ今から `OLD_KEY_GRACE`）。`key_history` で確かめたときは今から
     `OLD_KEY_GRACE`（1 時間。トークンの寿命は最長 900 秒）。
+  - 状態と受領済みの印の食い違い（その間で落ちたとき）は、次の呼び出しで状態に合わせて直す。
 - `active_keys`: `Signed` まではどちらも今の鍵、`Published`・`Unconfirmed`・`Stuck` では
   attestation が新しい鍵で PoP は今の鍵、`Rotated` ではどちらも新しい鍵。
   `old_key_discardable(now)` は `Rotated` かつ `discard_old_after` を過ぎたときだけ真。

@@ -361,6 +361,22 @@ pub enum ContinuityError {
     /// This history cannot rotate, and waiting does not change that.
     #[error("this Endpoint's key cannot be rotated: {0}")]
     CannotRotate(String),
+    /// A carrier does not hold the head yet, and has to before the key can
+    /// be rotated past it.
+    #[error(
+        "{carrier} does not hold seq {seq} of this key history yet; hand it over first \
+         (`--key-log send`), then rotate"
+    )]
+    NotHeldYet {
+        /// The carrier.
+        carrier: Carrier,
+        /// The head it does not hold.
+        seq: u64,
+    },
+    /// Another call is advancing or starting a rotation of this Endpoint
+    /// right now.
+    #[error("another process is rotating this Endpoint's key right now")]
+    RotationBusy,
 }
 
 /// The history file, as written.
@@ -423,6 +439,7 @@ pub struct KeyContinuity {
     log: PathBuf,
     next: PathBuf,
     rotation: PathBuf,
+    rotation_lock: PathBuf,
 }
 
 /// `<key>` with `suffix` added to its file name.
@@ -439,6 +456,7 @@ impl KeyContinuity {
             log: beside(key_path, ".key-log.json"),
             next: beside(key_path, ".next-key.json"),
             rotation: beside(key_path, ".rotation.json"),
+            rotation_lock: beside(key_path, ".rotation.lock"),
         }
     }
 

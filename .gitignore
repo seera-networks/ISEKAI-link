@@ -33,6 +33,11 @@
 *.pem.key-log.json
 *.pem.next-key.json
 *.pem.rotation.json
+# Whatever the key's own name: it is the plaintext seed. And the temporary
+# files a write of it goes through, should a crash leave one.
+*.rotation.json
+*.rotation.json.*.tmp
+*.rotation.lock
 *next-key.json
 #
 # **Nobody has written down where the bundle came from or as of when.** Both

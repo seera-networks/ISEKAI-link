@@ -28,8 +28,10 @@
 //!
 //! # When step 5 does not simply work
 //!
-//! - **The answer was lost** ([`RotateAnswer::Lost`]): Identity may have
-//!   switched. Resending cannot say -- the Challenge is spent -- so the key
+//! - **The answer was lost** ([`RotateAnswer::Lost`]), or the process ended
+//!   while waiting for it -- the phase is written as [`Phase::Unconfirmed`]
+//!   *before* the request goes out, so a crash reads the same as a lost
+//!   answer: Identity may have switched. Resending cannot say -- the Challenge is spent -- so the key
 //!   Identity holds as current is read instead ([`RotationCarriers::current_key`],
 //!   §8.12.5). Until it is known, nothing is sent again: a rotation that did
 //!   happen would answer a resend with a refusal that reads like one that did
@@ -41,6 +43,16 @@
 //!   initiators pin the new key while Identity still holds the old one. In
 //!   this state attestations are by the new key and PoP and tokens by the
 //!   old, and the old key is kept with no end date. A person has to look.
+//!
+//! # One at a time
+//!
+//! Everything that writes the rotation file holds `<key>.rotation.lock`, an
+//! OS file lock, for the whole of the call: two calls that both read
+//! [`Phase::Published`] would both ask Identity, and the one that came second
+//! would be refused by an Identity that had already switched and record
+//! [`Phase::Stuck`] over the first one's [`Phase::Rotated`]. The other call
+//! gets [`ContinuityError::RotationBusy`]. The lock goes with the process, so
+//! a crash leaves nothing to clear by hand.
 //!
 //! # What this does not do yet
 //!
@@ -93,8 +105,9 @@ pub enum Phase {
     /// The Proxy serves the statement (step 4): initiators may pin the new
     /// key from here on. Identity is next.
     Published,
-    /// Identity was asked and its answer lost, and its key history has not
-    /// said yet whether it switched. Nothing is sent to it until it has.
+    /// Identity is being asked, or was asked and no answer was recorded: lost
+    /// on the way, or the process ended first. Whether it switched is read
+    /// from its key history, and nothing is sent to it until that has said.
     Unconfirmed,
     /// Identity holds the new key (step 5). The old one is still needed for
     /// tokens already bound to it, until `discard_old_after`.
@@ -366,10 +379,12 @@ impl KeyContinuity {
         params: KdfParams,
     ) -> Result<Rotation, ContinuityError> {
         check_password(password)?;
+        let _one_at_a_time = self.hold()?;
         let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = self.rotation_file(endpoint_id)? {
             return Err(ContinuityError::RotationKept { seq: file.seq });
         }
+        self.clear_stale_temporaries();
         let read = self.read(endpoint_id)?.ok_or(ContinuityError::NotIssued)?;
         let head = read
             .statements
@@ -383,6 +398,16 @@ impl KeyContinuity {
                  rotates the key",
                 Carrier::Identity
             )));
+        }
+        // **Identity has to hold the head first.** It takes seq n+1 only on
+        // top of seq n, and once seq n+1 is the head the start-up hand-over
+        // stands aside for the rotation -- seq n would never reach it.
+        let mut delivered = read.stored.delivered;
+        if *delivered.of(Carrier::Identity) < head.seq {
+            return Err(ContinuityError::NotHeldYet {
+                carrier: Carrier::Identity,
+                seq: head.seq,
+            });
         }
 
         // Step 1.
@@ -458,6 +483,8 @@ impl KeyContinuity {
         carriers: &C,
         now: OffsetDateTime,
     ) -> Result<Option<Advanced>, ContinuityError> {
+        // Held until this returns, across every request it makes.
+        let _one_at_a_time = self.hold()?;
         let Some(file) = self.rotation_file(endpoint_id)? else {
             return Ok(None);
         };
@@ -465,6 +492,7 @@ impl KeyContinuity {
             let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
             self.settle_locally(&file)?;
         }
+        self.clear_stale_temporaries();
         let new = file
             .new_key
             .key()
@@ -508,42 +536,48 @@ impl KeyContinuity {
                         return Ok(Some(advanced));
                     }
                     asked_identity = true;
+                    // **Written before the request goes out.** A process that
+                    // ends while it is in flight -- or after Identity switched
+                    // and before that was recorded -- must find out from the
+                    // key history next time, not by asking again.
+                    self.set_phase(endpoint_id, Phase::Unconfirmed, &mut advanced)?;
                     match carriers.rotate(&file.statement, &new).await {
                         RotateAnswer::Rotated {
                             pop_accepted_until,
                             token,
                         } => {
-                            let after = match pop_accepted_until {
-                                Some(until) => until,
-                                None => rfc3339(now + OLD_KEY_GRACE),
-                            };
+                            // Read now, while it can still be replaced by
+                            // something sure: a time that does not parse would
+                            // leave the old key undecidable for good.
+                            let after = pop_accepted_until
+                                .and_then(|until| OffsetDateTime::parse(&until, &Rfc3339).ok())
+                                .unwrap_or(now + OLD_KEY_GRACE);
                             advanced.token = token;
-                            self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
                             self.set_phase(
                                 endpoint_id,
                                 Phase::Rotated {
-                                    discard_old_after: after,
+                                    discard_old_after: rfc3339(after),
                                 },
                                 &mut advanced,
                             )?;
+                            self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
                         }
                         RotateAnswer::NotRotated(why) => {
                             advanced.identity = Some(why);
+                            self.set_phase(endpoint_id, Phase::Published, &mut advanced)?;
                             return Ok(Some(advanced));
                         }
                         RotateAnswer::Refused(why) => {
                             advanced.identity = Some(why.clone());
                             self.set_phase(endpoint_id, Phase::Stuck { why }, &mut advanced)?;
                         }
-                        RotateAnswer::Lost(why) => {
-                            advanced.identity = Some(why);
-                            self.set_phase(endpoint_id, Phase::Unconfirmed, &mut advanced)?;
-                        }
+                        // Already written as unconfirmed: the key history
+                        // says, next round of this loop.
+                        RotateAnswer::Lost(why) => advanced.identity = Some(why),
                     }
                 }
                 Phase::Unconfirmed => match carriers.current_key().await {
                     CurrentKey::Thumbprint(current) if current == new_jkt => {
-                        self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
                         self.set_phase(
                             endpoint_id,
                             Phase::Rotated {
@@ -551,6 +585,7 @@ impl KeyContinuity {
                             },
                             &mut advanced,
                         )?;
+                        self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
                     }
                     // Not switched: the rotation can be asked for again, with
                     // a new Challenge -- next call, if this one already asked.
@@ -568,23 +603,40 @@ impl KeyContinuity {
     }
 
     /// Make the history and the sealed next key agree with the rotation file:
-    /// append its statement, and put its sealed key in place. Each is done
-    /// only if it is not already, so a crash between them is mended by the
+    /// append its statement, put its sealed key in place, and record as
+    /// delivered what the phase says a carrier took. Each is done only if it
+    /// is not already, so a crash between any two of them is mended by the
     /// next call. Held under [`WRITING`].
     fn settle_locally(&self, file: &RotationFile) -> Result<(), ContinuityError> {
         let read = self
             .read(&file.endpoint_id)?
             .ok_or(ContinuityError::NotIssued)?;
         let head = read.head();
+        let mut stored = read.stored;
+        let mut changed = false;
         if head + 1 == file.seq {
-            let mut stored = read.stored;
             stored.statements.push(file.statement.clone());
-            self.write(&stored)?;
+            changed = true;
         } else if head != file.seq {
             return Err(self.unreadable_rotation(format!(
                 "it is for seq {}, and the history's head is seq {head}",
                 file.seq
             )));
+        }
+        let took: &[Carrier] = match file.phase {
+            Phase::Signed => &[],
+            Phase::Published | Phase::Unconfirmed | Phase::Stuck { .. } => &[Carrier::Proxy],
+            Phase::Rotated { .. } => &Carrier::ALL,
+        };
+        for carrier in took {
+            let mark = stored.delivered.of(*carrier);
+            if *mark < file.seq {
+                *mark = file.seq;
+                changed = true;
+            }
+        }
+        if changed {
+            self.write(&stored)?;
         }
         let in_place = self.sealed().ok();
         if in_place.as_ref() != Some(&file.next_sealed) {
@@ -622,6 +674,14 @@ impl KeyContinuity {
         let mut file = self
             .rotation_file(endpoint_id)?
             .ok_or_else(|| self.unreadable_rotation("it went away during the rotation".into()))?;
+        // The lock keeps anyone else from writing it meanwhile; this says so
+        // if something did anyway, rather than writing over what it wrote.
+        if file.phase != advanced.rotation.phase {
+            return Err(self.unreadable_rotation(format!(
+                "it changed underneath this rotation: expected {:?}, found {:?}",
+                advanced.rotation.phase, file.phase
+            )));
+        }
         file.phase = phase.clone();
         write_secret(&self.rotation, &serialize(&file)).map_err(ContinuityError::Write)?;
         advanced.rotation.phase = phase;
@@ -646,6 +706,61 @@ impl KeyContinuity {
             )));
         }
         Ok(Some(file))
+    }
+
+    /// Take `<key>.rotation.lock`, or say that another call holds it.
+    ///
+    /// An OS lock on an open file (`flock`, `LockFileEx`): it is per open, so
+    /// two calls in one process exclude each other as two processes do, and
+    /// it ends with the process.
+    fn hold(&self) -> Result<std::fs::File, ContinuityError> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let lock = options
+            .open(&self.rotation_lock)
+            .map_err(|e| ContinuityError::Unreadable {
+                path: self.rotation_lock.clone(),
+                why: e.to_string(),
+            })?;
+        match lock.try_lock() {
+            Ok(()) => Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => Err(ContinuityError::RotationBusy),
+            Err(std::fs::TryLockError::Error(e)) => Err(ContinuityError::Unreadable {
+                path: self.rotation_lock.clone(),
+                why: e.to_string(),
+            }),
+        }
+    }
+
+    /// Remove what an interrupted write of the rotation file left beside it:
+    /// `write_secret` writes a temporary file first, and one left by a crash
+    /// holds the plaintext seed under a name nothing else ever reads again.
+    /// Only under [`Self::hold`], so that no write in progress is taken.
+    fn clear_stale_temporaries(&self) {
+        let (Some(dir), Some(name)) = (self.rotation.parent(), self.rotation.file_name()) else {
+            return;
+        };
+        let mut prefix = name.to_os_string();
+        prefix.push(".");
+        let prefix = prefix.to_string_lossy().into_owned();
+        let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() {
+            std::path::Path::new(".")
+        } else {
+            dir
+        }) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && name.ends_with(".tmp") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
     }
 
     fn unreadable_rotation(&self, why: String) -> ContinuityError {

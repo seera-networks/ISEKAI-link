@@ -48,6 +48,8 @@ struct Played {
     identity_says: Mutex<VecDeque<RotateAnswer>>,
     identity_asked: Mutex<Vec<String>>,
     history_says: Mutex<VecDeque<CurrentKey>>,
+    /// Identity never answers: for a process that ends while it waits.
+    identity_hangs: std::sync::atomic::AtomicBool,
 }
 
 impl Played {
@@ -59,6 +61,7 @@ impl Played {
             identity_says: Mutex::default(),
             identity_asked: Mutex::default(),
             history_says: Mutex::default(),
+            identity_hangs: Default::default(),
         }
     }
 
@@ -116,6 +119,12 @@ impl RotationCarriers for Played {
             .lock()
             .unwrap()
             .push(statement.get().to_owned());
+        if self
+            .identity_hangs
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            std::future::pending::<()>().await;
+        }
         self.identity_says
             .lock()
             .unwrap()
@@ -553,5 +562,151 @@ fn an_ec_commitment_cannot_rotate() {
     assert!(matches!(refused, ContinuityError::CannotRotate(_)));
     assert!(refused.to_string().contains("ES256"));
     assert!(!kept.rotation_path().exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn phase_on_disk(kept: &KeyContinuity, id: &str) -> Phase {
+    kept.rotation(id).unwrap().unwrap().phase
+}
+
+/// **The process ends while Identity is being asked.** What is on disk says
+/// unconfirmed, so the next start reads the key history instead of asking
+/// again -- which an Identity that had switched would refuse.
+#[tokio::test]
+async fn a_process_that_ends_mid_request_does_not_ask_again() {
+    let (dir, kept, endpoint) = issued("in-flight");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let new_jkt = kept.rotated_key(id).unwrap().unwrap().jkt();
+
+    let carriers = Played::new(id);
+    carriers
+        .identity_hangs
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let ended = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        kept.advance_rotation(id, &carriers, now()),
+    )
+    .await;
+    assert!(ended.is_err(), "the request was still in flight");
+    assert_eq!(phase_on_disk(&kept, id), Phase::Unconfirmed);
+
+    let restarted = Played::new(id).history([CurrentKey::Thumbprint(new_jkt)]);
+    let advanced = kept
+        .advance_rotation(id, &restarted, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(advanced.rotation.phase, Phase::Rotated { .. }));
+    assert_eq!(restarted.times_identity_asked(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A second call while one holds the rotation is turned away, rather than
+/// asking Identity a second time and writing over the first's answer.
+#[tokio::test]
+async fn a_second_caller_is_turned_away() {
+    let (dir, kept, endpoint) = issued("busy");
+    let id = endpoint.endpoint_id();
+    let held = kept.hold().unwrap();
+    assert!(matches!(
+        kept.start_rotation(id, PASSWORD, CHEAP),
+        Err(ContinuityError::RotationBusy)
+    ));
+    drop(held);
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+
+    let held = kept.hold().unwrap();
+    let carriers = Played::new(id);
+    assert!(matches!(
+        kept.advance_rotation(id, &carriers, now()).await,
+        Err(ContinuityError::RotationBusy)
+    ));
+    assert_eq!(phase_on_disk(&kept, id), Phase::Signed);
+    drop(held);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Identity takes seq n+1 only on top of seq n, so a head it does not hold
+/// yet is handed over before any rotation starts.
+#[test]
+fn identity_has_to_hold_the_head_first() {
+    let (dir, kept, endpoint) = issued("not-held");
+    let id = endpoint.endpoint_id();
+    {
+        let mut read = kept.read(id).unwrap().unwrap();
+        read.stored.delivered.identity = 0;
+        kept.write(&read.stored).unwrap();
+    }
+    assert!(matches!(
+        kept.start_rotation(id, PASSWORD, CHEAP),
+        Err(ContinuityError::NotHeldYet {
+            carrier: Carrier::Identity,
+            seq: 1
+        })
+    ));
+    assert!(!kept.rotation_path().exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A `pop_accepted_until` that does not read as RFC 3339 is replaced, when
+/// it arrives, by the grace from now -- never kept to fail every later
+/// question about the old key.
+#[tokio::test]
+async fn an_unreadable_end_of_the_old_tokens_falls_back_to_the_grace() {
+    let (dir, kept, endpoint) = issued("bad-time");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let carriers = Played::new(id).identity([rotated("2026-12-12 10:15:00")]);
+    let advanced = kept
+        .advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        advanced.rotation.phase,
+        Phase::Rotated {
+            discard_old_after: "2026-12-12T11:00:00Z".into()
+        }
+    );
+    assert!(!kept.old_key_discardable(id, now()).unwrap());
+    assert!(kept.old_key_discardable(id, now() + OLD_KEY_GRACE).unwrap());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a crash leaves between the phase and the delivered marks is mended,
+/// and a temporary copy of the rotation file it left is removed.
+#[tokio::test]
+async fn what_a_crash_leaves_is_tidied() {
+    let (dir, kept, endpoint) = issued("tidy");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let carriers = Played::new(id).identity([rotated("2026-12-12T10:15:00Z")]);
+    kept.advance_rotation(id, &carriers, now()).await.unwrap();
+    {
+        let mut read = kept.read(id).unwrap().unwrap();
+        read.stored.delivered.identity = 1;
+        kept.write(&read.stored).unwrap();
+    }
+    let mut left = kept.rotation_path().as_os_str().to_owned();
+    left.push(".4242.0.tmp");
+    std::fs::write(&left, b"a seed").unwrap();
+    let mut other = kept.next_key_path().as_os_str().to_owned();
+    other.push(".4242.0.tmp");
+    std::fs::write(&other, b"not this one's").unwrap();
+
+    kept.advance_rotation(id, &Played::new(id), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        kept.status(id).unwrap(),
+        Status::Issued {
+            seq: 2,
+            waiting_for: Vec::new(),
+            refused_by: Vec::new(),
+        }
+    );
+    assert!(!std::path::Path::new(&left).exists());
+    assert!(std::path::Path::new(&other).exists());
     let _ = std::fs::remove_dir_all(dir);
 }
