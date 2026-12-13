@@ -99,7 +99,7 @@ private const val TAG = "PortalFFI"
 
 /**
  * Which LLM server on the Jetson the chat goes to. Each is its own entry in
- * portal-server's catalogue (android/lmchat/demo-catalogue.toml), and a
+ * portal-server's catalogue (android/localline/demo-catalogue.toml), and a
  * session forwards exactly one service, so switching means reconnecting --
  * the picker is only enabled while disconnected. Pairing is per Endpoint, not
  * per service, so one pairing covers both.

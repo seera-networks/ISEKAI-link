@@ -111,7 +111,8 @@ and spending the time on a release you think is broken.
   macOS, Ubuntu and Windows, `isekai-localline-android-vX.Y.Z.apk` (ISEKAI
   LocalLine) and `isekai-companion-android-vX.Y.Z.apk` (ISEKAI Companion), each
   with its `.sha256`. (The chat app was
-  `isekai-lmchat-android-vX.Y.Z.apk` up to v0.10.9 and
+  `isekai-lmchat-android-vX.Y.Z.apk`, package `tools.isekai.lmchat`, up to
+  v0.10.9 and
   `isekai-portal-android-vX.Y.Z.apk`, package `tools.isekai.portalclient`, up to
   v0.10.6.)
 - Each APK: `sha256sum -c` passes, `apksigner verify --print-certs` shows
