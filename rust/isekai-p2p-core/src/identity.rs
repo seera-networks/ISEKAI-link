@@ -1605,9 +1605,12 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         &self,
         endpoint_id: &str,
     ) -> Result<Vec<crate::key_log::Statement>, IdentityError> {
-        // The ID goes into the path as it is. One that would change which
-        // path is asked for is not an Endpoint ID.
-        if endpoint_id.is_empty() || endpoint_id.contains(['/', '?', '#', '%']) {
+        // The ID goes into the path as it is, so only what an Endpoint ID is
+        // made of (`ep:` and hex) passes: a `/`, `?`, `#` or `%` would change
+        // which path is asked for, as would `.` and `..` once the URL is
+        // normalised, and whitespace would reach the request line.
+        let id_chars = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_');
+        if endpoint_id.is_empty() || !endpoint_id.chars().all(id_chars) {
             return Err(IdentityError::Api {
                 status: 0,
                 body: format!("not an Endpoint ID to ask about: {endpoint_id:?}"),
@@ -2205,7 +2208,17 @@ mod tests {
         });
         assert!(empty.key_log(&id).await.unwrap().is_empty());
 
-        for bad in ["", "ep:a/../b", "ep:a?x=1", "ep:a#f", "ep:%2F"] {
+        for bad in [
+            "",
+            "ep:a/../b",
+            "ep:a?x=1",
+            "ep:a#f",
+            "ep:%2F",
+            "..",
+            ".",
+            "ep:a b",
+            "ep:a\r\nX: y",
+        ] {
             assert!(client.key_log(bad).await.is_err(), "{bad}");
         }
         assert_eq!(client.transport.sent.lock().unwrap().len(), 1);

@@ -9,9 +9,10 @@
 //!   next connect asks the proxy only for what is newer (`known_key_seq`), and
 //!   so that a different statement for a step already seen is caught as a fork.
 //! - **`forked_at`** — two different statements for one step of this peer's
-//!   key history have been seen, from the proxy or from Identity
-//!   ([`crate::cross_check`]). Every connection to it is refused until it is
-//!   paired again ([`PeerStore::remember_pairing`] starts the record over).
+//!   key history, both signed by its keys, have been seen, from the proxy or
+//!   from Identity ([`crate::cross_check`]). Every connection to it is refused
+//!   until it is paired again ([`PeerStore::remember_pairing`] starts the
+//!   record over). Only for a paired peer ([`PeerStore::mark_forked`]).
 //! - **`identity_checked_at`** — when the key history was last cross-checked
 //!   with Identity's copy ([`crate::cross_check`]).
 //! - **`sticky`** — a connection to this peer has been pinned to its key at
@@ -200,25 +201,60 @@ impl PeerStore {
         })
     }
 
-    /// Keep `history` as the peer's, **if it is further along** than what is
-    /// kept. A history that is not — a carrier handed over an old one — leaves
-    /// the record as it is; the head never moves back.
-    pub fn save_history(&self, history: &KeyHistory) -> anyhow::Result<()> {
+    /// Keep `history`, worked out on top of `base` (what
+    /// [`PeerStore::key_history`] gave), as the peer's — **if it is further
+    /// along** than what is kept, and **if the record still holds `base`**.
+    /// Returns whether it was kept.
+    ///
+    /// - A history that is not further along — a carrier handed over an old
+    ///   one — leaves the record as it is; the head never moves back.
+    /// - A record that no longer holds `base` changed while `history` was
+    ///   being worked out: a pairing started it over, or another branch was
+    ///   kept. Writing `history` then would put the steps of a record that is
+    ///   gone into the new one.
+    pub fn save_history(&self, base: &KeyHistory, history: &KeyHistory) -> anyhow::Result<bool> {
+        let mut kept = false;
         self.update(history.endpoint_id(), |r| {
-            let kept = r.head.as_ref().map_or(0, |h| h.seq);
-            if history.head().seq > kept {
+            let at = r.head.as_ref().map_or(0, |h| h.seq);
+            if history.head().seq > at
+                && r.digests.starts_with(base.digests())
+                && history.digests().starts_with(&r.digests)
+            {
                 r.head = Some(history.head().clone());
                 r.digests = history.digests().to_vec();
+                kept = true;
             }
-        })
+        })?;
+        Ok(kept)
     }
 
-    /// Record that `endpoint_id`'s key history forks at `seq`. The first
-    /// fork seen is kept; only pairing again clears it.
-    pub fn mark_forked(&self, endpoint_id: &str, seq: u64) -> anyhow::Result<()> {
+    /// Record that `endpoint_id`'s key history forks at `seq`, against
+    /// `kept` (what [`PeerStore::key_history`] gave). Returns whether it was
+    /// recorded. The first fork seen is kept; only pairing again clears it.
+    ///
+    /// **Only for a paired peer**, since pairing again is the only way out: a
+    /// peer pinned on a capability handed over has none on this device, and
+    /// a fork recorded for it would refuse it for good. Its connections are
+    /// refused while a carrier shows the fork, as before. **And only if the
+    /// record still holds `kept`'s statement for `seq`**: a pairing that
+    /// started the record over while the fork was being found leaves nothing
+    /// for it to fork from.
+    pub fn mark_forked(
+        &self,
+        endpoint_id: &str,
+        seq: u64,
+        kept: &KeyHistory,
+    ) -> anyhow::Result<bool> {
+        let step = seq.checked_sub(1).map(|i| i as usize);
+        let mut recorded = false;
         self.update(endpoint_id, |r| {
-            r.forked_at.get_or_insert(seq);
-        })
+            let held = step.and_then(|i| r.digests.get(i));
+            if r.paired && held.is_some() && held == step.and_then(|i| kept.digests().get(i)) {
+                r.forked_at.get_or_insert(seq);
+                recorded = true;
+            }
+        })?;
+        Ok(recorded)
     }
 
     /// Record that `endpoint_id`'s key history was cross-checked with
@@ -375,13 +411,23 @@ mod tests {
             &t(&keys[2]),
         );
         let s2 = Statement::sign(&id, 2, &keys[1].jkt(), None, &keys[2], &t(&keys[3]));
-        let two = KeyHistory::new(&id).apply(&[s1.clone(), s2]).unwrap();
-        store.save_history(&two).unwrap();
+        let zero = KeyHistory::new(&id);
+        let two = zero.apply(&[s1.clone(), s2]).unwrap();
+        assert!(store.save_history(&zero, &two).unwrap());
         assert_eq!(store.key_history(&id).unwrap(), two);
 
-        let one = KeyHistory::new(&id).apply(&[s1]).unwrap();
-        store.save_history(&one).unwrap();
+        let one = zero.apply(&[s1]).unwrap();
+        assert!(!store.save_history(&zero, &one).unwrap());
         assert_eq!(store.key_history(&id).unwrap(), two, "not moved back");
+
+        // Worked out on a record that a pairing has since started over.
+        store.remember_pairing(&id).unwrap();
+        assert!(!store.save_history(&one, &two).unwrap());
+        assert_eq!(
+            store.key_history(&id).unwrap(),
+            zero,
+            "nothing carried over"
+        );
         cleanup(&store);
     }
 
@@ -446,24 +492,54 @@ mod tests {
     }
 
     /// The first fork seen is the one kept, a store from before P5 reads
-    /// with neither field, and pairing again clears the fork.
+    /// with neither field, and pairing again clears the fork. Only a paired
+    /// peer has one recorded, and only against a step the record holds.
     #[test]
     fn a_fork_is_kept_until_pairing_again() {
         let store = scratch("forked");
+        let keys: Vec<EndpointKey> = (0..4).map(|_| EndpointKey::generate()).collect();
+        let id = keys[0].derive_endpoint_id();
+        let t = |k: &EndpointKey| jwk_thumbprint(&k.public_jwk()).unwrap();
+        let s1 = Statement::sign(
+            &id,
+            1,
+            &keys[0].jkt(),
+            Some(&keys[0]),
+            &keys[1],
+            &t(&keys[2]),
+        );
+        let s2 = Statement::sign(&id, 2, &keys[1].jkt(), None, &keys[2], &t(&keys[3]));
+        let two = KeyHistory::new(&id).apply(&[s1, s2]).unwrap();
+        let record = |paired| {
+            serde_json::to_vec(&serde_json::json!({"peers": {&id: {
+                "paired": paired, "sticky": true,
+                "head": two.head(), "digests": two.digests(),
+            }}}))
+            .unwrap()
+        };
         std::fs::create_dir_all(store.path().parent().unwrap()).unwrap();
-        std::fs::write(
-            store.path(),
-            br#"{"peers":{"ep:a":{"paired":true,"sticky":true}}}"#,
-        )
-        .unwrap();
-        let before = store.record("ep:a").unwrap().unwrap();
-        assert_eq!((before.forked_at, before.identity_checked_at), (None, None));
 
-        store.mark_forked("ep:a", 3).unwrap();
-        store.mark_forked("ep:a", 1).unwrap();
-        assert_eq!(store.record("ep:a").unwrap().unwrap().forked_at, Some(3));
-        store.remember_pairing("ep:a").unwrap();
-        assert_eq!(store.record("ep:a").unwrap().unwrap().forked_at, None);
+        // Pinned on a capability, never paired: nothing to pair again with.
+        std::fs::write(store.path(), record(false)).unwrap();
+        assert!(!store.mark_forked(&id, 1, &two).unwrap());
+        assert_eq!(store.record(&id).unwrap().unwrap().forked_at, None);
+
+        std::fs::write(store.path(), record(true)).unwrap();
+        let before = store.record(&id).unwrap().unwrap();
+        assert_eq!((before.forked_at, before.identity_checked_at), (None, None));
+        assert!(
+            !store.mark_forked(&id, 3, &two).unwrap(),
+            "no step 3 held to fork from"
+        );
+        assert!(store.mark_forked(&id, 2, &two).unwrap());
+        store.mark_forked(&id, 1, &two).unwrap();
+        assert_eq!(store.record(&id).unwrap().unwrap().forked_at, Some(2));
+        store.remember_pairing(&id).unwrap();
+        assert_eq!(store.record(&id).unwrap().unwrap().forked_at, None);
+
+        // Found against the record a pairing has since started over.
+        assert!(!store.mark_forked(&id, 1, &two).unwrap());
+        assert_eq!(store.record(&id).unwrap().unwrap().forked_at, None);
         cleanup(&store);
     }
 }

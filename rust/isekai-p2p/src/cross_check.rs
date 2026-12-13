@@ -20,7 +20,7 @@
 //! | --- | --- |
 //! | past the kept head, and verifies | kept: the head moves on |
 //! | the same, or shorter (or empty) | nothing: a rotation publishes to the proxy first, so Identity may be behind |
-//! | a different statement for a kept step | **the peer is recorded as forked**, and every connection to it is refused until it is paired again |
+//! | a different statement for a kept step, signed by the peer's keys | **a paired peer is recorded as forked**, and every connection to it is refused until it is paired again |
 //! | does not verify, or cannot be read | nothing moves; said, and asked again next time |
 //!
 //! A failure to ask (the network, Identity's `5xx`, its rate limit) is an
@@ -58,11 +58,15 @@ pub enum CrossCheck {
         identity: u64,
     },
     /// Identity holds a different statement for step `seq` than the one
-    /// kept. Recorded: connections to the peer are refused until it is paired
-    /// again.
+    /// kept, and the peer's keys signed it. Recorded for a paired peer:
+    /// connections to it are refused until it is paired again
+    /// ([`PeerStore::mark_forked`]).
     Forked {
         /// The step with two statements.
         seq: u64,
+        /// Whether the fork was recorded: not for a peer that was never
+        /// paired with, nor against a record started over meanwhile.
+        recorded: bool,
     },
     /// Identity's history did not verify, or could not be read. Nothing was
     /// kept from it.
@@ -89,20 +93,27 @@ pub async fn check_with_identity<T: ControlPlaneTransport>(
     let reaches = statements.iter().map(|s| s.seq).max().unwrap_or(0);
     let found = match kept.apply(&statements) {
         Ok(history) if history.head().seq > from => {
-            store.save_history(&history)?;
-            CrossCheck::MovedOn {
-                from,
-                to: history.head().seq,
+            if store.save_history(&kept, &history)? {
+                CrossCheck::MovedOn {
+                    from,
+                    to: history.head().seq,
+                }
+            } else {
+                CrossCheck::Unusable {
+                    why: "the record changed while it was checked (paired again?); \
+                          asked again next time"
+                        .into(),
+                }
             }
         }
         Ok(_) => CrossCheck::Agrees {
             kept: from,
             identity: reaches,
         },
-        Err(KeyLogError::Fork(seq)) => {
-            store.mark_forked(peer, seq)?;
-            CrossCheck::Forked { seq }
-        }
+        Err(KeyLogError::Fork(seq)) => CrossCheck::Forked {
+            seq,
+            recorded: store.mark_forked(peer, seq, &kept)?,
+        },
         Err(e) => CrossCheck::Unusable { why: e.to_string() },
     };
     store.mark_identity_checked(peer, now)?;
@@ -116,12 +127,25 @@ pub async fn check_with_identity<T: ControlPlaneTransport>(
         CrossCheck::Agrees { kept, identity } => {
             tracing::debug!(peer, kept, identity, "Identity's key history agrees")
         }
-        CrossCheck::Forked { seq } => tracing::error!(
+        CrossCheck::Forked {
+            seq,
+            recorded: true,
+        } => tracing::error!(
             peer,
             seq,
             "Identity holds a different statement for a step of this peer's key \
              history than the one kept. Connections to it are refused until it is \
              paired again"
+        ),
+        CrossCheck::Forked {
+            seq,
+            recorded: false,
+        } => tracing::error!(
+            peer,
+            seq,
+            "Identity holds a different statement for a step of this peer's key \
+             history than the one kept. Not recorded: the peer was never paired \
+             with on this device, or was paired again meanwhile"
         ),
         CrossCheck::Unusable { why } => tracing::warn!(
             peer,

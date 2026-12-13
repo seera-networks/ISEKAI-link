@@ -311,8 +311,10 @@ impl KeyHistory {
 
     /// Apply `statements` — a history from any carrier — to what is held.
     ///
-    /// - One at a `seq` already accepted must be the same statement; a
-    ///   different one is a [`KeyLogError::Fork`].
+    /// - One at a `seq` already accepted must be the same statement. A
+    ///   different one is a [`KeyLogError::Fork`] if it verifies as another
+    ///   branch — on the steps before it, which `statements` must carry — and
+    ///   [`KeyLogError::Invalid`] if not.
     /// - The rest must continue from the head, one `seq` at a time, and each
     ///   is verified (the rules on [`Statement`]). **One failure refuses the
     ///   whole history**, and nothing is applied.
@@ -332,7 +334,7 @@ impl KeyHistory {
             if s.seq <= next.head.seq {
                 let held = &next.digests[(s.seq - 1) as usize];
                 if Some(held) != s.digest().as_ref() {
-                    return Err(KeyLogError::Fork(s.seq));
+                    return Err(next.fork_or_invalid(statements, s));
                 }
                 continue;
             }
@@ -348,6 +350,48 @@ impl KeyHistory {
             next.extend(s)?;
         }
         Ok(next)
+    }
+
+    /// `s` differs from the statement held for its step: a
+    /// [`KeyLogError::Fork`] **only if `s` verifies as another branch** — on
+    /// the held steps before it, found among `statements`, from the origin.
+    ///
+    /// A fork is kept by callers until the peer is paired again, so one that
+    /// nobody signed must not count as one: anything at all can be sent for a
+    /// held step, and digests are compared before any signature is checked.
+    /// Only the peer's own keys can sign another branch. Without the steps
+    /// before it there is nothing to verify `s` on, and it is refused as
+    /// invalid.
+    fn fork_or_invalid(&self, statements: &[Statement], s: &Statement) -> KeyLogError {
+        let mut branch: Vec<Statement> = Vec::new();
+        for (i, held) in self.digests[..(s.seq - 1) as usize].iter().enumerate() {
+            let seq = i as u64 + 1;
+            match statements
+                .iter()
+                .find(|t| t.seq == seq && t.digest().as_ref() == Some(held))
+            {
+                Some(t) => branch.push(t.clone()),
+                None => {
+                    return invalid(
+                        s.seq,
+                        &format!(
+                            "differs from the statement held for this step, and the history \
+                             does not carry the held step {seq} to verify it on"
+                        ),
+                    );
+                }
+            }
+        }
+        branch.push(s.clone());
+        match KeyHistory::new(self.endpoint_id.as_str()).apply(&branch) {
+            Ok(_) => KeyLogError::Fork(s.seq),
+            Err(e) => invalid(
+                s.seq,
+                &format!(
+                    "differs from the statement held for this step, and does not verify ({e})"
+                ),
+            ),
+        }
     }
 
     /// Verify `s` as the statement after the head, and make it the head.
@@ -688,6 +732,49 @@ mod tests {
             KeyHistory::new(&id).apply(&[statements[0].clone(), other]),
             Err(KeyLogError::Fork(1))
         );
+    }
+
+    /// A different statement for a held step is a fork **only if the peer's
+    /// keys signed it**: one nobody signed, or one with nothing to verify it
+    /// on, is invalid. A fork is kept until pairing again, so anything that
+    /// can be sent must not make one.
+    #[test]
+    fn only_a_signed_statement_makes_a_fork() {
+        let (keys, id, statements) = chain(2);
+        let held = KeyHistory::new(&id).apply(&statements).unwrap();
+
+        // Unsigned junk at a held step.
+        let mut junk = statements[0].clone();
+        junk.next_digest = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        assert!(why(held.apply(std::slice::from_ref(&junk))).contains("does not verify"));
+
+        // Step 2 signed by the key step 1 committed to, but a different one.
+        let other = Statement::sign(
+            &id,
+            2,
+            &keys[1].jkt(),
+            None,
+            &keys[2],
+            &thumbprint(&EndpointKey::generate()),
+        );
+        // Alone, there is no step 1 to verify it on.
+        assert!(why(held.apply(std::slice::from_ref(&other))).contains("does not carry"));
+        // With the held step 1, it is another branch.
+        assert_eq!(
+            held.apply(&[statements[0].clone(), other.clone()]),
+            Err(KeyLogError::Fork(2))
+        );
+
+        // Step 2 signed by a key nobody committed to.
+        let stranger = Statement::sign(
+            &id,
+            2,
+            &keys[1].jkt(),
+            None,
+            &EndpointKey::generate(),
+            &thumbprint(&EndpointKey::generate()),
+        );
+        assert!(why(held.apply(&[statements[0].clone(), stranger])).contains("does not verify"));
     }
 
     /// A carrier handing over an old history is not an error: the head is the

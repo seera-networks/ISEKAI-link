@@ -97,12 +97,9 @@ fn scratch(name: &str) -> PeerStore {
 fn holding(name: &str, p: &Peer, kept: usize) -> PeerStore {
     let store = scratch(name);
     store.remember_pairing(&p.id).unwrap();
-    let history = store
-        .key_history(&p.id)
-        .unwrap()
-        .apply(&p.statements[..kept])
-        .unwrap();
-    store.save_history(&history).unwrap();
+    let base = store.key_history(&p.id).unwrap();
+    let history = base.apply(&p.statements[..kept]).unwrap();
+    assert!(store.save_history(&base, &history).unwrap());
     store
 }
 
@@ -180,7 +177,13 @@ async fn a_different_statement_from_identity_records_a_fork() {
     let found = check_with_identity(&store, &Identity::answering(&[s1b]), &p.id, now())
         .await
         .unwrap();
-    assert_eq!(found, CrossCheck::Forked { seq: 1 });
+    assert_eq!(
+        found,
+        CrossCheck::Forked {
+            seq: 1,
+            recorded: true
+        }
+    );
     let record = store.record(&p.id).unwrap().unwrap();
     assert_eq!(record.forked_at, Some(1));
     assert_eq!(
@@ -195,6 +198,46 @@ async fn a_different_statement_from_identity_records_a_fork() {
         .is_empty());
 
     store.remember_pairing(&p.id).unwrap();
+    assert_eq!(store.record(&p.id).unwrap().unwrap().forked_at, None);
+    cleanup(&store);
+}
+
+/// A different statement nobody signed is no fork: anyone answering as
+/// Identity could send one, and a fork stands until pairing again. And a peer
+/// never paired with, pinned on a capability, has no way back from a fork, so
+/// a signed one is reported and not recorded.
+#[tokio::test]
+async fn only_a_signed_fork_of_a_paired_peer_is_recorded() {
+    let p = peer(1);
+    let store = holding("unsigned-fork", &p, 1);
+    let mut forged = p.statements[0].clone();
+    forged.next_digest = p.statements[0].new_signature[..43].to_owned();
+    let found = check_with_identity(&store, &Identity::answering(&[forged]), &p.id, now())
+        .await
+        .unwrap();
+    assert!(matches!(found, CrossCheck::Unusable { .. }), "{found:?}");
+    assert_eq!(store.record(&p.id).unwrap().unwrap().forked_at, None);
+    cleanup(&store);
+
+    let store = scratch("capability-fork");
+    store.mark_sticky(&p.id).unwrap();
+    let base = store.key_history(&p.id).unwrap();
+    assert!(store
+        .save_history(&base, &base.apply(&p.statements).unwrap())
+        .unwrap());
+    let other = EndpointKey::generate();
+    let next = jwk_thumbprint(&EndpointKey::generate().public_jwk()).unwrap();
+    let s1b = Statement::sign(&p.id, 1, &p.keys[0].jkt(), Some(&p.keys[0]), &other, &next);
+    let found = check_with_identity(&store, &Identity::answering(&[s1b]), &p.id, now())
+        .await
+        .unwrap();
+    assert_eq!(
+        found,
+        CrossCheck::Forked {
+            seq: 1,
+            recorded: false
+        }
+    );
     assert_eq!(store.record(&p.id).unwrap().unwrap().forked_at, None);
     cleanup(&store);
 }
