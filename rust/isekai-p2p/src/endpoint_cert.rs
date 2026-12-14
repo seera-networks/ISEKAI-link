@@ -394,10 +394,31 @@ fn attestation_refused(answer: &ProxyError, sent: bool) -> bool {
 }
 
 /// What to say about [`CertificateError::AttestationRefused`]: which key this
-/// device attested with, and how an Endpoint gets back the key its history
-/// moved on to (#470: a rotation by another tool, or a lost rotation file).
+/// device attested with, and what to do about it.
+///
+/// - **The key file's own key**: the history has most likely moved on to a key
+///   this device does not hold (#470: a rotation by another tool, or a lost
+///   rotation file), and the way back is to put that key in the key file.
+/// - **The key a rotation of this device's moves to** (its rotation file
+///   says the proxy serves it, and Identity still takes the key file's): this
+///   device does hold the head, so that advice would be wrong -- the key file
+///   is what PoP still signs with, and replacing it would stop the start at
+///   Identity instead. The rotation is pointed at, and the key file is to be
+///   left alone.
 fn not_the_head(endpoint: &EndpointIdentity) -> String {
     let key = endpoint.attesting_key();
+    if key.jkt() != endpoint.jkt() {
+        return format!(
+            "This device attested {} with the {} key {} that its own key rotation moves to, \
+             which the proxy should be serving as the head. Leave the key file as it is: it \
+             holds the key Identity still takes, and the rotation replaces it once Identity \
+             has switched. portal-server's `--key-log status` (camera-server's window) says \
+             where the rotation stands",
+            endpoint.endpoint_id(),
+            key.alg(),
+            key.jkt(),
+        );
+    }
     format!(
         "This device attested {} with its {} key {}. The proxy takes an attestation only by \
          the head of the Endpoint's key history, so if the history has moved on to another \
@@ -744,6 +765,17 @@ mod attestation_tests {
         assert!(text.contains(&endpoint.jkt()), "{text}");
         assert!(text.contains("ES256"), "{text}");
         assert!(text.contains("key file"), "{text}");
+        // **Not that advice mid-rotation**: there the device attests with the
+        // key its rotation moves to and signs PoP with the key file's, which
+        // Identity still takes. Replacing the key file would break that.
+        let rotating = endpoint
+            .clone()
+            .with_attesting_key(isekai_p2p_core::ml_dsa::MlDsaKey::generate());
+        let said = not_the_head(&rotating);
+        assert!(said.contains(&rotating.attesting_key().jkt()), "{said}");
+        assert!(said.contains("ML-DSA-65"), "{said}");
+        assert!(said.contains("Leave the key file"), "{said}");
+        assert!(!said.contains("put it in"), "{said}");
         // Read as the proxy's answer -- a refusal -- not as a disagreement.
         assert!(
             matches!(error.outcome(), Outcome::Rejected { .. }),
