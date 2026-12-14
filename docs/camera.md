@@ -301,6 +301,7 @@ Written next to wherever the app was started, and `0600`.
 | `camera-server-auth0.json` | The saved sign-in. A refresh token mints access tokens until it is revoked. |
 | `camera-server-endpoint.pem.key-log.json` | The camera's key history, once issued: what lets its key be replaced without every viewer refusing it. |
 | `camera-server-endpoint.pem.next-key.json` | The camera's **next key, sealed under a password** that is stored nowhere. Key material; keep it with the key. |
+| `camera-server-endpoint.pem.rotation.json` | A key rotation under way. **Holds the key moved to in plaintext**: keep it with the key. Gone once the rotation is done. |
 | `camera-client-endpoint.pem` | The viewer's Endpoint key. |
 | `camera-client-endpoint.pem.id` | The viewer's Endpoint ID. |
 | `camera-client-auth0.json` | The viewer's saved sign-in. |
@@ -321,6 +322,19 @@ Identity, and sent again each time the camera opens until both hold it --
 except to a carrier that refuses it for good (Identity, for an ephemeral
 Endpoint), which the window shows and which is not sent it again unless you
 press *Send again*.
+
+*Rotate key* moves the camera to its sealed next key, an ML-DSA-65 key, which
+the password opens; a new next key is sealed under the same password. **It
+sends nothing**: the next time the camera opens, before it stands up, the
+history goes to the proxy and Identity is asked to switch, and from then on the
+camera signs with the new key. At the first open after the old key's tokens
+have run out (a quarter of an hour, or an hour), the new key is written over the
+old one and the rotation file goes. So close and open the camera after
+rotating, and once more later. A step that fails is shown in the log and tried
+again at the next open, and the window says where the rotation stands. It needs
+an Identity that takes ML-DSA-65 keys; until it does, the rotation waits with
+the proxy already serving the new key, and the camera signing in with the old
+one.
 
 The viewer also keeps `camera-peers.json` in the per-user configuration directory, beside
 the privacy consent: the cameras it paired with, how far each camera's key has

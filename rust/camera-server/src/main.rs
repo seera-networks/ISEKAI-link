@@ -371,6 +371,9 @@ struct KeyLogView {
     unissued: bool,
     /// Whether a carrier refused it for good, which offers sending again.
     refused: bool,
+    /// The key rotation kept beside the key, in words, if there is one. One
+    /// at a time: while there is, no other is offered.
+    rotation: Option<String>,
     /// What the last action said, one line per carrier or result.
     said: Vec<String>,
     /// Whether one of the history's actions is running.
@@ -408,7 +411,12 @@ async fn refresh_key_log(shared: Arc<Mutex<P2pShared>>, cfg: P2pConfig, key_path
              still write it. Issue it under \"Key history\" in the window"
         );
     }
+    let rotation = kept.rotation(&id);
     let mut s = shared.lock().unwrap();
+    s.key_log.rotation = match rotation {
+        Ok(rotation) => rotation.map(|rotation| format!("Key {rotation}")),
+        Err(e) => Some(format!("Key rotation unreadable: {e}")),
+    };
     s.key_log.unissued = matches!(status, Ok(Status::Unissued));
     s.key_log.refused =
         matches!(&status, Ok(Status::Issued { refused_by, .. }) if !refused_by.is_empty());
@@ -796,6 +804,14 @@ impl MyApp {
                 token_ttl: None,
                 endpoint,
             };
+            // A key rotation goes on here, before the session stands up with
+            // the keys it leaves in use ("Rotate key" starts one). Never fatal.
+            let cfg = camera_core::key_continuity::carry_rotation_on(
+                cfg,
+                std::path::Path::new(&key_path),
+                std::path::Path::new(&video_key_path),
+            )
+            .await;
             // Automatic, since the proxy has already checked that a grant
             // authorizes the peer and this is what removes the operator from
             // the connection path. The UI shows who is connected.
@@ -1263,13 +1279,14 @@ impl MyApp {
     /// This Endpoint's key history: where it stands, issuing it, checking the
     /// password, and exporting the sealed next key.
     fn key_log_ui(&mut self, ui: &mut egui::Ui) {
-        let (cfg, status, unissued, refused, said, busy) = {
+        let (cfg, status, unissued, refused, rotation, said, busy) = {
             let s = self.p2p_shared.lock().unwrap();
             (
                 s.cfg.clone(),
                 s.key_log.status.clone(),
                 s.key_log.unissued,
                 s.key_log.refused,
+                s.key_log.rotation.clone(),
                 s.key_log.said.clone(),
                 s.key_log.busy,
             )
@@ -1279,6 +1296,9 @@ impl MyApp {
         };
         ui.label("Key history:");
         ui.label(status.as_deref().unwrap_or("reading…"));
+        if let Some(rotation) = &rotation {
+            ui.label(rotation);
+        }
         for line in &said {
             ui.label(line);
         }
@@ -1334,6 +1354,18 @@ impl MyApp {
                 .clicked()
             {
                 self.check_key_log(cfg.clone(), &ctx);
+            }
+            if rotation.is_none()
+                && ui
+                    .add_enabled(!busy, egui::Button::new("Rotate key"))
+                    .on_hover_text(
+                        "Move this Endpoint to the sealed next key, which the password opens. \
+                         Nothing is sent: the next start of the server hands it to the proxy \
+                         and then Identity",
+                    )
+                    .clicked()
+            {
+                self.rotate_key(cfg.clone(), &ctx);
             }
             ui.horizontal(|ui| {
                 ui.label("Export sealed next key to:");
@@ -1434,6 +1466,48 @@ impl MyApp {
             let mut s = shared.lock().unwrap();
             s.key_log.said = vec![line];
             s.key_log.busy = false;
+        });
+    }
+
+    /// Steps 1-3 of a key rotation, off the runtime's threads. The carriers
+    /// are the next start's ([`camera_core::key_continuity::carry_rotation_on`]):
+    /// this session holds the keys it started with.
+    fn rotate_key(&mut self, cfg: P2pConfig, ctx: &egui::Context) {
+        use camera_core::key_continuity::{KdfParams, KeyContinuity, SEAL_TARGET};
+
+        let (password, _) = self.take_passwords(ctx);
+        self.p2p_shared.lock().unwrap().key_log.busy = true;
+        let shared = Arc::clone(&self.p2p_shared);
+        let key_path = self.key_path.clone();
+        tokio::spawn(async move {
+            let kept = KeyContinuity::beside(std::path::Path::new(&key_path));
+            let id = cfg.endpoint.endpoint_id().to_owned();
+            let started = tokio::task::spawn_blocking({
+                let kept = kept.clone();
+                move || {
+                    kept.start_rotation(
+                        &id,
+                        password.as_bytes(),
+                        KdfParams::calibrate(SEAL_TARGET),
+                    )
+                }
+            })
+            .await;
+            let said = match started {
+                Ok(Ok(_)) => vec![
+                    "Signed and kept; nothing has been sent. Stop and start the server to hand \
+                     it to the proxy and then Identity."
+                        .to_owned(),
+                ],
+                Ok(Err(e)) => vec![e.to_string()],
+                Err(e) => vec![format!("rotating stopped: {e}")],
+            };
+            {
+                let mut s = shared.lock().unwrap();
+                s.key_log.said = said;
+                s.key_log.busy = false;
+            }
+            refresh_key_log(shared, cfg, key_path).await;
         });
     }
 

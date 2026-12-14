@@ -363,7 +363,7 @@ pub async fn issue(
 /// one certificate is not a statement about something that stopped being true.
 /// A fresh one goes out with every issuance, so this only has to outlast the
 /// gap between them.
-const ATTESTATION_LIFETIME: time::Duration = time::Duration::days(90);
+pub(crate) const ATTESTATION_LIFETIME: time::Duration = time::Duration::days(90);
 
 /// How long to wait between attempts when the proxy has nothing to say about it.
 ///

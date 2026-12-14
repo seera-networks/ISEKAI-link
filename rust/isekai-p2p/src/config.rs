@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointSigningKey};
+use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointSigner, EndpointSigningKey};
 use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::Narrowing;
 use isekai_p2p_core::identity::{
@@ -21,6 +21,7 @@ use isekai_p2p_core::proxy::{ControlPlaneTransport, ProxyClient};
 use isekai_p2p_core::transport::MasqueH3Transport;
 
 use crate::auth::{Credential, Enrollment};
+use crate::key_continuity::{CurrentKey, RotateAnswer};
 use crate::token::TokenError;
 
 /// Everything a P2P session needs to reach the services and identify itself.
@@ -247,7 +248,7 @@ fn read_key(path: &Path) -> anyhow::Result<EndpointSigningKey> {
         .with_context(|| format!("the Endpoint key at {} cannot be read", path.display()))
 }
 
-fn read_endpoint_id(id_path: &Path) -> anyhow::Result<Option<String>> {
+pub(crate) fn read_endpoint_id(id_path: &Path) -> anyhow::Result<Option<String>> {
     match std::fs::read_to_string(id_path) {
         Ok(text) => Ok(Some(text.trim().to_owned())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -257,7 +258,7 @@ fn read_endpoint_id(id_path: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
-fn write_endpoint_id(id_path: &Path, endpoint_id: &str) -> anyhow::Result<()> {
+pub(crate) fn write_endpoint_id(id_path: &Path, endpoint_id: &str) -> anyhow::Result<()> {
     crate::secret::write_secret(id_path, format!("{endpoint_id}\n").as_bytes())
         .with_context(|| format!("failed to write Endpoint ID at {}", id_path.display()))
 }
@@ -921,26 +922,8 @@ async fn keep_key_with_statement<T: ControlPlaneTransport>(
     cfg: &P2pConfig,
     statement: &serde_json::value::RawValue,
 ) -> anyhow::Result<isekai_p2p_core::identity::StatementAccepted> {
-    // Owned here, so that the borrowed credential below outlives both calls.
-    let (auth0, assertion) = match &cfg.credential {
-        Credential::Auth0 { token, source, .. } => (
-            Some(match source {
-                Some(source) => source.auth0_token().await?,
-                None => token.clone(),
-            }),
-            None,
-        ),
-        Credential::Enrollment(enrollment) => (
-            enrollment_auth0(enrollment).await?,
-            enrollment_assertion(enrollment).await?,
-        ),
-    };
-    let auth = match &cfg.credential {
-        Credential::Auth0 { .. } => IdentityAuth::Auth0(auth0.as_deref().unwrap_or_default()),
-        Credential::Enrollment(enrollment) => {
-            identity_auth(enrollment, assertion.as_deref(), auth0.as_deref())
-        }
-    };
+    let (auth0, assertion) = rotation_credentials(cfg).await?;
+    let auth = rotation_auth(cfg, auth0.as_deref(), assertion.as_deref());
     let challenge = client
         .rotate_challenge(auth, cfg.endpoint.endpoint_id(), &cfg.endpoint.public_jwk())
         .await?;
@@ -958,6 +941,183 @@ async fn keep_key_with_statement<T: ControlPlaneTransport>(
         )
         .await?;
     Ok(rotated.key_log)
+}
+
+/// What `cfg` authorizes a key rotation with (§8.12.1, §8.12.2): the
+/// owner's Auth0 token, or an unattended Endpoint's Enrollment assertion and
+/// Auth0 token. **Owned here**, so that the [`IdentityAuth`] borrowing them
+/// outlives both calls of a rotation.
+async fn rotation_credentials(cfg: &P2pConfig) -> anyhow::Result<(Option<String>, Option<String>)> {
+    Ok(match &cfg.credential {
+        Credential::Auth0 { token, source, .. } => (
+            Some(match source {
+                Some(source) => source.auth0_token().await?,
+                None => token.clone(),
+            }),
+            None,
+        ),
+        Credential::Enrollment(enrollment) => (
+            enrollment_auth0(enrollment).await?,
+            enrollment_assertion(enrollment).await?,
+        ),
+    })
+}
+
+fn rotation_auth<'a>(
+    cfg: &'a P2pConfig,
+    auth0: Option<&'a str>,
+    assertion: Option<&'a str>,
+) -> IdentityAuth<'a> {
+    match &cfg.credential {
+        Credential::Auth0 { .. } => IdentityAuth::Auth0(auth0.unwrap_or_default()),
+        Credential::Enrollment(enrollment) => identity_auth(enrollment, assertion, auth0),
+    }
+}
+
+/// **Step 5 of a rotation**: ask Identity to move this Endpoint from the key
+/// PoP is signed with to `new` -- a challenge (§8.12.1), then the rotation
+/// (§8.12.2), with `statement` as its bytes -- and say what it did.
+///
+/// **What was sent decides what a failure means.** Nothing Identity says
+/// before the rotation itself, and nothing in `4xx` (the spec answers client
+/// errors before it switches the key), can have switched it. A rotation that
+/// went out and came back with no answer, a `5xx`, or an answer that does not
+/// name `new` might have, and is [`RotateAnswer::Lost`]: settled by reading
+/// the key history, never by asking again.
+pub(crate) async fn rotate_endpoint_key(
+    cfg: &P2pConfig,
+    new: &(impl EndpointSigner + Sync),
+    statement: &serde_json::value::RawValue,
+) -> RotateAnswer {
+    if cfg.identity_http3 {
+        match MasqueH3Transport::connect(&cfg.identity_url) {
+            Ok(transport) => {
+                rotate_with(&IdentityClient::new(transport), cfg, new, statement).await
+            }
+            Err(e) => RotateAnswer::NotRotated(format!("{e:#}")),
+        }
+    } else {
+        match HttpsTransport::connect(&cfg.identity_url) {
+            Ok(transport) => {
+                rotate_with(&IdentityClient::new(transport), cfg, new, statement).await
+            }
+            Err(e) => RotateAnswer::NotRotated(format!("{e:#}")),
+        }
+    }
+}
+
+async fn rotate_with<T: ControlPlaneTransport>(
+    client: &IdentityClient<T>,
+    cfg: &P2pConfig,
+    new: &(impl EndpointSigner + Sync),
+    statement: &serde_json::value::RawValue,
+) -> RotateAnswer {
+    let (auth0, assertion) = match rotation_credentials(cfg).await {
+        Ok(credentials) => credentials,
+        Err(e) => return RotateAnswer::NotRotated(format!("no credential for Identity: {e:#}")),
+    };
+    let auth = rotation_auth(cfg, auth0.as_deref(), assertion.as_deref());
+    let challenge = match client
+        .rotate_challenge(auth, cfg.endpoint.endpoint_id(), &new.public_jwk())
+        .await
+    {
+        Ok(challenge) => challenge,
+        Err(e) => return rotation_refusal(&e, false),
+    };
+    let rotated = client
+        .rotate(
+            auth,
+            &cfg.endpoint,
+            new,
+            &challenge,
+            statement,
+            // The same narrowing and lifetime as every issue.
+            &cfg.narrowing,
+            cfg.token_ttl,
+        )
+        .await;
+    match rotated {
+        Ok(rotated) if rotated.key.thumbprint == new.jkt() => RotateAnswer::Rotated {
+            pop_accepted_until: rotated.previous_key.map(|old| old.pop_accepted_until),
+            token: Some(rotated.token),
+        },
+        // A yes about some other key is no answer about this one.
+        Ok(rotated) => RotateAnswer::Lost(format!(
+            "Identity answered that {} is current, which is not the key rotated to",
+            rotated.key.thumbprint
+        )),
+        Err(e) => rotation_refusal(&e, true),
+    }
+}
+
+/// What Identity's refusal of a rotation means; `sent` is whether the rotation
+/// itself went out, rather than only its challenge.
+fn rotation_refusal(error: &IdentityError, sent: bool) -> RotateAnswer {
+    let said = error.to_string();
+    match (error.status(), error.kind().as_deref()) {
+        // **For good**: starting again does not change any of these.
+        (Some(409), Some("key-log-conflict" | "key-already-used"))
+        | (Some(400), Some("key-log-invalid"))
+        | (Some(403), Some("key-rotation-not-allowed" | "endpoint-revoked"))
+        | (Some(404), Some("endpoint-not-found")) => RotateAnswer::Refused(said),
+        // Everything else in `4xx` may pass -- a Challenge that expired, `429
+        // key-rotation-too-frequent`, `409 key-rotation-conflict`, and `400
+        // key-algorithm-not-allowed` from an Identity that does not take
+        // ML-DSA keys yet -- and is asked again next time.
+        (Some(status), _) if status < 500 => RotateAnswer::NotRotated(said),
+        _ if sent => RotateAnswer::Lost(said),
+        _ => RotateAnswer::NotRotated(said),
+    }
+}
+
+/// §8.12.5: the key Identity holds as this Endpoint's current one, for a
+/// rotation whose answer was lost.
+///
+/// **Only the owner's sign-in may read it**, so an Endpoint authorized by an
+/// Enrollment Key cannot ([`CurrentKey::CannotLook`]).
+pub(crate) async fn current_endpoint_key(cfg: &P2pConfig) -> CurrentKey {
+    let Credential::Auth0 { token, source, .. } = &cfg.credential else {
+        return CurrentKey::CannotLook(
+            "Identity shows an Endpoint's keys only to its owner's sign-in (§8.12.5), and this \
+             Endpoint signs in with an Enrollment Key"
+                .to_owned(),
+        );
+    };
+    let auth0 = match source {
+        Some(source) => match source.auth0_token().await {
+            Ok(token) => token,
+            Err(e) => return CurrentKey::Failed(format!("no Auth0 token: {e:#}")),
+        },
+        None => token.clone(),
+    };
+    let id = cfg.endpoint.endpoint_id();
+    let detail = if cfg.identity_http3 {
+        match MasqueH3Transport::connect(&cfg.identity_url) {
+            Ok(transport) => {
+                IdentityClient::new(transport)
+                    .get_endpoint(&auth0, id)
+                    .await
+            }
+            Err(e) => return CurrentKey::Failed(format!("{e:#}")),
+        }
+    } else {
+        match HttpsTransport::connect(&cfg.identity_url) {
+            Ok(transport) => {
+                IdentityClient::new(transport)
+                    .get_endpoint(&auth0, id)
+                    .await
+            }
+            Err(e) => return CurrentKey::Failed(format!("{e:#}")),
+        }
+    };
+    match detail {
+        Ok(detail) => match detail.current_key_thumbprint() {
+            Some(current) => CurrentKey::Thumbprint(current.to_owned()),
+            None => CurrentKey::Failed("Identity listed no key for this Endpoint".to_owned()),
+        },
+        Err(e) if matches!(e.status(), Some(401 | 403)) => CurrentKey::CannotLook(e.to_string()),
+        Err(e) => CurrentKey::Failed(e.to_string()),
+    }
 }
 
 /// How long before an Endpoint Token expires to replace it.
@@ -1875,6 +2035,160 @@ mod tests {
         let asked = asked.lock().unwrap().clone();
         assert!(asked.iter().all(|p| !p.contains("register")), "{asked:?}");
         assert_eq!(asked.len(), 1, "{asked:?}");
+    }
+
+    /// Identity, played from a script: one answer per request, in order,
+    /// and every path asked.
+    struct Scripted {
+        answers: std::sync::Mutex<std::collections::VecDeque<anyhow::Result<(u16, String)>>>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ControlPlaneTransport for Scripted {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            _headers: &[(String, String)],
+            _body: Vec<u8>,
+        ) -> anyhow::Result<isekai_p2p_core::proxy::HttpResponse> {
+            self.asked.lock().unwrap().push(format!("{method} {path}"));
+            let (status, body) = self
+                .answers
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("asked more")?;
+            Ok(isekai_p2p_core::proxy::HttpResponse {
+                status,
+                body: body.into_bytes(),
+                ..Default::default()
+            })
+        }
+    }
+
+    fn answer(status: u16, kind: &str) -> anyhow::Result<(u16, String)> {
+        Ok((
+            status,
+            format!(
+                r#"{{"type":"https://isekai.tools/problems/{kind}","title":"t","status":{status}}}"#
+            ),
+        ))
+    }
+
+    const CHALLENGE: &str =
+        r#"{"challenge_id":"chl_1","challenge":"c","expires_at":"2099-01-01T00:00:00Z"}"#;
+
+    /// **What a rotation's answer means turns on whether the rotation went
+    /// out.** Every answer is played against a real client, and read the way
+    /// the rotation reads it.
+    #[tokio::test]
+    async fn a_rotation_is_read_by_what_was_sent() {
+        let origin = EndpointIdentity::generate();
+        let new = MlDsaKey::generate();
+        let statement = serde_json::value::RawValue::from_string("{}".into()).unwrap();
+        let cfg = P2pConfig {
+            narrowing: Default::default(),
+            identity_url: "https://identity.invalid".into(),
+            identity_http3: false,
+            proxy_url: "https://proxy.invalid".into(),
+            credential: Credential::auth0("auth0", None, false),
+            protocol: "p".into(),
+            device_name: None,
+            token_ttl: None,
+            endpoint: origin,
+        };
+        let switched = format!(
+            r#"{{"key":{{"thumbprint":"{}"}},
+                "previous_key":{{"thumbprint":"old","pop_accepted_until":"2026-12-12T10:15:00Z"}},
+                "key_log":{{"seq":2,"stored":true}},
+                "endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,"endpoint_id":"ep:x"}}"#,
+            new.jkt()
+        );
+        let other = switched.replace(&new.jkt(), "someone-else");
+        type Answers = Vec<anyhow::Result<(u16, String)>>;
+        let cases: Vec<(&str, Answers, &str)> = vec![
+            (
+                "switched",
+                vec![Ok((200, CHALLENGE.into())), Ok((200, switched))],
+                "rotated",
+            ),
+            (
+                "another key",
+                vec![Ok((200, CHALLENGE.into())), Ok((200, other))],
+                "lost",
+            ),
+            (
+                "no answer",
+                vec![Ok((200, CHALLENGE.into())), Err(anyhow::anyhow!("reset"))],
+                "lost",
+            ),
+            (
+                "5xx",
+                vec![Ok((200, CHALLENGE.into())), answer(502, "bad-gateway")],
+                "lost",
+            ),
+            (
+                "unreachable first",
+                vec![Err(anyhow::anyhow!("reset"))],
+                "not",
+            ),
+            (
+                "5xx at the challenge",
+                vec![answer(503, "unavailable")],
+                "not",
+            ),
+            (
+                "ML-DSA not taken yet",
+                vec![answer(400, "key-algorithm-not-allowed")],
+                "not",
+            ),
+            (
+                "too soon",
+                vec![
+                    Ok((200, CHALLENGE.into())),
+                    answer(429, "key-rotation-too-frequent"),
+                ],
+                "not",
+            ),
+            (
+                "a fork",
+                vec![Ok((200, CHALLENGE.into())), answer(409, "key-log-conflict")],
+                "refused",
+            ),
+            (
+                "ephemeral",
+                vec![answer(403, "key-rotation-not-allowed")],
+                "refused",
+            ),
+        ];
+        for (case, answers, expected) in cases {
+            let asked = std::sync::Arc::default();
+            let client = IdentityClient::new(Scripted {
+                answers: std::sync::Mutex::new(answers.into()),
+                asked: std::sync::Arc::clone(&asked),
+            });
+            let answer = rotate_with(&client, &cfg, &new, &statement).await;
+            let read = match &answer {
+                RotateAnswer::Rotated {
+                    pop_accepted_until,
+                    token,
+                } => {
+                    assert_eq!(pop_accepted_until.as_deref(), Some("2026-12-12T10:15:00Z"));
+                    assert!(token.is_some());
+                    "rotated"
+                }
+                RotateAnswer::Lost(_) => "lost",
+                RotateAnswer::NotRotated(_) => "not",
+                RotateAnswer::Refused(_) => "refused",
+            };
+            assert_eq!(read, expected, "{case}: {answer:?}");
+            let asked = asked.lock().unwrap();
+            assert!(
+                asked[0].ends_with("/keys/rotate/challenge"),
+                "{case}: {asked:?}"
+            );
+        }
     }
 
     /// An ML-DSA key -- one rotated to -- is read with the ID beside it, and

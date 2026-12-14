@@ -53,8 +53,8 @@ use crate::secret::{create_secret, write_secret};
 
 mod rotation;
 pub use rotation::{
-    ActiveKeys, Advanced, CurrentKey, KeyInUse, Phase, RotateAnswer, Rotation, RotationCarriers,
-    OLD_KEY_GRACE,
+    carry_rotation_on, ActiveKeys, Advanced, CurrentKey, KeyInUse, LiveCarriers, Phase,
+    RotateAnswer, Rotation, RotationCarriers, OLD_KEY_GRACE,
 };
 
 /// Who an Endpoint's history is handed to.

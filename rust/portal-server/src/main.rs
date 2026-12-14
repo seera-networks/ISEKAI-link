@@ -234,7 +234,10 @@ struct Args {
     /// `check` that the password opens the sealed next key; `export-next`
     /// to copy that sealed key to --key-log-out, for keeping off this device;
     /// `send` to hand it again to every carrier without it, including one
-    /// that refused it for good
+    /// that refused it for good; `rotate` to move this Endpoint to the sealed
+    /// next key (asks for its password; sends nothing -- the next start of
+    /// the server hands it to the proxy, then Identity, and once the old key
+    /// may go, puts the new one in its place)
     #[argh(option)]
     key_log: Option<KeyLogAction>,
     /// where --key-log export-next writes the sealed next key
@@ -1945,6 +1948,7 @@ enum KeyLogAction {
     Check,
     ExportNext,
     Send,
+    Rotate,
 }
 
 impl std::str::FromStr for KeyLogAction {
@@ -1956,8 +1960,10 @@ impl std::str::FromStr for KeyLogAction {
             "check" => Ok(Self::Check),
             "export-next" => Ok(Self::ExportNext),
             "send" => Ok(Self::Send),
+            "rotate" => Ok(Self::Rotate),
             other => Err(format!(
-                "`{other}` is not a key-log action: status, init, check, export-next or send"
+                "`{other}` is not a key-log action: status, init, check, export-next, send or \
+                 rotate"
             )),
         }
     }
@@ -2017,7 +2023,11 @@ async fn key_log(
     match action {
         KeyLogAction::Status => {
             println!("endpoint id : {id}");
+            println!("key         : {}", endpoint.alg());
             println!("key history : {}", kept.status(id)?);
+            if let Some(rotation) = kept.rotation(id)? {
+                println!("key {rotation}");
+            }
             if kept.next_key_path().exists() {
                 println!("next key    : {} (sealed)", kept.next_key_path().display());
             }
@@ -2082,6 +2092,24 @@ async fn key_log(
                 }
             };
             say_handed(kept.hand_to_carriers(&cfg).await?)?;
+        }
+        KeyLogAction::Rotate => {
+            // Steps 1-3, here and offline. The carriers are the next start's:
+            // a session already running holds the keys it started with, and
+            // goes on with them until it is restarted.
+            println!(
+                "Rotating this Endpoint to the sealed next key. Its password opens it, and a \
+                 new next key is sealed under the same password."
+            );
+            let password = read_password("Password for the sealed next key: ")?;
+            println!("Opening and sealing (a second or two)...");
+            let rotation =
+                kept.start_rotation(id, password.as_bytes(), KdfParams::calibrate(SEAL_TARGET))?;
+            println!("key {rotation}");
+            println!(
+                "Nothing has been sent. The next start of portal-server (with the same --key) \
+                 hands it to the proxy and then Identity; restart a server that is running."
+            );
         }
         KeyLogAction::Send => {
             if let Status::Unissued = kept.status(id)? {
@@ -2361,6 +2389,9 @@ async fn run(args: Args, enrolled: &mut Option<P2pConfig>) -> anyhow::Result<()>
     }
 
     let cfg = config(&args, &tokens).await?;
+    // A key rotation goes on here, before the session stands up with the
+    // keys it leaves in use (`--key-log rotate` starts one). Never fatal.
+    let cfg = isekai_p2p::key_continuity::carry_rotation_on(cfg, &args.key, &cert_key).await;
     // From here on this Endpoint may exist, so every way out owes a slot back.
     if args.enroll {
         *enrolled = Some(cfg.clone());
@@ -2761,7 +2792,8 @@ mod tests {
             false
         )
         .is_err());
-        assert!(Args::from_args(&["portal-server"], &["--key-log", "rotate"]).is_err());
+        assert!(check_key_log_args(&parse(&["--key-log", "rotate"]), false).is_ok());
+        assert!(Args::from_args(&["portal-server"], &["--key-log", "swap"]).is_err());
     }
 
     #[test]

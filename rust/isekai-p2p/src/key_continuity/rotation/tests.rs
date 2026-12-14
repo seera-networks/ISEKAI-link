@@ -372,6 +372,90 @@ async fn between_the_carriers_the_new_key_attests() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A rotation taken to `Rotated` (the old key may go at 10:15), with the
+/// old key in its key file and no ID file beside it yet: an Endpoint from
+/// before IDs were stored.
+async fn rotated_through(name: &str) -> (PathBuf, KeyContinuity, EndpointIdentity, PathBuf) {
+    let (dir, kept, endpoint) = issued(name);
+    let key_path = dir.join("endpoint.pem");
+    std::fs::write(&key_path, endpoint.key().to_key_file().unwrap().as_bytes()).unwrap();
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let carriers = Played::new(id).identity([rotated("2026-12-12T10:15:00Z")]);
+    kept.advance_rotation(id, &carriers, now()).await.unwrap();
+    (dir, kept, endpoint, key_path)
+}
+
+/// **The end of a rotation.** Once the old key may go, the new one is
+/// written over it, the ID it cannot be read without is stored, the
+/// rotation file goes, and the next rotation can start.
+#[tokio::test]
+async fn a_finished_rotation_puts_the_new_key_in_place() {
+    let (dir, kept, endpoint, key_path) = rotated_through("in-place").await;
+    let id = endpoint.endpoint_id();
+    let new = kept.rotated_key(id).unwrap().unwrap().jkt();
+    let filed = || std::fs::read_to_string(&key_path).unwrap();
+    let old = filed();
+    let later = OffsetDateTime::parse("2026-12-12T10:15:00Z", &Rfc3339).unwrap();
+
+    // Not while a token bound to the old key may be in use.
+    assert!(!kept.put_rotated_key_in_place(&key_path, id, now()).unwrap());
+    assert_eq!(filed(), old);
+
+    // A key file that holds some third key is not written over.
+    let third = EndpointIdentity::generate().key().to_key_file().unwrap();
+    std::fs::write(&key_path, third.as_bytes()).unwrap();
+    assert!(kept.put_rotated_key_in_place(&key_path, id, later).is_err());
+    assert_eq!(filed(), *third);
+    assert!(kept.rotation_path().exists());
+    std::fs::write(&key_path, old.as_bytes()).unwrap();
+
+    assert!(kept.put_rotated_key_in_place(&key_path, id, later).unwrap());
+    assert!(!kept.rotation_path().exists());
+    let loaded = crate::load_endpoint(&key_path).unwrap();
+    assert_eq!(loaded.endpoint_id(), id);
+    assert_eq!(loaded.jkt(), new);
+    assert_eq!(loaded.attesting_key().jkt(), new);
+    assert_eq!(
+        std::fs::read_to_string(crate::config::endpoint_id_path(&key_path))
+            .unwrap()
+            .trim(),
+        id
+    );
+    // Done: nothing more to do, and the next rotation can start.
+    assert!(!kept.put_rotated_key_in_place(&key_path, id, later).unwrap());
+    assert_eq!(kept.start_rotation(id, PASSWORD, CHEAP).unwrap().seq, 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A crash after the new key was written and before the rotation file went:
+/// the next call finds the key in place and finishes.
+#[tokio::test]
+async fn a_key_already_in_place_finishes_the_rotation() {
+    let (dir, kept, endpoint, key_path) = rotated_through("crashed").await;
+    let id = endpoint.endpoint_id();
+    let new = EndpointSigningKey::from(kept.rotated_key(id).unwrap().unwrap());
+    std::fs::write(&key_path, new.to_key_file().unwrap().as_bytes()).unwrap();
+    let later = OffsetDateTime::parse("2026-12-12T10:15:00Z", &Rfc3339).unwrap();
+    assert!(kept.put_rotated_key_in_place(&key_path, id, later).unwrap());
+    assert!(!kept.rotation_path().exists());
+    assert_eq!(crate::load_endpoint(&key_path).unwrap().jkt(), new.jkt());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a start runs is a future a task can hold: `camera-server` spawns it.
+/// Checked by the compiler; there is nothing to run. Not an `async fn`,
+/// whose future would not be required to be `Send`.
+#[allow(dead_code, clippy::manual_async_fn)]
+fn carrying_a_rotation_on_can_be_spawned(
+    cfg: crate::P2pConfig,
+) -> impl Future<Output = crate::P2pConfig> + Send + 'static {
+    async move {
+        let path = std::path::PathBuf::from("k");
+        carry_rotation_on(cfg, &path, &path).await
+    }
+}
+
 /// A rotation file that cannot be used does not stop the key from loading:
 /// one left by a key deleted since, beside a new key, and one cut short. The
 /// key filed signs, and the file is left for its owner.

@@ -412,6 +412,46 @@ the history *"past the head kept here"*, somebody other than this server has
 signed with authority over it. That does not go away by restarting: revoke the
 Endpoint and pair the clients again under a new one.
 
+### Rotate its key
+
+Once the history is issued, the server's key can be replaced by the sealed
+next key -- an **ML-DSA-65** key -- without any client pairing again:
+
+```sh
+portal-server --key-log rotate    # with the same --key; asks for the password
+```
+
+It opens the sealed next key with the password, seals a new one after it under
+the same password, signs the statement that makes the opened key the head, and
+keeps all of it beside the key (`portal-server.pem.rotation.json`, which holds
+the new key in plaintext: keep it with the key). **It sends nothing.** The
+next start of the server takes it on, before it stands up:
+
+1. it hands the history to the proxy, with a statement about its certificate
+   signed by the new key. If the proxy's certificate for this server is for
+   another certificate key (this one's was lost), the start issues one for
+   the key it has, and the next start goes on;
+2. it asks Identity to switch to the new key. From then on the server signs
+   with the new key;
+3. at the first start after the old key's tokens have run out (a quarter of
+   an hour, as Identity says; an hour if its answer was lost), it writes the new key over the old one, which is gone after
+   that, and removes the rotation file. The Endpoint ID stays in
+   `portal-server.pem.id`, and is needed now: an ML-DSA key does not say whose
+   it is. Keep both.
+
+So restart a server that is running, and once more after that.
+None of it stops a start: a step that fails is logged, and tried again at the
+next one. `status` says where the rotation stands. One rotation at a time:
+another can start once the last one's key is in place.
+
+**Identity has to take ML-DSA-65 keys** (`ENDPOINT_KEY_ALGS`) for step 2. One
+that does not yet refuses with `key-algorithm-not-allowed`, and the rotation
+waits after step 1, asked again at every start: clients already pin the new
+key, and the server keeps signing in with the old one.
+
+If a start logs that Identity *"refused it"*, the rotation is stuck and a
+person has to look; the server keeps both keys and goes on working.
+
 ### Leaving it running, under systemd
 
 The Linux archive ships the unit it needs, at

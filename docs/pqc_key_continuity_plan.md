@@ -776,6 +776,36 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
 - **回転した鍵では登録し直さない**（同）。最初の鍵でない Endpoint は登録済みなので、`register`
   でもトークンだけを取る。登録すると、Identity はその鍵から ID を導き、別の Endpoint になる。
 
+**P6b で入れたもの**:
+
+- **回転は、起動時にセッションを立てる前に進める**（`key_continuity::carry_rotation_on`）。
+  手順のどれもが、どの鍵で何に署名するかを変えるが、立ったセッションは鍵を最後まで持ち続ける。
+  動いているセッションの下で進めると、Proxy が受け取らない鍵で attestation に署名したり、
+  Identity が引退させた鍵で PoP に署名したりする。だから先に進め、残った鍵で Endpoint を
+  読み直してから立てる。失敗は記録して止めない。portal-server と camera-server が呼ぶ。
+- 本物の運び手 `LiveCarriers`:
+  - 手順 4 の attestation は、**Proxy が今持っている証明書**（`certificate_parameters` の
+    `certificate`）について新しい鍵で作る。それがこの端末の証明書の鍵のものなら付ける。
+    無いか期限切れなら付けない（生きた証明書が無ければ省略してよい、と Proxy の仕様にある。
+    セッションの証明書は新しい鍵の attestation で取る）。**別の鍵のもの**（この端末の証明書の
+    鍵が失われた）なら渡さない。新しい鍵に、手元に無い鍵を保証させない。その起動のセッションが
+    手元の鍵で証明書を取り、次の起動で進む。
+  - 手順 5 は §8.12.1 / §8.12.2。**何を送ったかで答えを読む**: 回転そのものを送る前の失敗と
+    `4xx`（仕様は鍵の切り替えより前に答える）は切り替わっていない。送った後の無応答・`5xx`・
+    別の鍵を名乗る答えは `Lost` で、鍵の履歴で確かめる。二度と通らないもの（フォーク、
+    `ephemeral`、失効、`key-already-used` など）は `Refused`。`key-algorithm-not-allowed`
+    （ML-DSA をまだ受けない Identity）は次の起動で聞き直す。
+  - §8.12.5 は Auth0 だけ。Enrollment Key の Endpoint は `CannotLook`。
+  - **回転の答えのトークンは捨てる**。起動はいつも `cfg.narrowing` で自分のトークンを取る。
+- **鍵の入れ替え**（`put_rotated_key_in_place`）: `discard_old_after` を過ぎてから、ID ファイルを
+  先に（無ければ書く。別の ID なら拒む）、次に新しい鍵を鍵ファイルへ原子的に書き（旧鍵は
+  上書きで消える）、回転のファイルを消す。鍵ファイルが旧鍵でも新鍵でもなければ何もしない。
+  新鍵を書いた後に落ちても、次の呼び出しが新鍵を見つけて終える。これで次の回転を始められる。
+- 入口: `portal-server --key-log rotate`（手順 1〜3 だけ。何も送らない）と、camera-server の
+  「Rotate key」。`--key-log status` は鍵の種類と回転の段階も出す。
+- **外の道具で回した Endpoint**（回転のファイルが無いのに、Proxy の頭が ML-DSA）は、まだ
+  `400 attestation-invalid` で起動しない。鍵ファイルを新しい鍵にすれば起動する。
+
 ### P7 相手 Endpoint からの直接受け取り
 
 P2P 接続の成立後にアプリケーション層で履歴を受け渡す（Proxy 仕様 §8.6.6、SHOULD）。

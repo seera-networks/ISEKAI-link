@@ -54,14 +54,19 @@
 //! gets [`ContinuityError::RotationBusy`]. The lock goes with the process, so
 //! a crash leaves nothing to clear by hand.
 //!
-//! # What this does not do yet
+//! # The key file
 //!
-//! Nothing here touches the key file itself. Putting the new key where the
-//! Endpoint loads its key from, and deleting the old one once
-//! [`KeyContinuity::old_key_discardable`] says so, need the apps to load an
-//! ML-DSA key, which is P6; so do real carriers, since today's Proxy cannot
-//! verify one. Until then a completed rotation stays in its file, and another
-//! one cannot start.
+//! Untouched until the end. Until then an Endpoint loads the key filed and
+//! [`KeyContinuity::with_active_keys`] puts the rotated key where the phase
+//! says. Once [`KeyContinuity::old_key_discardable`] says so,
+//! [`KeyContinuity::put_rotated_key_in_place`] writes the new key over the old
+//! one and removes the rotation file, and the next rotation can start.
+//!
+//! # The carriers
+//!
+//! [`RotationCarriers`] is a trait so that this can be tried without a
+//! network; [`LiveCarriers`] is the real pair, and
+//! [`carry_rotation_on`] is what a start runs.
 
 use std::future::Future;
 
@@ -236,9 +241,8 @@ pub enum CurrentKey {
 
 /// The two carriers, as a rotation uses them.
 ///
-/// **A trait so that the state machine can be tried without a network**, and
-/// because the real ones are P6's: the Proxy cannot verify an ML-DSA key yet,
-/// and its attestation needs the certificate parameters the apps hold.
+/// **A trait so that the state machine can be tried without a network**;
+/// [`LiveCarriers`] is the real pair.
 pub trait RotationCarriers {
     /// Step 4: `POST /v1/peer/key-log` with the whole history and an
     /// attestation by `new_key`. [`Handed::Accepted`] with the new head is the
@@ -641,6 +645,92 @@ impl KeyContinuity {
         }
     }
 
+    /// **The last step: the key rotated to becomes the key file at
+    /// `key_path`**, and the rotation file goes. Only once
+    /// [`Self::old_key_discardable`] says so -- before that, a session may hold
+    /// a token bound to the old key -- and the old key is gone after it,
+    /// written over. `Ok(true)` when it was done now.
+    ///
+    /// **The ID file first**: an ML-DSA key is not read without it, because
+    /// its name cannot be derived from it. Then the key, atomically, unless it
+    /// is already there (a crash after it, before the rotation file went).
+    /// Refused, and nothing changed, when the ID file names another Endpoint
+    /// or the key file holds neither key the rotation is between.
+    pub fn put_rotated_key_in_place(
+        &self,
+        key_path: &std::path::Path,
+        endpoint_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool, ContinuityError> {
+        let _one_at_a_time = self.hold()?;
+        if !self.old_key_discardable(endpoint_id, now)? {
+            return Ok(false);
+        }
+        let Some(file) = self.rotation_file(endpoint_id)? else {
+            return Ok(false);
+        };
+        let new = EndpointSigningKey::from(
+            file.new_key
+                .key()
+                .map_err(|why| self.unreadable_rotation(why))?,
+        );
+        // The key rotated from is the one the statement before names: from
+        // seq 2 on, a statement does not carry it.
+        let old_jkt = self.read(endpoint_id)?.and_then(|read| {
+            read.statements
+                .iter()
+                .find(|statement| statement.seq + 1 == file.seq)
+                .and_then(|statement| jkt_of(&statement.new_jwk))
+        });
+        let refused = |path: &std::path::Path, why: String| ContinuityError::Unreadable {
+            path: path.to_path_buf(),
+            why,
+        };
+
+        let filed = std::fs::read_to_string(key_path)
+            .map(Zeroizing::new)
+            .map_err(|e| refused(key_path, e.to_string()))?;
+        let filed = EndpointSigningKey::from_key_file(&filed)
+            .map_err(|e| refused(key_path, format!("{e:#}")))?
+            .jkt();
+        let in_place = filed == new.jkt();
+        if !in_place && Some(&filed) != old_jkt.as_ref() {
+            return Err(refused(
+                key_path,
+                "it holds neither the key rotated from nor the one rotated to, so it is left \
+                 as it is"
+                    .to_owned(),
+            ));
+        }
+
+        let id_path = crate::config::endpoint_id_path(key_path);
+        match crate::config::read_endpoint_id(&id_path)
+            .map_err(|e| refused(&id_path, format!("{e:#}")))?
+        {
+            Some(stored) if stored == endpoint_id => {}
+            Some(stored) => {
+                return Err(refused(
+                    &id_path,
+                    format!("it names {stored}, and the rotation is of {endpoint_id}"),
+                ))
+            }
+            None => crate::config::write_endpoint_id(&id_path, endpoint_id)
+                .map_err(|e| refused(&id_path, format!("{e:#}")))?,
+        }
+        if !in_place {
+            let text = new
+                .to_key_file()
+                .map_err(|e| refused(key_path, format!("{e:#}")))?;
+            write_secret(key_path, text.as_bytes()).map_err(ContinuityError::Write)?;
+        }
+        let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        match std::fs::remove_file(&self.rotation) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(ContinuityError::Write(e.into())),
+        }
+    }
+
     /// Make the history and the sealed next key agree with the rotation file:
     /// append its statement, put its sealed key in place, and record as
     /// delivered what the phase says a carrier took. Each is done only if it
@@ -820,6 +910,9 @@ fn serialize(file: &RotationFile) -> Zeroizing<Vec<u8>> {
 fn rfc3339(at: OffsetDateTime) -> String {
     at.format(&Rfc3339).expect("a time formats as RFC 3339")
 }
+
+mod live;
+pub use live::{carry_rotation_on, LiveCarriers};
 
 #[cfg(test)]
 mod tests;
