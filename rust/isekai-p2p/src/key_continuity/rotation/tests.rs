@@ -296,6 +296,10 @@ async fn between_the_carriers_the_new_key_attests() {
     let (dir, kept, endpoint) = issued("between");
     let id = endpoint.endpoint_id();
     kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    // Signed, not served: the loaded key signs everything.
+    let loaded = kept.with_active_keys(endpoint.clone()).unwrap();
+    assert_eq!(loaded.attesting_key().jkt(), endpoint.jkt());
+    let new_jkt = EndpointSigningKey::from(kept.rotated_key(id).unwrap().unwrap()).jkt();
 
     let carriers = Played::new(id).identity([
         RotateAnswer::NotRotated("410 challenge-expired".into()),
@@ -315,6 +319,24 @@ async fn between_the_carriers_the_new_key_attests() {
             attest: KeyInUse::Rotated
         }
     );
+    // **What a start uses**: PoP by the loaded key, the attestation -- and
+    // so a certificate's -- by the head the Proxy serves.
+    let loaded = kept.with_active_keys(endpoint.clone()).unwrap();
+    assert_eq!(loaded.jkt(), endpoint.jkt());
+    assert_eq!(loaded.attesting_key().jkt(), new_jkt);
+    let attestation = isekai_p2p_core::attestation::attest(&loaded, "h", "s", "e");
+    assert_eq!(attestation.jwk["alg"], "ML-DSA-65");
+    // And so does whatever loads the key from its file.
+    let key_path = dir.join("endpoint.pem");
+    std::fs::write(&key_path, endpoint.key().to_key_file().unwrap().as_bytes()).unwrap();
+    std::fs::write(crate::endpoint_id_path(&key_path), id).unwrap();
+    for loaded in [
+        crate::load_endpoint(&key_path).unwrap(),
+        crate::load_or_generate_endpoint(&key_path).unwrap(),
+    ] {
+        assert_eq!(loaded.jkt(), endpoint.jkt());
+        assert_eq!(loaded.attesting_key().jkt(), new_jkt);
+    }
     assert_eq!(
         kept.status(id).unwrap(),
         Status::Issued {
@@ -335,6 +357,18 @@ async fn between_the_carriers_the_new_key_attests() {
         .unwrap();
     assert!(advanced.proxy.is_none());
     assert!(matches!(advanced.rotation.phase, Phase::Rotated { .. }));
+    // Identity has switched: everything by the new key, under the same name.
+    let loaded = kept.with_active_keys(endpoint.clone()).unwrap();
+    assert_eq!(loaded.endpoint_id(), id);
+    assert_eq!(loaded.jkt(), new_jkt);
+    assert_eq!(loaded.attesting_key().jkt(), new_jkt);
+    // A key file that already holds the new key is used as it is.
+    let swapped = EndpointIdentity::new(
+        id,
+        EndpointSigningKey::from(kept.rotated_key(id).unwrap().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(kept.with_active_keys(swapped).unwrap().jkt(), new_jkt);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -544,7 +578,7 @@ fn what_cannot_rotate_is_refused_up_front() {
 fn an_ec_commitment_cannot_rotate() {
     let (dir, kept, endpoint) = issued("ec");
     let id = endpoint.endpoint_id();
-    let origin = endpoint.key();
+    let origin = endpoint.key().as_ec().unwrap();
     let next = NextKey::Es256(EndpointKey::generate());
     std::fs::write(
         kept.next_key_path(),

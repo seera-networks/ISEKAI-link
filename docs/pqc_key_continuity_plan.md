@@ -737,6 +737,39 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
   key-log の本文は 384 KiB）、
   Identity の段階 0 の残り（`cnf.jkt`）。
 
+**分け方（2026-12-14 決定）**: P6a（Endpoint 自身の鍵を ML-DSA にできるようにする。回転の
+入口はまだ）→ P6b（本物の運び手、起動時の `advance_rotation`、`<key>` の入れ替えと旧鍵の削除、
+portal-server の `--key-log rotate` と camera-server の入口）。ML-DSA-65 での新規登録、
+initiator の鍵の回転、モバイル（D4）は P6 から外して後に回す。
+
+**サーバ側の状況（2026-12-14 に確かめた）**: Identity（0.11.0-PRE2）は ML-DSA-65 / 87 の PoP を
+検証し、ヘッダは h1 / h2 / h3 とも 32 KiB まで通る。鍵を替える回転（§8.12.1 / §8.12.2）も
+実装済みだが、**差し替え先の `alg` が `ENDPOINT_KEY_ALGS` に無いと拒む**。既定も本番も
+`ES256` だけなので、本番ではまだ回せない（テストベッドは `ES256,ML-DSA-65` を用意する）。
+§8.12.5 は Auth0 だけ。Proxy（0.11.0-pre2）は ML-DSA の PoP（MASQUE CONNECT-UDP を含む）、
+履歴、attestation を受け付ける。`POST /v1/peer/key-log` の attestation は**今の証明書の
+hostname と SPKI** に新しい頭の鍵で署名したものなので、手順 4 は証明書を持って動いている
+プロセスでしか出せない。
+
+**P6a で入れたもの**:
+
+- `endpoint::EndpointSigningKey`（`Ec` / `MlDsa`）。`EndpointIdentity` はどちらの鍵も持てる。
+  PoP（Identity・Proxy の制御プレーン・MASQUE CONNECT-UDP）とトークンの取得は、どれも
+  `EndpointIdentity::sign_b64url` を通るので、そのまま ML-DSA でも署名する。ML-DSA-65 の
+  PoP のヘッダは約 4.4 KB。`EndpointIdentity` は `EndpointSigner` を実装する。
+- **attestation の鍵を PoP の鍵と分けて持てる**（`with_attesting_key` / `attesting_key`）。
+  `attestation::attest` は attesting key で署名する。
+- 鍵ファイル: EC は今のまま PKCS#8 PEM、ML-DSA は `{"alg":"ML-DSA-65","seed":"…"}`
+  （封印の平文と同じ形）。先頭の行で見分ける。**ML-DSA の鍵は ID ファイルが無ければ拒む**
+  （回転した鍵から名前は導けない）。EC の鍵は今まで通り ID と一致しなければ拒む（EC へ回転する
+  ことは無いので）。
+- `KeyContinuity::with_active_keys`: 回転の段階に応じて、`Published`・`Unconfirmed`・`Stuck`
+  では attestation を新しい鍵に、`Rotated` では両方を新しい鍵にする。**`load_endpoint` と
+  `load_or_generate_endpoint` が必ずこれを通す**ので、鍵ファイルを読むどのプログラムも、
+  回転の途中なら新しい頭で attestation に署名する。テストベッドで見つかった「頭が ML-DSA の
+  Endpoint で portal-server が `400 attestation-invalid` で起動しない」は、回転のファイルが
+  あればこれで直る。
+
 ### P7 相手 Endpoint からの直接受け取り
 
 P2P 接続の成立後にアプリケーション層で履歴を受け渡す（Proxy 仕様 §8.6.6、SHOULD）。

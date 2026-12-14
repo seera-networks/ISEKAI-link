@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
+use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointSigningKey};
 use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::Narrowing;
 use isekai_p2p_core::identity::{
@@ -83,8 +83,13 @@ pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
     key_path.with_file_name(name)
 }
 
-/// Load the Endpoint whose PKCS#8 PEM key is at `path`, generating and
-/// persisting one on first use.
+/// Load the Endpoint whose key is at `path`, generating and persisting one
+/// (EC P-256, PKCS#8 PEM) on first use.
+///
+/// **With the keys a rotation under way says sign what**
+/// ([`crate::key_continuity::KeyContinuity::with_active_keys`]): once the
+/// Proxy serves a new head, attestations are by it, and once Identity has
+/// switched, so is everything. The key file itself is not changed.
 ///
 /// **The ID is derived once and stored** ([`endpoint_id_path`]), because a key
 /// replaced later (#470) no longer derives to it. A key with no stored ID — any
@@ -95,6 +100,18 @@ pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
 /// long-lived material that must never leave the Endpoint; the ID is not
 /// secret, and is written the same way so that it is never half there.
 pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
+    with_active_keys(path, load_or_generate_as_filed(path)?)
+}
+
+/// The Endpoint `path` and the ID beside it make, with the keys the rotation
+/// beside it says sign what.
+fn with_active_keys(path: &Path, endpoint: EndpointIdentity) -> anyhow::Result<EndpointIdentity> {
+    crate::key_continuity::KeyContinuity::beside(path)
+        .with_active_keys(endpoint)
+        .map_err(anyhow::Error::from)
+}
+
+fn load_or_generate_as_filed(path: &Path) -> anyhow::Result<EndpointIdentity> {
     let id_path = endpoint_id_path(path);
     if !path.exists() {
         // **Whatever ID is there belongs to a key that is gone.** Keeping it
@@ -122,7 +139,7 @@ pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity
             }
         }
         let endpoint = EndpointIdentity::generate();
-        let pem = endpoint.key().to_pkcs8_pem()?;
+        let pem = endpoint.key().to_key_file()?;
         // **Created only if still absent.** Two first starts on one path
         // would otherwise each write a key and then an ID, and could leave
         // one's key beside the other's ID -- a pair every later start refuses.
@@ -138,7 +155,7 @@ pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity
     match read_endpoint_id(&id_path)? {
         Some(stored) => endpoint_of(key, stored, path, &id_path),
         None => {
-            let endpoint = EndpointIdentity::first(key);
+            let endpoint = first_of(key, path, &id_path)?;
             store_derived_id(&id_path, &endpoint);
             Ok(endpoint)
         }
@@ -168,20 +185,49 @@ fn store_derived_id(id_path: &Path, endpoint: &EndpointIdentity) {
 /// For a run that must leave no trace — and one that should fail rather than
 /// make an Endpoint when the key is not there. Without a stored ID the key is
 /// taken to be the first one, as [`load_or_generate_endpoint`] would, but the
-/// ID it derives is not written.
+/// ID it derives is not written. A rotation under way is applied as
+/// [`load_or_generate_endpoint`] applies it.
 pub fn load_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
     let id_path = endpoint_id_path(path);
     let key = read_key(path)?;
-    match read_endpoint_id(&id_path)? {
-        Some(stored) => endpoint_of(key, stored, path, &id_path),
-        None => Ok(EndpointIdentity::first(key)),
+    let endpoint = match read_endpoint_id(&id_path)? {
+        Some(stored) => endpoint_of(key, stored, path, &id_path)?,
+        None => first_of(key, path, &id_path)?,
+    };
+    with_active_keys(path, endpoint)
+}
+
+/// The Endpoint a key with no stored ID makes: one named by the key, which
+/// only a first key -- always EC -- can be. **An ML-DSA key without its ID
+/// is refused**: it was rotated to, so the name is not in it, and deriving
+/// one would be a different Endpoint that nothing has registered.
+fn first_of(
+    key: EndpointSigningKey,
+    key_path: &Path,
+    id_path: &Path,
+) -> anyhow::Result<EndpointIdentity> {
+    match key {
+        EndpointSigningKey::Ec(key) => Ok(EndpointIdentity::first(key)),
+        other => anyhow::bail!(
+            "the Endpoint key at {} is {}, a key rotated to, and the Endpoint ID that belongs \
+             with it is not at {}: an Endpoint's name cannot be derived from any key but its \
+             first. Put the ID file back beside the key",
+            key_path.display(),
+            other.alg(),
+            id_path.display(),
+        ),
     }
 }
 
-fn read_key(path: &Path) -> anyhow::Result<EndpointKey> {
-    let pem = std::fs::read_to_string(path)
-        .with_context(|| format!("failed to read Endpoint key at {}", path.display()))?;
-    EndpointKey::from_pkcs8_pem(&pem).map_err(anyhow::Error::from)
+/// The key file: an EC P-256 key as PKCS#8 PEM, or an ML-DSA-65 key a
+/// rotation replaced it with ([`EndpointSigningKey::from_key_file`]).
+fn read_key(path: &Path) -> anyhow::Result<EndpointSigningKey> {
+    let text = zeroize::Zeroizing::new(
+        std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read Endpoint key at {}", path.display()))?,
+    );
+    EndpointSigningKey::from_key_file(&text)
+        .with_context(|| format!("the Endpoint key at {} cannot be read", path.display()))
 }
 
 fn read_endpoint_id(id_path: &Path) -> anyhow::Result<Option<String>> {
@@ -201,28 +247,33 @@ fn write_endpoint_id(id_path: &Path, endpoint_id: &str) -> anyhow::Result<()> {
 
 /// The Endpoint a key and a stored ID make.
 ///
-/// **Until a key can be replaced, the two must agree.** Nothing yet writes a
-/// key history (`docs/pqc_key_continuity_plan.md`, P4), so a stored ID the key
-/// does not derive to is a key and an ID from different Endpoints — one file
-/// copied without the other — and every request would be refused as a
-/// signature that does not match the name. Said here, naming both files.
+/// **An EC key must derive to the ID.** Every Endpoint's first key is EC, and
+/// nothing rotates to an EC key (Identity spec §4.4.6), so an EC key that
+/// derives to something else is a key and an ID from different Endpoints —
+/// one file copied without the other — and every request would be refused as
+/// a signature that does not match the name. Said here, naming both files.
+///
+/// **An ML-DSA key derives to nothing**: it was rotated to, and the ID is
+/// what names the Endpoint it signs for. Whether it may is for the key
+/// history to say, and Identity refuses a PoP by a key it does not hold.
 fn endpoint_of(
-    key: EndpointKey,
+    key: EndpointSigningKey,
     stored: String,
     key_path: &Path,
     id_path: &Path,
 ) -> anyhow::Result<EndpointIdentity> {
     let endpoint = EndpointIdentity::new(stored, key)
         .with_context(|| format!("the Endpoint ID at {} cannot be read", id_path.display()))?;
-    if !endpoint.is_first_key() {
+    if let Some(ec) = endpoint.key().as_ec().filter(|_| !endpoint.is_first_key()) {
         anyhow::bail!(
             "the Endpoint ID at {} ({}) is not the one the key at {} derives to ({}), and this \
-             build cannot replace a key: the two files belong to different Endpoints. Put back \
-             the ID that came with this key, or delete the ID file to derive it again",
+             is an EC key, which nothing rotates to: the two files belong to different \
+             Endpoints. Put back the ID that came with this key, or delete the ID file to \
+             derive it again",
             id_path.display(),
             endpoint.endpoint_id(),
             key_path.display(),
-            endpoint.key().derive_endpoint_id(),
+            ec.derive_endpoint_id(),
         );
     }
     Ok(endpoint)
@@ -1277,6 +1328,8 @@ impl Drop for TokenRenewal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isekai_p2p_core::endpoint::EndpointKey;
+    use isekai_p2p_core::ml_dsa::MlDsaKey;
 
     fn problem(status: u16, kind: &str) -> IdentityError {
         IdentityError::Api {
@@ -1722,8 +1775,8 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Until a key can be replaced, a key and an ID that do not belong
-    /// together are refused, naming both files; so is an ID that is not one.
+    /// An EC key and an ID that do not belong together are refused, naming
+    /// both files; so is an ID that is not one.
     #[test]
     fn a_key_and_an_id_from_different_endpoints_are_refused() {
         let path = scratch_key("mixed");
@@ -1746,6 +1799,42 @@ mod tests {
         let text = format!("{:#}", load_endpoint(&path).unwrap_err());
         assert!(text.contains("not a full Endpoint ID"), "{text}");
 
+        cleanup(&path);
+    }
+
+    /// An ML-DSA key -- one rotated to -- is read with the ID beside it, and
+    /// signs for that name; without the ID it is refused, since no name can
+    /// be derived from it. Neither load writes anything.
+    #[test]
+    fn an_ml_dsa_key_signs_for_its_stored_id() {
+        let path = scratch_key("ml-dsa");
+        let origin = EndpointIdentity::generate();
+        let key = MlDsaKey::generate();
+        std::fs::write(&path, key.to_key_file().as_bytes()).unwrap();
+        let id_path = endpoint_id_path(&path);
+
+        for loaded in [load_endpoint(&path), load_or_generate_endpoint(&path)] {
+            let text = format!("{:#}", loaded.unwrap_err());
+            assert!(text.contains("ML-DSA-65"), "{text}");
+            assert!(text.contains(&id_path.display().to_string()), "{text}");
+        }
+        assert!(!id_path.exists(), "no ID was derived and written");
+
+        std::fs::write(&id_path, origin.endpoint_id()).unwrap();
+        for loaded in [load_endpoint(&path), load_or_generate_endpoint(&path)] {
+            let endpoint = loaded.unwrap();
+            assert_eq!(endpoint.endpoint_id(), origin.endpoint_id());
+            assert_eq!(endpoint.alg(), isekai_p2p_core::endpoint::KeyAlg::MlDsa65);
+            assert!(!endpoint.is_first_key());
+            let signature = endpoint.sign_b64url(b"m");
+            assert!(isekai_p2p_core::endpoint::verify_b64url(
+                &key.public_jwk(),
+                b"m",
+                &signature
+            ));
+        }
+        // Not overwritten with a PEM.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), *key.to_key_file());
         cleanup(&path);
     }
 

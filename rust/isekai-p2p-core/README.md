@@ -29,15 +29,15 @@ Always built:
 
 | | |
 | --- | --- |
-| `endpoint` | the Endpoint keypair: identity, JWK (`cnf`) and the Endpoint ID, derived the way the proxy derives it (spec §4.2) |
-| `pop` | Proof-of-Possession headers, on every request (spec §8.0) |
+| `endpoint` | the Endpoint's key -- EC P-256 first, ML-DSA-65 once rotated to (`EndpointSigningKey`, and the key file of either) -- with its JWK (`cnf`) and the Endpoint ID, derived from the first key the way the proxy derives it (spec §4.2) and stored after. During a rotation an attestation can be by a key apart from the one PoP is by (`EndpointIdentity::with_attesting_key`) |
+| `pop` | Proof-of-Possession headers, on every request (spec §8.0), by the Endpoint's current key, EC or ML-DSA |
 | `identity` | the Identity API client (spec §8.1 / §8.2 / §8.7 / §8.8): registration, enrolment, Endpoint Tokens |
 | `proxy` | the P2P control plane (spec §8.3–§8.5) — Peer Listeners, capabilities, Peer Connect, connection state, grants, tickets |
 | `https` | the transport those two clients run over by default: TCP, HTTP/1.1 or HTTP/2 by ALPN. **This is the one a default build has**, which is why the clients above are not gated |
 | `outcome` | **how an answer is read.** `Outcome` says what the caller can do; a `Reading` beside each route says how that route's statuses and problem kinds map onto it |
 | `certificate`, `attestation`, `hostname` | the per-Endpoint certificate: asking for one and reading it back, the signed statement about the key it is for (spec §8.6.5), and whether what came back belongs to the host that was dialled |
 | `key_log` | key continuity (spec §8.6.6): the byte strings — what a rotation statement signs, `next_digest`, the associated data a sealed next key is bound to, pinned by `tests/vectors/key_continuity_v1.json` — and an initiator's side of a peer's key history: `Statement`, `KeyHistory::apply` (verify from the root, detect a fork), `merge` |
-| `ml_dsa` | ML-DSA-65 keys as a next key (aws-lc-rs): made from a 32-byte seed, the public key as an AKP JWK. Identity never rotates to ES256, so a key history commits to ML-DSA from seq 1. Signs (pure, empty context) and verifies for the rotation: the statement, the declaration to Identity, an attestation by the new head. Verifies ML-DSA-87 as well, so a peer that rotates on to 87 stays reachable; nothing makes an 87 key before P6, nor signs PoP with ML-DSA |
+| `ml_dsa` | ML-DSA-65 keys as a next key (aws-lc-rs): made from a 32-byte seed, the public key as an AKP JWK. Identity never rotates to ES256, so a key history commits to ML-DSA from seq 1. Signs (pure, empty context) and verifies for the rotation: the statement, the declaration to Identity, an attestation by the new head. Verifies ML-DSA-87 as well, so a peer that rotates on to 87 stays reachable; nothing makes an 87 key yet. An Endpoint whose key was rotated to ML-DSA-65 signs PoP with it, and keeps it as a `{"alg":"ML-DSA-65","seed":…}` key file |
 | `seal` | an Endpoint's next key sealed under a password (spec §8.6.6 "次の鍵の保管"): Argon2id, XChaCha20-Poly1305, the associated data `key_log` fixes; the file shows nothing of the key |
 | `mtu` | what a peer connection's MTU leaves for a datagram |
 

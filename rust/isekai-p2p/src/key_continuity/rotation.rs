@@ -67,7 +67,9 @@ use std::future::Future;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointSigner, KeyAlg};
+use isekai_p2p_core::endpoint::{
+    jwk_thumbprint, EndpointIdentity, EndpointSigner, EndpointSigningKey, KeyAlg,
+};
 use isekai_p2p_core::identity::EndpointToken;
 use isekai_p2p_core::key_log::{next_digest, KeyHistory, Statement};
 use isekai_p2p_core::ml_dsa::{MlDsaKey, ML_DSA_65};
@@ -341,6 +343,43 @@ impl KeyContinuity {
             Some(Phase::Rotated { .. }) => (KeyInUse::Rotated, KeyInUse::Rotated),
         };
         Ok(ActiveKeys { pop, attest })
+    }
+
+    /// `endpoint`, as its key file loaded it, **with the keys its rotation
+    /// says sign what** ([`Self::active_keys`]): what every start of an
+    /// Endpoint that may have rotated is to use.
+    ///
+    /// - No rotation, or one not yet served by the Proxy: `endpoint` as it is.
+    /// - The Proxy serves the new head, Identity holds the old key
+    ///   (`Published`, `Unconfirmed`, `Stuck`): PoP and tokens by the loaded
+    ///   key, **attestations by the new one** -- an initiator pins the head,
+    ///   and the Proxy refuses an attestation by any other key (`400
+    ///   attestation-invalid`).
+    /// - Identity has switched (`Rotated`): both by the new key.
+    ///
+    /// A key file that already holds the new key (it has been put in place)
+    /// is used as it is.
+    pub fn with_active_keys(
+        &self,
+        endpoint: EndpointIdentity,
+    ) -> Result<EndpointIdentity, ContinuityError> {
+        let id = endpoint.endpoint_id().to_owned();
+        let active = self.active_keys(&id)?;
+        if active.attest == KeyInUse::Current && active.pop == KeyInUse::Current {
+            return Ok(endpoint);
+        }
+        let Some(rotated) = self.rotated_key(&id)? else {
+            return Ok(endpoint);
+        };
+        let rotated = EndpointSigningKey::from(rotated);
+        if rotated.jkt() == endpoint.jkt() {
+            return Ok(endpoint);
+        }
+        Ok(match active.pop {
+            KeyInUse::Rotated => EndpointIdentity::new(id, rotated)
+                .map_err(|e| self.unreadable_rotation(e.to_string()))?,
+            KeyInUse::Current => endpoint.with_attesting_key(rotated),
+        })
     }
 
     /// Whether the key being rotated away from may be deleted: only once

@@ -72,6 +72,7 @@ pub struct MlDsaError(String);
 /// when this is dropped, and never printed. **It lives on the heap**, so that
 /// moving the key -- into a `NextKey`, out of a function -- copies a pointer
 /// and leaves no copy of the seed behind that is not wiped.
+#[derive(Clone)]
 pub struct MlDsaKey {
     seed: Box<Zeroizing<[u8; SEED_LEN]>>,
     public: Vec<u8>,
@@ -134,8 +135,8 @@ impl MlDsaKey {
     ///
     /// The key is expanded from the seed for each signature rather than kept
     /// expanded, so that the seed stays the only copy of the private key.
-    /// Signing is rare -- a rotation, an attestation -- and expansion is
-    /// cheap next to the network call either goes out on.
+    /// Expansion is cheap next to the network call every signature goes out
+    /// on -- a PoP, once an Endpoint's key is this one, included.
     pub fn sign_b64url(&self, message: &[u8]) -> String {
         let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &self.seed[..])
             .expect("the seed made this key once");
@@ -144,6 +145,50 @@ impl MlDsaKey {
             .sign(message, &mut signature)
             .expect("the buffer is the signature's length");
         URL_SAFE_NO_PAD.encode(&signature[..n])
+    }
+}
+
+/// The key file of an Endpoint whose key is ML-DSA:
+/// `{"alg":"ML-DSA-65","seed":"<base64url>"}`, the same plaintext a sealed
+/// next key opens to.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeyFile {
+    alg: String,
+    seed: String,
+}
+
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.seed.zeroize();
+    }
+}
+
+impl MlDsaKey {
+    /// The key as the text of an Endpoint's key file:
+    /// `{"alg":"ML-DSA-65","seed":"<base64url>"}`. **The seed is the private
+    /// key**, so this is a secret; it is wiped when dropped.
+    pub fn to_key_file(&self) -> Zeroizing<String> {
+        let file = KeyFile {
+            alg: ML_DSA_65.to_owned(),
+            seed: URL_SAFE_NO_PAD.encode(&self.seed[..]),
+        };
+        Zeroizing::new(serde_json::to_string(&file).expect("the key file serializes"))
+    }
+
+    /// The key a key file holds ([`MlDsaKey::to_key_file`]).
+    pub fn from_key_file(text: &str) -> Result<Self, MlDsaError> {
+        let file: KeyFile = serde_json::from_str(text)
+            .map_err(|e| MlDsaError(format!("the key file does not parse: {e}")))?;
+        if file.alg != ML_DSA_65 {
+            return Err(MlDsaError(format!("a key of {}", file.alg)));
+        }
+        let seed = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(&file.seed)
+                .map_err(|e| MlDsaError(format!("the seed is not base64url: {e}")))?,
+        );
+        Self::from_seed(&seed)
     }
 }
 

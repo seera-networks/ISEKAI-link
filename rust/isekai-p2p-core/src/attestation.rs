@@ -92,6 +92,11 @@ fn canonical_string(
 /// are the same until the key is replaced; after that the derived one names
 /// nobody, and a verifier that pins the Endpoint by its key history checks
 /// the statement against the name it paired with.
+///
+/// **By the attesting key** ([`EndpointIdentity::attesting_key`]): the head
+/// of the key history the Proxy serves, which during a rotation is ahead of
+/// the key PoP is signed with. An attestation by any other key is refused
+/// (`400 attestation-invalid`), and an initiator refuses it too.
 pub fn attest(
     endpoint: &EndpointIdentity,
     hostname: &str,
@@ -100,7 +105,7 @@ pub fn attest(
 ) -> Attestation {
     attest_with(
         endpoint.endpoint_id(),
-        endpoint.key(),
+        endpoint.attesting_key(),
         hostname,
         spki_sha256,
         expires_at,

@@ -517,12 +517,13 @@ impl KeyContinuity {
         if let Some(read) = self.read(id)? {
             return Err(ContinuityError::AlreadyIssued { seq: read.head() });
         }
-        if !endpoint.is_first_key() {
+        // The origin is the EC key the ID derives from; an ML-DSA key never
+        // is one.
+        let Some(origin) = endpoint.key().as_ec().filter(|_| endpoint.is_first_key()) else {
             return Err(ContinuityError::NotTheOrigin {
                 endpoint_id: id.to_owned(),
             });
-        }
-        let origin = endpoint.key();
+        };
         // Said before the password is spent on anything.
         if self.next.exists() {
             return Err(ContinuityError::NextKeyWithoutHistory {
@@ -1041,7 +1042,7 @@ mod tests {
         let (dir, kept) = scratch("ec");
         let endpoint = EndpointIdentity::generate();
         let id = endpoint.endpoint_id();
-        let origin = endpoint.key();
+        let origin = endpoint.key().as_ec().unwrap();
         let next = NextKey::Es256(EndpointKey::generate());
         let sealed = seal::seal(&next, id, 1, b"twelve chars", CHEAP).unwrap();
         std::fs::write(kept.next_key_path(), serde_json::to_vec(&sealed).unwrap()).unwrap();
