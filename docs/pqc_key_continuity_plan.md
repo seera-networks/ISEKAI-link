@@ -841,6 +841,38 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   （`alg` と thumbprint）と直し方（鍵ファイルに新しい鍵、横に ID ファイル）をエラーに書く**
   （`CertificateError::AttestationRefused`。分類は Proxy の答えのまま）。
 
+**P6c initiator の鍵の回転（portal-client。2026-12-14）**:
+
+- **target と同じ部品・同じ順序で回す。** 鍵の履歴、封印した次の鍵、状態機械、Proxy →
+  Identity の順は向きに依らない。initiator の履歴も **Proxy へ渡す**（`POST /v1/peer/key-log`
+  は認証のみで、target に限らない。Proxy 仕様 §8.6.6）。後で target が initiator をピン留め
+  するとき、履歴を受け取る経路は Proxy が接続のときに渡す形（`video_key_log` の逆向き）が
+  自然で、Proxy を飛ばす作りは作り直しになる。
+- **証明書鍵は省略できる引数にした**（`carry_rotation_on(cfg, key, Option<&Path>)`、
+  `LiveCarriers::new(cfg, Option<String>)`）。initiator は証明書を持たない（Proxy が発行する
+  のは target のリスナーの証明書だけ。§8.6.2）ので省略し、履歴は attestation 無しで渡る。
+  省略したのに Proxy が有効な証明書を持っていれば、何も渡さず `Failed`（新しい鍵は持って
+  いない鍵を保証しない）。initiator 専用の関数は作らない: クライアント証明書が入ったら、
+  その鍵を渡すだけで target と同じ経路になる。
+- **`--key-log` を portal-core（`key_log`）へ移し、portal-server と portal-client で共有した。**
+  portal-client は `--key-log` を単独で走らせ、使わない引数は名前を挙げて断る。`--agent`
+  は断る（鍵は使い捨てで書かれず、履歴が無い）。
+- **portal-client の「次の起動」は、接続する実行**（`--agent` 以外で、設定を作った直後）。
+  回転を進め、横で履歴を渡し、**seq 1 が未発行の間は毎回 1 行で案内する**。今は initiator の
+  鍵を検査する者がいないが、履歴が守るのは seq 1 を出した時点から後だけなので、target が
+  initiator をピン留めし始める前に出しておく必要がある。
+- camera-client（GUI）とモバイルは後（P8）。
+
+**initiator のピン留め（将来）に向けて、仕様で決まっていないこと**（P6c の外）:
+
+- クライアント証明書を誰がどう発行するか。今の Proxy が発行するのは target の映像用
+  リスナーの証明書だけ（§8.6.2）。
+- attestation が何に対する署名か。今は `hostname` と SPKI に対する署名で、クライアント
+  証明書には hostname が無い。何を名前にするか（Endpoint ID など）。
+- target が initiator の鍵の履歴をどこで受け取るか（Proxy の接続の応答か、P7 の直接受け取りか）。
+- `--agent` の使い捨て Endpoint は履歴を持たないので、ピン留めの対象にならない。その接続を
+  どう扱うか（Grant の側で区別するなど）。
+
 ### P7 相手 Endpoint からの直接受け取り
 
 P2P 接続の成立後にアプリケーション層で履歴を受け渡す（Proxy 仕様 §8.6.6、SHOULD）。

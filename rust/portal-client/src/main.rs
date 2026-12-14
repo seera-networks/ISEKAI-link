@@ -326,6 +326,22 @@ struct Args {
     /// forwarding run (--map) does this by itself once a day
     #[argh(switch)]
     check_key_logs: bool,
+    /// this Endpoint's own key history, and exit: `status`; `init` to issue
+    /// it (asks for a password, twice, from the terminal -- it seals the next
+    /// key and is never stored; lose it and continuing means pairing again);
+    /// `check` that the password opens the sealed next key; `export-next` to
+    /// copy that sealed key to --key-log-out, for keeping off this device;
+    /// `send` to hand it again to every carrier without it, and to settle a
+    /// key rotation whose answer was lost; `rotate` to move this Endpoint to
+    /// the sealed next key (asks for its password; sends nothing -- the next
+    /// run that connects hands it to the proxy, then Identity, and once the
+    /// old key may go, puts the new one in its place). Refused with --agent,
+    /// whose key has no history
+    #[argh(option)]
+    key_log: Option<portal_core::key_log::KeyLogAction>,
+    /// where --key-log export-next writes the sealed next key
+    #[argh(option)]
+    key_log_out: Option<PathBuf>,
     /// path to this client's configuration: which of the host's own addresses
     /// its connections may use. Only the `[network]` section, and an absent
     /// file means nothing is excluded -- see --example-config
@@ -521,6 +537,8 @@ fn check_key_logs_alone(args: &Args) -> anyhow::Result<()> {
         ("--reason", args.reason.is_some()),
         ("--note", args.note.is_some()),
         ("--relays", args.relays),
+        ("--key-log", args.key_log.is_some()),
+        ("--key-log-out", args.key_log_out.is_some()),
     ];
     let named: Vec<&str> = given
         .iter()
@@ -530,6 +548,77 @@ fn check_key_logs_alone(args: &Args) -> anyhow::Result<()> {
     anyhow::ensure!(
         named.is_empty(),
         "--check-key-logs only asks Identity and prints; drop {}",
+        named.join(", ")
+    );
+    Ok(())
+}
+
+/// What portal-client's key history says about it.
+const PROGRAM: portal_core::key_log::Program = portal_core::key_log::Program {
+    name: "portal-client",
+    next_start: "run of portal-client that connects",
+};
+
+/// Refuse whatever `--key-log` would otherwise drop, by name.
+///
+/// What it uses passes: `--key`, and what signing in to hand the history
+/// over takes (`--auth0-token`, `--auth0-tokens`, `--enroll` and its key and
+/// assertions, `--identity-url`, `--proxy-url`, `--protocol`). `--agent` is
+/// refused first, and on its own: its key is made for one task and never
+/// written, so it has no history to keep.
+fn key_log_alone(args: &Args) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.agent,
+        "--key-log is about a key kept on this device, and an --agent run's key is not kept: \
+         it has no history"
+    );
+    let given = [
+        ("--login", args.login),
+        ("--organization", args.organization.is_some()),
+        ("--device-code", args.device_code),
+        ("--register", args.register),
+        ("--device-name", args.device_name.is_some()),
+        ("--gateway", !args.gateway.is_empty()),
+        ("--task", args.task.is_some()),
+        ("--whoami", args.whoami),
+        ("--pair", args.pair.is_some()),
+        ("--redeem", args.redeem.is_some()),
+        ("--label", args.label.is_some()),
+        ("--peer", args.peer.is_some()),
+        ("--listener", args.listener.is_some()),
+        ("--capability", args.capability.is_some()),
+        ("--map", !args.map.is_empty()),
+        ("--relay-only", args.relay_only),
+        (
+            "--provisioning-key-file (or its environment variable)",
+            args.provisioning_key_file.is_some()
+                || std::env::var_os(portal_core::ci::PROVISIONING_KEY_VAR).is_some(),
+        ),
+        ("--issue-enrollment-key", args.issue_enrollment_key),
+        ("--enrollment-keys", args.enrollment_keys),
+        (
+            "--enrollment-key-enrollments",
+            args.enrollment_key_enrollments.is_some(),
+        ),
+        (
+            "--revoke-enrollment-key",
+            args.revoke_enrollment_key.is_some(),
+        ),
+        ("--endpoints", args.endpoints),
+        ("--endpoint-status", args.endpoint_status.is_some()),
+        ("--revoke-endpoint", args.revoke_endpoint.is_some()),
+        ("--reason", args.reason.is_some()),
+        ("--note", args.note.is_some()),
+        ("--relays", args.relays),
+    ];
+    let named: Vec<&str> = given
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| *name)
+        .collect();
+    anyhow::ensure!(
+        named.is_empty(),
+        "--key-log runs on its own and exits; drop {}",
         named.join(", ")
     );
     Ok(())
@@ -697,6 +786,24 @@ async fn run(
     if args.check_key_logs {
         check_key_logs_alone(&args)?;
         return check_key_logs(&args).await;
+    }
+    // **Before signing in, and before anything else that would touch the
+    // key**: `--key-log` reads it and never generates one. Only what signing
+    // in to hand the history over uses passes with it.
+    portal_core::key_log::check_out(args.key_log, args.key_log_out.as_deref())?;
+    if let Some(action) = args.key_log {
+        key_log_alone(&args)?;
+        return portal_core::key_log::run(
+            PROGRAM,
+            &key_path,
+            args.key_log_out.as_deref(),
+            action,
+            || async {
+                let key = isekai_p2p::load_endpoint(&key_path)?;
+                config(&args, &tokens, key).await
+            },
+        )
+        .await;
     }
     if args.login {
         return portal_core::login::sign_in(
@@ -904,6 +1011,23 @@ async fn run(
     }
 
     let cfg = config(&args, &tokens, key).await?;
+    // **A key rotation goes on here**, before anything uses the key, as it
+    // does at a server's start (`--key-log rotate` starts one); and the key
+    // history is handed to whatever does not hold it yet, beside the run.
+    // Never fatal. Not for an agent run, whose key was made for this task and
+    // has no history. No certificate key: an initiator holds no certificate,
+    // so its history goes to the proxy without an attestation.
+    let cfg = if args.agent {
+        cfg
+    } else {
+        let cfg = isekai_p2p::key_continuity::carry_rotation_on(cfg, &key_path, None).await;
+        tokio::spawn(portal_core::key_log::keep_key_history(
+            PROGRAM,
+            cfg.clone(),
+            key_path.clone(),
+        ));
+        cfg
+    };
     // From here on this Endpoint may exist, so every way out owes a slot back.
     if args.enroll {
         *enrolled = Some(cfg.clone());
@@ -2409,7 +2533,10 @@ mod tests {
             let parsed = one_map(m).unwrap_or_else(|e| panic!("{m}: {e:#}"));
             assert!(!parsed.no_retrans, "{m} did not ask for it");
         }
-        assert_eq!(one_map("udp:5353:dns").expect("udp").protocol, Protocol::Udp);
+        assert_eq!(
+            one_map("udp:5353:dns").expect("udp").protocol,
+            Protocol::Udp
+        );
     }
 
     /// **The option rides on the protocol word.** On the end it would be
@@ -2558,6 +2685,51 @@ mod tests {
             let e = check_key_logs_alone(&parse(&given))
                 .unwrap_err()
                 .to_string();
+            assert!(e.contains(extra[0]), "{extra:?}: {e}");
+        }
+        let e = check_key_logs_alone(&parse(&["--check-key-logs", "--key-log", "status"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--key-log"), "{e}");
+    }
+
+    /// `--key-log` runs alone too: what signing in to hand the history over
+    /// uses passes, an `--agent` run is refused for having no history, and
+    /// the rest is refused by name.
+    #[test]
+    fn key_log_refuses_what_it_would_drop() {
+        let parse = |rest: &[&str]| -> Args {
+            argh::FromArgs::from_args(&["portal-client"], rest).expect("parses")
+        };
+        assert!(key_log_alone(&parse(&["--key-log", "status"])).is_ok());
+        assert!(key_log_alone(&parse(&[
+            "--key-log",
+            "send",
+            "--key",
+            "k.pem",
+            "--auth0-tokens",
+            "t.json",
+            "--enroll",
+            "--enrollment-key-file",
+            "e.key",
+        ]))
+        .is_ok());
+        let e = key_log_alone(&parse(&["--key-log", "init", "--agent"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--agent"), "{e}");
+        for extra in [
+            &["--login"][..],
+            &["--map", "5432:db"],
+            &["--pair", "K7QM-3XPD"],
+            &["--whoami"],
+            &["--relays"],
+            &["--register"],
+            &["--endpoints"],
+        ] {
+            let mut given = vec!["--key-log", "status"];
+            given.extend_from_slice(extra);
+            let e = key_log_alone(&parse(&given)).unwrap_err().to_string();
             assert!(e.contains(extra[0]), "{extra:?}: {e}");
         }
     }

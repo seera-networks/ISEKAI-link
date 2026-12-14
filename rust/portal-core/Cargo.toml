@@ -36,6 +36,10 @@ regex = { workspace = true }
 # The datagram payloads UDP forwarding carries (`datagram`). Also what
 # msquic-async's datagram API takes and returns.
 bytes = { workspace = true }
+# `--key-log` (`key_log`): the password that seals the next key, read from the
+# terminal unechoed, and wiped when dropped.
+rpassword = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

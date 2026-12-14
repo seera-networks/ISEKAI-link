@@ -505,7 +505,7 @@ fn carrying_a_rotation_on_can_be_spawned(
 ) -> impl Future<Output = crate::P2pConfig> + Send + 'static {
     async move {
         let path = std::path::PathBuf::from("k");
-        carry_rotation_on(cfg, &path, &path).await
+        carry_rotation_on(cfg, &path, Some(&path)).await
     }
 }
 

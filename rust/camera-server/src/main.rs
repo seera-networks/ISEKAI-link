@@ -809,7 +809,7 @@ impl MyApp {
             let cfg = camera_core::key_continuity::carry_rotation_on(
                 cfg,
                 std::path::Path::new(&key_path),
-                std::path::Path::new(&video_key_path),
+                Some(std::path::Path::new(&video_key_path)),
             )
             .await;
             // Automatic, since the proxy has already checked that a grant

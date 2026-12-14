@@ -40,6 +40,8 @@ pub mod frame;
 pub mod gateway;
 /// Keeping a Provisioning Key's Grant alive while the work runs.
 pub mod grant;
+/// This Endpoint's own key history: `--key-log`, and handing it over at start.
+pub mod key_log;
 pub mod login;
 /// The `[network]` section both binaries' configuration files carry.
 pub mod network;

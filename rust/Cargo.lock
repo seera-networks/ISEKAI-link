@@ -4498,6 +4498,7 @@ dependencies = [
  "isekai-privacy",
  "msquic-async",
  "regex",
+ "rpassword",
  "serde",
  "serde_json",
  "time",
@@ -4506,6 +4507,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -4517,13 +4519,11 @@ dependencies = [
  "isekai-link-utils",
  "isekai-p2p",
  "portal-core",
- "rpassword",
  "time",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]
