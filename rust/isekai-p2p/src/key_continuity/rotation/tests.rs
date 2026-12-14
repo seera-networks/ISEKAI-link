@@ -372,6 +372,29 @@ async fn between_the_carriers_the_new_key_attests() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A rotation file that cannot be used does not stop the key from loading:
+/// one left by a key deleted since, beside a new key, and one cut short. The
+/// key filed signs, and the file is left for its owner.
+#[test]
+fn an_unusable_rotation_file_does_not_stop_a_start() {
+    let (dir, kept, endpoint) = issued("unusable");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let key_path = dir.join("endpoint.pem");
+
+    // The key deleted: a new Endpoint, and the old rotation left alone.
+    let fresh = crate::load_or_generate_endpoint(&key_path).unwrap();
+    assert_ne!(fresh.endpoint_id(), id);
+    assert_eq!(crate::load_endpoint(&key_path).unwrap().jkt(), fresh.jkt());
+    assert!(kept.rotation_path().exists());
+
+    // Cut short.
+    std::fs::write(kept.rotation_path(), b"{\"v\":").unwrap();
+    let loaded = crate::load_endpoint(&key_path).unwrap();
+    assert_eq!(loaded.attesting_key().jkt(), fresh.jkt());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// **A lost answer is settled by the key history, never by asking again.**
 /// The history names the new key: the rotation happened, and the old key is
 /// kept for [`OLD_KEY_GRACE`], since no answer named the time.

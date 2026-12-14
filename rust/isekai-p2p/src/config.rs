@@ -100,15 +100,32 @@ pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
 /// long-lived material that must never leave the Endpoint; the ID is not
 /// secret, and is written the same way so that it is never half there.
 pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
-    with_active_keys(path, load_or_generate_as_filed(path)?)
+    Ok(with_active_keys(path, load_or_generate_as_filed(path)?))
 }
 
 /// The Endpoint `path` and the ID beside it make, with the keys the rotation
 /// beside it says sign what.
-fn with_active_keys(path: &Path, endpoint: EndpointIdentity) -> anyhow::Result<EndpointIdentity> {
-    crate::key_continuity::KeyContinuity::beside(path)
-        .with_active_keys(endpoint)
-        .map_err(anyhow::Error::from)
+///
+/// **A rotation file that cannot be used is said, not fatal**: the Endpoint
+/// goes on with the key filed, as it would with no rotation. Refusing would
+/// stop every program that loads the key -- `--key-log status`, the one that
+/// looks into it, included -- over a file that may belong to a key deleted
+/// since (a new key was generated beside it), or to a write cut short. What
+/// the filed key cannot do is then refused where it is done: an attestation
+/// by a key that is not the head, a PoP by a key Identity no longer holds.
+fn with_active_keys(path: &Path, endpoint: EndpointIdentity) -> EndpointIdentity {
+    let kept = crate::key_continuity::KeyContinuity::beside(path);
+    match kept.with_active_keys(endpoint.clone()) {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            tracing::error!(
+                rotation = %kept.rotation_path().display(),
+                "{e}; going on with the key at {} as filed, which signs everything",
+                path.display()
+            );
+            endpoint
+        }
+    }
 }
 
 fn load_or_generate_as_filed(path: &Path) -> anyhow::Result<EndpointIdentity> {
@@ -194,7 +211,7 @@ pub fn load_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
         Some(stored) => endpoint_of(key, stored, path, &id_path)?,
         None => first_of(key, path, &id_path)?,
     };
-    with_active_keys(path, endpoint)
+    Ok(with_active_keys(path, endpoint))
 }
 
 /// The Endpoint a key with no stored ID makes: one named by the key, which
@@ -541,6 +558,16 @@ async fn issue<T: ControlPlaneTransport>(
             let registered_here = std::sync::atomic::AtomicBool::new(false);
             let registered_id = registered
                 .get_or_try_init(|| async {
+                    // **A key rotated to is an Endpoint already registered.**
+                    // Registering would send that key as a new Endpoint's
+                    // (Identity derives the ID from it), which is not this
+                    // one -- and an ML-DSA registration besides.
+                    if !cfg.endpoint.is_first_key() {
+                        tracing::info!(
+                            "this Endpoint's key was rotated to, so it is registered; issuing"
+                        );
+                        return Ok(cfg.endpoint.endpoint_id().to_owned());
+                    }
                     let challenge = client.register_challenge(&auth0, &cfg.endpoint).await;
                     let registered = match challenge {
                         Ok(challenge) => {
@@ -1800,6 +1827,54 @@ mod tests {
         assert!(text.contains("not a full Endpoint ID"), "{text}");
 
         cleanup(&path);
+    }
+
+    /// Identity, played: every path asked, and a token for any of them.
+    struct Asked(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl ControlPlaneTransport for Asked {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            _headers: &[(String, String)],
+            _body: Vec<u8>,
+        ) -> anyhow::Result<isekai_p2p_core::proxy::HttpResponse> {
+            self.0.lock().unwrap().push(format!("{method} {path}"));
+            Ok(isekai_p2p_core::proxy::HttpResponse {
+                status: 200,
+                body: br#"{"endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,
+                    "endpoint_id":"ep:x"}"#
+                    .to_vec(),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// **A key rotated to is not registered again**, `register` or not:
+    /// Identity would take it as a new Endpoint's first key. The token is
+    /// issued straight away, under the stored name.
+    #[tokio::test]
+    async fn a_rotated_key_is_not_registered_again() {
+        let origin = EndpointIdentity::generate();
+        let rotated = EndpointIdentity::new(origin.endpoint_id(), MlDsaKey::generate()).unwrap();
+        let cfg = P2pConfig {
+            narrowing: Default::default(),
+            identity_url: "https://identity.invalid".into(),
+            identity_http3: false,
+            proxy_url: "https://proxy.invalid".into(),
+            credential: Credential::auth0("auth0", None, true),
+            protocol: "p".into(),
+            device_name: None,
+            token_ttl: None,
+            endpoint: rotated,
+        };
+        let asked = std::sync::Arc::default();
+        let client = IdentityClient::new(Asked(std::sync::Arc::clone(&asked)));
+        issue(&client, &cfg).await.unwrap();
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.iter().all(|p| !p.contains("register")), "{asked:?}");
+        assert_eq!(asked.len(), 1, "{asked:?}");
     }
 
     /// An ML-DSA key -- one rotated to -- is read with the ID beside it, and
