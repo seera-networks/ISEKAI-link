@@ -810,6 +810,14 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   新鍵を書いた後に落ちても、次の呼び出しが新鍵を見つけて終える。これで次の回転を始められる。
 - 入口: `portal-server --key-log rotate`（手順 1〜3 だけ。何も送らない）と、camera-server の
   「Rotate key」。`--key-log status` は鍵の種類と回転の段階も出す。
+- **テストベッドで確かめた（2026-12-14、main d5c3bd4、Identity `ENDPOINT_KEY_ALGS=ES256,ML-DSA-65`）**:
+  手順 4 の 3 通り（証明書あり・無し・証明書の鍵を失った）、`ES256` だけの Identity での
+  `key-algorithm-not-allowed` と待機、切り替え後の ML-DSA の PoP（Proxy・relay）、
+  `pop_accepted_until` 前後の再起動と鍵の入れ替え、2 回目の回転での `429`、
+  Enrollment Key（`ephemeral: false`）での切り替え。initiator は ML-DSA-65 の頭に固定した。
+  **見つかった不具合は #497 だけ**: `--enroll` の Endpoint は回転した後に起動できなかった
+  （登録の経路と同じく、最初の鍵でなければ enrol を飛ばして更新する、で直した）。
+  答えを失ったときの決着、`429` の後の通過、camera-server はまだ試していない。
 - **外の道具で回した Endpoint**（回転のファイルが無いのに、Proxy の頭が ML-DSA）は、まだ
   `400 attestation-invalid` で起動しない。鍵ファイルを新しい鍵にすれば起動する。
 

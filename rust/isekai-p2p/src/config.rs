@@ -684,6 +684,18 @@ async fn unattended<T: ControlPlaneTransport>(
         .get_or_try_init(|| async {
             // Taken before the attempt, so the `409` arm can tell "somebody
             // else registered this" from "our own earlier attempt did".
+            // **A key rotated to is an Endpoint already enrolled** (#497), as
+            // on the registering path. Asking for an enrolment challenge
+            // with it is refused outright (`400 invalid-request`: the ID is
+            // not the key's own), not answered `409`. Not by this run, so
+            // nothing is owed back on the way out.
+            if !cfg.endpoint.is_first_key() {
+                tracing::info!("this Endpoint's key was rotated to, so it is enrolled; renewing");
+                return Ok(crate::auth::Registered {
+                    endpoint_id: cfg.endpoint.endpoint_id().to_owned(),
+                    by_us: false,
+                });
+            }
             let attempted_before = enrollment.mark_attempt();
             match enrol(client, cfg, enrollment).await {
                 Ok(enrolled) => {
@@ -1992,7 +2004,8 @@ mod tests {
         cleanup(&path);
     }
 
-    /// Identity, played: every path asked, and a token for any of them.
+    /// Identity, played: every path asked, and for any of them an answer that
+    /// reads both as a token and as a challenge.
     struct Asked(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
 
     impl ControlPlaneTransport for Asked {
@@ -2007,7 +2020,8 @@ mod tests {
             Ok(isekai_p2p_core::proxy::HttpResponse {
                 status: 200,
                 body: br#"{"endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,
-                    "endpoint_id":"ep:x"}"#
+                    "endpoint_id":"ep:x",
+                    "challenge_id":"chl_1","challenge":"c","expires_at":"2099-01-01T00:00:00Z"}"#
                     .to_vec(),
                 ..Default::default()
             })
@@ -2021,6 +2035,30 @@ mod tests {
     async fn a_rotated_key_is_not_registered_again() {
         let origin = EndpointIdentity::generate();
         let rotated = EndpointIdentity::new(origin.endpoint_id(), MlDsaKey::generate()).unwrap();
+        // **Nor enrolled again** (#497): Identity refuses the enrolment
+        // challenge for a key that does not derive to the ID with `400`, not
+        // the `409` an enrolled Endpoint gets, and every start failed. It
+        // renews, and owes no slot back.
+        let enrollment = Enrollment::new("ek_test");
+        let cfg = P2pConfig {
+            narrowing: Default::default(),
+            identity_url: "https://identity.invalid".into(),
+            identity_http3: false,
+            proxy_url: "https://proxy.invalid".into(),
+            credential: Credential::Enrollment(enrollment.clone()),
+            protocol: "p".into(),
+            device_name: None,
+            token_ttl: None,
+            endpoint: rotated.clone(),
+        };
+        let asked = std::sync::Arc::default();
+        let client = IdentityClient::new(Asked(std::sync::Arc::clone(&asked)));
+        issue(&client, &cfg).await.unwrap();
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.iter().all(|p| !p.contains("enroll")), "{asked:?}");
+        assert!(!asked.is_empty());
+        assert!(!enrollment.registered_here());
+
         let cfg = P2pConfig {
             narrowing: Default::default(),
             identity_url: "https://identity.invalid".into(),
