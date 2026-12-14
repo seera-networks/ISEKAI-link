@@ -36,8 +36,9 @@
 //!   §8.12.5). Until it is known, nothing is sent again: a rotation that did
 //!   happen would answer a resend with a refusal that reads like one that did
 //!   not. An Endpoint that cannot read it (one authorized by an Enrollment
-//!   Key; §8.1.4 is Auth0 only) stays [`Phase::Unconfirmed`] and keeps both
-//!   keys, for its owner to settle.
+//!   Key; §8.12.5 is Auth0 only) asks the keys instead: Identity renews a
+//!   token only for the key it holds (#500). Until one of the two says, the
+//!   rotation stays [`Phase::Unconfirmed`] and keeps both keys.
 //! - **Identity refused for good** ([`RotateAnswer::Refused`]):
 //!   [`Phase::Stuck`]. The statement is out and cannot be taken back, so
 //!   initiators pin the new key while Identity still holds the old one. In
@@ -233,7 +234,7 @@ pub enum RotateAnswer {
 pub enum CurrentKey {
     /// The thumbprint of the key it holds as current.
     Thumbprint(String),
-    /// This Endpoint cannot read it: §8.1.4 takes only the owner's sign-in.
+    /// This sign-in cannot read it: §8.12.5 takes only the owner's.
     CannotLook(String),
     /// Reading failed; try again later.
     Failed(String),
@@ -254,8 +255,10 @@ pub trait RotationCarriers {
     fn rotate(&self, statement: &RawValue, new_key: &NextKey)
         -> impl Future<Output = RotateAnswer>;
 
-    /// §8.12.5: the key Identity holds as current.
-    fn current_key(&self) -> impl Future<Output = CurrentKey>;
+    /// The key Identity holds as current: its key history (§8.12.5), or,
+    /// for an Endpoint that cannot read it, which of the old key and
+    /// `new_key` it renews a token for.
+    fn current_key(&self, new_key: NextKey) -> impl Future<Output = CurrentKey>;
 }
 
 /// The rotation file.
@@ -619,7 +622,14 @@ impl KeyContinuity {
                         RotateAnswer::Lost(why) => advanced.identity = Some(why),
                     }
                 }
-                Phase::Unconfirmed => match carriers.current_key().await {
+                Phase::Unconfirmed => match carriers
+                    .current_key(
+                        file.new_key
+                            .key()
+                            .map_err(|why| self.unreadable_rotation(why))?,
+                    )
+                    .await
+                {
                     CurrentKey::Thumbprint(current) if current == new_jkt => {
                         self.set_phase(
                             endpoint_id,
@@ -647,9 +657,9 @@ impl KeyContinuity {
 
     /// **Settle a rotation whose answer was lost**, by reading the key
     /// Identity holds as current with `cfg`'s sign-in, and nothing else: no
-    /// rotation is sent. For the owner of an Endpoint whose own credential
-    /// cannot read it (an Enrollment Key; §8.12.5 is Auth0 only), which
-    /// otherwise stays [`Phase::Unconfirmed`] for good.
+    /// rotation is sent. For the owner, when the Endpoint's own starts have
+    /// not settled it: with an Enrollment Key a start can find out only by
+    /// renewing a token, which needs Identity in reach (#500).
     ///
     /// `Ok(None)` when there is no rotation; a rotation in any other phase is
     /// returned as it is.
@@ -673,7 +683,10 @@ impl KeyContinuity {
             }
             None => return Ok(None),
         }
-        let current = crate::config::current_endpoint_key(cfg).await;
+        let Some(new) = self.rotated_key(id)? else {
+            return Ok(None);
+        };
+        let current = crate::config::current_endpoint_key(cfg, new).await;
         self.settle_with(id, current, OffsetDateTime::now_utc())
             .map(Some)
     }

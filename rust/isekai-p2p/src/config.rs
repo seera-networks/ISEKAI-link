@@ -18,6 +18,7 @@ use isekai_p2p_core::identity::{
 };
 use isekai_p2p_core::outcome::{Missing, Outcome, Reading};
 use isekai_p2p_core::proxy::{ControlPlaneTransport, ProxyClient};
+use isekai_p2p_core::seal::NextKey;
 use isekai_p2p_core::transport::MasqueH3Transport;
 
 use crate::auth::{Credential, Enrollment};
@@ -1085,18 +1086,33 @@ fn rotation_refusal(error: &IdentityError, sent: bool) -> RotateAnswer {
     }
 }
 
-/// §8.12.5: the key Identity holds as this Endpoint's current one, for a
-/// rotation whose answer was lost.
+/// The key Identity holds as this Endpoint's current one, for a rotation to
+/// `new` whose answer was lost.
 ///
-/// **Only the owner's sign-in may read it**, so an Endpoint authorized by an
-/// Enrollment Key cannot ([`CurrentKey::CannotLook`]).
-pub(crate) async fn current_endpoint_key(cfg: &P2pConfig) -> CurrentKey {
-    let Credential::Auth0 { token, source, .. } = &cfg.credential else {
-        return CurrentKey::CannotLook(
-            "Identity shows an Endpoint's keys only to its owner's sign-in (§8.12.5), and this \
-             Endpoint signs in with an Enrollment Key"
-                .to_owned(),
-        );
+/// - **The owner's sign-in reads it** (§8.12.5).
+/// - **An Enrollment Key cannot** -- §8.12.5 is Auth0 only -- **so the keys
+///   are asked instead** ([`key_that_renews`]): Identity renews a token only
+///   for PoP by the key it holds as current (#500).
+pub(crate) async fn current_endpoint_key(cfg: &P2pConfig, new: NextKey) -> CurrentKey {
+    let (token, source) = match &cfg.credential {
+        Credential::Auth0 { token, source, .. } => (token, source),
+        Credential::Enrollment(enrollment) => {
+            return if cfg.identity_http3 {
+                match MasqueH3Transport::connect(&cfg.identity_url) {
+                    Ok(transport) => {
+                        key_that_renews(&IdentityClient::new(transport), cfg, enrollment, new).await
+                    }
+                    Err(e) => CurrentKey::Failed(format!("{e:#}")),
+                }
+            } else {
+                match HttpsTransport::connect(&cfg.identity_url) {
+                    Ok(transport) => {
+                        key_that_renews(&IdentityClient::new(transport), cfg, enrollment, new).await
+                    }
+                    Err(e) => CurrentKey::Failed(format!("{e:#}")),
+                }
+            };
+        }
     };
     let auth0 = match source {
         Some(source) => match source.auth0_token().await {
@@ -1132,6 +1148,49 @@ pub(crate) async fn current_endpoint_key(cfg: &P2pConfig) -> CurrentKey {
         },
         Err(e) if matches!(e.status(), Some(401 | 403)) => CurrentKey::CannotLook(e.to_string()),
         Err(e) => CurrentKey::Failed(e.to_string()),
+    }
+}
+
+/// **Which of the two keys Identity renews a token for**: the one it holds as
+/// current, for an Endpoint that cannot read its key history (#500).
+///
+/// A renewal (§8.2.2 / §8.2.3, as [`refresh`] does it) takes PoP by the
+/// current key and no other -- `pop_accepted_until` covers the tokens already
+/// bound to a retired key, not new ones -- so a renewal **by `new`** that goes
+/// through is Identity saying it switched, and one **by the loaded key**
+/// (`cfg.endpoint`, the old key while the rotation is unconfirmed) that goes
+/// through is Identity saying it did not. `new` first: a lost answer usually
+/// means the rotation went through and its reply did not.
+///
+/// Neither, and nothing is known: [`CurrentKey::Failed`], to be tried again.
+/// The refusals are not read for their reason. Identity answers
+/// `pop-signature-invalid` for a key it does not hold and for much else, and
+/// only a yes says which key it holds.
+///
+/// The tokens are dropped. The start that asked issues its own, with the keys
+/// the answer leaves in use.
+async fn key_that_renews<T: ControlPlaneTransport>(
+    client: &IdentityClient<T>,
+    cfg: &P2pConfig,
+    enrollment: &Enrollment,
+    new: NextKey,
+) -> CurrentKey {
+    let mut by_new = cfg.clone();
+    by_new.endpoint =
+        match EndpointIdentity::new(cfg.endpoint.endpoint_id(), EndpointSigningKey::from(new)) {
+            Ok(endpoint) => endpoint,
+            Err(e) => return CurrentKey::Failed(format!("the key rotated to: {e}")),
+        };
+    let new_refused = match refresh(client, &by_new, enrollment).await {
+        Ok(_) => return CurrentKey::Thumbprint(by_new.endpoint.jkt()),
+        Err(e) => e,
+    };
+    match refresh(client, cfg, enrollment).await {
+        Ok(_) => CurrentKey::Thumbprint(cfg.endpoint.jkt()),
+        Err(old_refused) => CurrentKey::Failed(format!(
+            "Identity renewed a token for neither key, so which one it holds is not known yet: \
+             the new key: {new_refused}; the old key: {old_refused}"
+        )),
     }
 }
 
@@ -2236,6 +2295,108 @@ mod tests {
             assert!(
                 asked[0].ends_with("/keys/rotate/challenge"),
                 "{case}: {asked:?}"
+            );
+        }
+    }
+
+    /// Identity, played as holding one key: it renews a token only for PoP by
+    /// that key -- the ML-DSA one (`holds_new`), the EC one, or neither
+    /// (`None`). Told apart by the signature's size: ML-DSA-65's is 3,309
+    /// bytes, ES256's 64.
+    struct Holds {
+        holds_new: Option<bool>,
+        asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl ControlPlaneTransport for Holds {
+        async fn send(
+            &self,
+            method: &str,
+            path: &str,
+            _headers: &[(String, String)],
+            body: Vec<u8>,
+        ) -> anyhow::Result<isekai_p2p_core::proxy::HttpResponse> {
+            let (status, body) = if path.ends_with("/challenge") {
+                (200, CHALLENGE.to_owned())
+            } else {
+                let sent: serde_json::Value = serde_json::from_slice(&body)?;
+                let by_new = sent["signature"].as_str().unwrap().len() > 1000;
+                self.asked.lock().unwrap().push(format!(
+                    "{method} {path} by {}",
+                    if by_new { "new" } else { "old" }
+                ));
+                if self.holds_new == Some(by_new) {
+                    (
+                        200,
+                        r#"{"endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,
+                            "endpoint_id":"ep:x"}"#
+                            .to_owned(),
+                    )
+                } else {
+                    answer(401, "pop-signature-invalid")?
+                }
+            };
+            Ok(isekai_p2p_core::proxy::HttpResponse {
+                status,
+                body: body.into_bytes(),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// **An Endpoint that cannot read its key history asks the keys** (#500):
+    /// a lost answer from Identity left an `--enroll` server signing with the
+    /// key Identity had retired, and every start ended at `401`. Which key
+    /// Identity renews a token for is which key it holds -- the new one asked
+    /// first, since a lost answer is usually a rotation that went through.
+    #[tokio::test]
+    async fn an_enrolled_endpoint_finds_its_current_key_by_renewing() {
+        let origin = EndpointIdentity::generate();
+        let cfg = P2pConfig {
+            narrowing: Default::default(),
+            identity_url: "https://identity.invalid".into(),
+            identity_http3: false,
+            proxy_url: "https://proxy.invalid".into(),
+            credential: Credential::Enrollment(Enrollment::new("ek_test")),
+            protocol: "p".into(),
+            device_name: None,
+            token_ttl: None,
+            endpoint: origin.clone(),
+        };
+        let Credential::Enrollment(enrollment) = &cfg.credential else {
+            unreachable!()
+        };
+        for (holds_new, expected, renewals) in [
+            (Some(true), "new", vec!["new"]),
+            (Some(false), "old", vec!["new", "old"]),
+            (None, "neither", vec!["new", "old"]),
+        ] {
+            let new = MlDsaKey::generate();
+            let new_jkt = new.jkt();
+            let asked = std::sync::Arc::default();
+            let client = IdentityClient::new(Holds {
+                holds_new,
+                asked: std::sync::Arc::clone(&asked),
+            });
+            let current = key_that_renews(&client, &cfg, enrollment, NextKey::MlDsa65(new)).await;
+            let read = match &current {
+                CurrentKey::Thumbprint(jkt) if *jkt == new_jkt => "new",
+                CurrentKey::Thumbprint(jkt) if *jkt == origin.jkt() => "old",
+                CurrentKey::Failed(_) => "neither",
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(read, expected, "{holds_new:?}: {current:?}");
+            let asked = asked.lock().unwrap();
+            let by: Vec<&str> = asked
+                .iter()
+                .map(|a| a.rsplit(' ').next().unwrap())
+                .collect();
+            assert_eq!(by, renewals, "{asked:?}");
+            assert!(
+                asked
+                    .iter()
+                    .all(|a| a.contains("/v1/tokens/endpoint/refresh by")),
+                "{asked:?}"
             );
         }
     }

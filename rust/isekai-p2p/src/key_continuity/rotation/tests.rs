@@ -132,7 +132,7 @@ impl RotationCarriers for Played {
             .expect("Identity was asked more often than the test expected")
     }
 
-    async fn current_key(&self) -> CurrentKey {
+    async fn current_key(&self, _new_key: NextKey) -> CurrentKey {
         self.history_says
             .lock()
             .unwrap()

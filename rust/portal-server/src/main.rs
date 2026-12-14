@@ -2119,9 +2119,10 @@ async fn key_log(
                 );
             }
             let cfg = config(args, tokens).await?;
-            // A rotation whose answer was lost, on an Endpoint that cannot
-            // read the key history itself (an Enrollment Key): settled here
-            // by the owner's sign-in, from the history alone.
+            // A rotation whose answer was lost and that no start has settled
+            // yet: settled here from the key history (the owner's sign-in),
+            // or by which key Identity renews a token for (an Enrollment
+            // Key). No rotation is sent.
             if let Some(settled) = kept.settle_unconfirmed(&cfg).await? {
                 println!("key {}", settled.rotation);
                 if let Some(said) = settled.identity {

@@ -478,8 +478,9 @@ CLI のパスワードは TTY からだけ読む（`rpassword`）。環境変数
 
 P4c-2 は 2 つに分けた（2026-12-12 決定）。`<key>` ファイルの入れ替えと旧鍵の削除、
 CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず、入口を作っても必ず失敗する）。
-無人の Endpoint が応答を取り逃したときは、`key_history` を読めない（§8.1.4 は Auth0 だけ）
-ので「確認待ち」の状態で両方の鍵を保ち、owner の操作を待つ。
+無人の Endpoint が応答を取り逃したときは、`key_history` を読めない（§8.12.5 は Auth0 だけ）
+ので「確認待ち」の状態で両方の鍵を保ち、owner の操作を待つ（P6b の後、#500 で、どちらの鍵で
+トークンを更新できるかで確かめるように変えた）。
 
 **P4c-2a で入れたもの**（`isekai-p2p-core`）:
 
@@ -525,8 +526,8 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
     1 度だけ。**頼む前に状態を `Unconfirmed` と書く** — 要求の途中や、Identity が切り替えてから
     記録するまでの間にプロセスが終わっても、次は頼み直さずに `key_history` で確かめる。
   - 応答の取り逃し（`RotateAnswer::Lost`）は、**送り直さず** `current_key`（§8.12.5）で確かめる。
-    新しい鍵なら `Rotated`、古い鍵なら `Published` に戻して次の呼び出しで頼み直す。読めなければ
-    `Unconfirmed` のまま両方の鍵を保つ（無人の Endpoint）。
+    新しい鍵なら `Rotated`、古い鍵なら `Published` に戻して次の呼び出しで頼み直す。分からなければ
+    `Unconfirmed` のまま両方の鍵を保つ。
   - `discard_old_after` は応答の `pop_accepted_until`（受け取った時点で RFC 3339 として読み、
     読めなければ今から `OLD_KEY_GRACE`）。`key_history` で確かめたときは今から
     `OLD_KEY_GRACE`（1 時間。トークンの寿命は最長 900 秒）。
@@ -799,10 +800,10 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
     （レビューで追加）。`4xx` だけが「切り替わっていない」。
   - 証明書を出さない Proxy（`certificate_parameters` が無い）には、attestation 無しで渡す
     （同）。渡さないと `Signed` のまま進まず、次の回転も始められない。
-  - §8.12.5 は Auth0 だけ。Enrollment Key の Endpoint は `CannotLook` で、答えを失うと
-    `Unconfirmed` のまま進まない。**所有者が `--enroll` 無しでサインインして
-    `portal-server --key-log send` すると、鍵の履歴だけを読んで決着させる**
-    （`settle_unconfirmed`。回転は送らない。同）。
+  - §8.12.5 は Auth0 だけ。Enrollment Key の Endpoint は答えを失うと `Unconfirmed` のまま
+    進まなかった。**所有者が `--enroll` 無しでサインインして `portal-server --key-log send`
+    すると、鍵の履歴だけを読んで決着させる**（`settle_unconfirmed`。回転は送らない。同）。
+    その間の起動は旧鍵で更新して `401` で止まった（#500。下の「#500 で直したもの」）。
   - **回転の答えのトークンは捨てる**。起動はいつも `cfg.narrowing` で自分のトークンを取る。
 - **鍵の入れ替え**（`put_rotated_key_in_place`）: `discard_old_after` を過ぎてから、ID ファイルを
   先に（無ければ書く。別の ID なら拒む）、次に新しい鍵を鍵ファイルへ原子的に書き（旧鍵は
@@ -816,8 +817,21 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   `pop_accepted_until` 前後の再起動と鍵の入れ替え、2 回目の回転での `429`、
   Enrollment Key（`ephemeral: false`）での切り替え。initiator は ML-DSA-65 の頭に固定した。
   **見つかった不具合は #497 だけ**: `--enroll` の Endpoint は回転した後に起動できなかった
-  （登録の経路と同じく、最初の鍵でなければ enrol を飛ばして更新する、で直した）。
-  答えを失ったときの決着、`429` の後の通過、camera-server はまだ試していない。
+  （登録の経路と同じく、最初の鍵でなければ enrol を飛ばして更新する、で直した。#498）。
+- **テストベッドで確かめた（2026-12-14、main 72230f3）**: #498 の後、`--enroll` の Endpoint は
+  回転の後の起動・鍵の入れ替えの後とも `ready`。`429` で断られた回転は 1 時間後に通った。
+  Identity の答えを途中で落とす中継で、Auth0 の Endpoint は同じ起動で鍵の履歴を読んで決着した。
+  **`--enroll` の Endpoint は、Identity が切り替えたのに旧鍵で更新して `401
+  pop-signature-invalid` で起動しなかった**（#500）。所有者の `--key-log send` の後は起動した。
+  camera-server はまだ試していない。
+- **#500 で直したもの**: Enrollment Key の Endpoint は、鍵の履歴の代わりに**どちらの鍵で
+  トークンを更新できるか**で確かめる（`config::key_that_renews`）。更新（§8.2.2 / §8.2.3）は
+  Identity が今の鍵とするものの PoP しか受けない（`pop_accepted_until` は旧鍵に結びついた
+  発行済みトークンの話で、新しい更新ではない）ので、新しい鍵で通れば切り替わった、旧鍵で
+  通れば切り替わっていない。新しい鍵を先に試す（答えを失うのはたいてい、通った回転の返事を
+  失ったとき）。どちらも通らなければ分からないまま（`Failed`）で、次の起動で試す。拒否の
+  理由は読まない（`pop-signature-invalid` は持っていない鍵以外にも返る）。
+  `RotationCarriers::current_key` は新しい鍵を受け取る。
 - **外の道具で回した Endpoint**（回転のファイルが無いのに、Proxy の頭が ML-DSA）は、まだ
   `400 attestation-invalid` で起動しない。鍵ファイルを新しい鍵にすれば起動する。
 

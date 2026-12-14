@@ -117,8 +117,8 @@ impl RotationCarriers for LiveCarriers<'_> {
         crate::config::rotate_endpoint_key(self.cfg, new_key, statement).await
     }
 
-    async fn current_key(&self) -> CurrentKey {
-        crate::config::current_endpoint_key(self.cfg).await
+    async fn current_key(&self, new_key: NextKey) -> CurrentKey {
+        crate::config::current_endpoint_key(self.cfg, new_key).await
     }
 }
 

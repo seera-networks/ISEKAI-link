@@ -449,11 +449,14 @@ that does not yet refuses with `key-algorithm-not-allowed`, and the rotation
 waits after step 1, asked again at every start: clients already pin the new
 key, and the server keeps signing in with the old one.
 
-If Identity's answer to step 2 is lost, the next start reads the key Identity
-holds to find out whether it switched, and asks again only if it did not. **A
-server run with `--enroll` cannot read it** -- Identity shows an Endpoint's keys
-only to its owner's sign-in -- so its rotation waits, saying *"its answer was
-lost"*. Settle it as the owner, signed in and without `--enroll`:
+If Identity's answer to step 2 is lost, the same start finds out whether it
+switched, and asks again only if it did not. Signed in as the owner, it reads
+the key Identity holds. **A server run with `--enroll` cannot read it** --
+Identity shows an Endpoint's keys only to its owner's sign-in -- so it renews a
+token with each key in turn, the new one first: Identity renews only for the key
+it holds. If neither renews (Identity is out of reach, say), the rotation waits,
+saying *"its answer was lost"*, and the next start asks again. The owner can also
+settle it, signed in and without `--enroll`:
 
 ```sh
 portal-server --key-log send --key <the server's key>
