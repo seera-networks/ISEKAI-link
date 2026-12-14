@@ -869,7 +869,13 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   パスワード読み取りを取り込まないように）。今は initiator の
   鍵を検査する者がいないが、履歴が守るのは seq 1 を出した時点から後だけなので、target が
   initiator をピン留めし始める前に出しておく必要がある。
-- camera-client（GUI）とモバイルは後（P8）。
+- camera-client（GUI）: 鍵の履歴の画面を camera-ui（`key_log::KeyLogPanel`）へ移し、
+  camera-server と共有した。画面は押されたもの（`Action`）を返すだけで、設定はアプリが渡す
+  （発行と再送だけが要る）。camera-client の「次の起動」は接続: 接続の前に
+  `carry_rotation_on(cfg, key, None)`、鍵が替わったら開いたままの制御プレーンを捨てて開き直し、
+  接続できたら横で履歴を渡す（未発行ならログに 1 行）。履歴の画面は *Connect* の下の
+  折りたたみ。
+- モバイルは後（P8）。
 - **テストベッドで確かめた（2026-12-14、main c57bc6f）**:
   - portal-client（C1、回転済みの Auth0 target R12 へ接続）: `--key-log init`（登録前は
     渡せず保存、登録後の `send` で両方が seq 1 を受け取った）→ 接続 → `rotate` → 次の接続で

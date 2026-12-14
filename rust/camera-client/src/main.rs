@@ -105,6 +105,13 @@ async fn control_plane<'a>(
     Ok(&slot.as_ref().expect("just filled").directory)
 }
 
+/// What the key history's panel says about this app.
+const KEY_LOG_PROGRAM: camera_ui::key_log::Program = camera_ui::key_log::Program {
+    after_rotate: "The next connect hands it to the proxy and then Identity, and a connect \
+                   after the old key's tokens have run out puts the new key in place.",
+    issue_where: "Issue it under \"Key history\" in the window",
+};
+
 /// How long a disconnect waits for the connection task to report itself closed
 /// before killing it.
 const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(4);
@@ -187,6 +194,10 @@ struct MyApp {
     /// The privacy policy, until it has been agreed to. Nothing else in the
     /// window is reachable while it has not been.
     consent: camera_ui::ConsentGate,
+    /// This Endpoint's own key history: where it stands, and what can be done
+    /// with it. Read once the policy has been agreed to.
+    key_log: camera_ui::key_log::KeyLogPanel,
+    key_log_read: bool,
     /// The daily cross-check of the cameras' key histories with Identity
     /// (`isekai_p2p::cross_check::keep_checking`). Started once the policy
     /// has been agreed to, and aborted when the app is dropped.
@@ -230,6 +241,11 @@ impl MyApp {
             path_rx: None,
             migrate_tx: None,
             consent: camera_ui::ConsentGate::new("camera-client", japanese),
+            key_log: camera_ui::key_log::KeyLogPanel::new(
+                KEY_LOG_PROGRAM,
+                "camera-client-next-key.json",
+            ),
+            key_log_read: false,
             cross_checking: None,
         }
         .with_stored_auth0()
@@ -310,8 +326,27 @@ impl MyApp {
         // listener: a listener is whichever one the camera started most
         // recently, but the Endpoint is what pairing recorded.
         let expected_endpoint = self.expected_endpoint.clone();
+        let key_path = self.key_path.clone();
+        let key_log = self.key_log.refresher();
 
         let handle = tokio::spawn(async move {
+            // **A key rotation goes on here**, before the connect uses the
+            // key: a connect is this viewer's "next start" ("Rotate key"
+            // starts one). Never fatal. No certificate key: a viewer holds
+            // no certificate, so its history goes to the proxy without an
+            // attestation.
+            let before = cfg.endpoint.jkt();
+            let cfg = camera_core::key_continuity::carry_rotation_on(
+                cfg,
+                std::path::Path::new(&key_path),
+                None,
+            )
+            .await;
+            // The control plane held open was opened with the key this
+            // replaced: opened again with the one now in use.
+            if cfg.endpoint.jkt() != before {
+                *plane.lock().await = None;
+            }
             // The relay leg goes on a shared, unconnected socket so a direct
             // path can be opened from its binding, and on the app's
             // registration so the video connection can share it.
@@ -438,6 +473,9 @@ impl MyApp {
                     session.connection_id()
                 );
             }
+            // Where this viewer's key history stands, and handing it over:
+            // beside the connection, never in its way.
+            tokio::spawn(key_log.run(key_path, Some(cfg.clone())));
 
             // Receiving establishes once the server binds the relay for this
             // connection id. `receive_frames` retries the video handshake across
@@ -906,6 +944,23 @@ impl MyApp {
             });
     }
 
+    /// This Endpoint's own key history. Read from the files beside the key
+    /// the first time it is drawn; a connect hands it over and reads it
+    /// again.
+    fn key_log_ui(&mut self, ui: &mut egui::Ui) {
+        if !self.key_log_read {
+            self.key_log_read = true;
+            self.key_log.refresh(&self.key_path, None);
+        }
+        if let Some(action) = self.key_log.ui(ui) {
+            // Issuing hands the history over with it, and sending again
+            // needs it. Only offered for a key that is there, so this loads
+            // rather than generates.
+            let cfg = self.p2p_config().ok();
+            self.key_log.act(action, &self.key_path, cfg);
+        }
+    }
+
     /// Which path the traffic is on, and what it could move to.
     fn path_status_ui(&self, ui: &mut egui::Ui) {
         let show = |ui: &mut egui::Ui,
@@ -1083,6 +1138,10 @@ impl eframe::App for MyApp {
                     if self.connected {
                         self.path_status_ui(ui);
                     }
+
+                    egui::CollapsingHeader::new("Key history")
+                        .default_open(false)
+                        .show(ui, |ui| self.key_log_ui(ui));
 
                     ui.separator();
 

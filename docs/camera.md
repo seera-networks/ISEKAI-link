@@ -304,6 +304,7 @@ Written next to wherever the app was started, and `0600`.
 | `camera-server-endpoint.pem.rotation.json` | A key rotation under way. **Holds the key moved to in plaintext**: keep it with the key. Gone once the rotation is done. |
 | `camera-client-endpoint.pem` | The viewer's Endpoint key. |
 | `camera-client-endpoint.pem.id` | The viewer's Endpoint ID. |
+| `camera-client-endpoint.pem.key-log.json`, `.next-key.json`, `.rotation.json` | The viewer's own key history, sealed next key and key rotation, as the camera's above. |
 | `camera-client-auth0.json` | The viewer's saved sign-in. |
 
 `.gitignore` ignores `*.pem`, `*.pem.id` and the two key-history files, so none
@@ -335,6 +336,16 @@ again at the next open, and the window says where the rotation stands. It needs
 an Identity that takes ML-DSA-65 keys; until it does, the rotation waits with
 the proxy already serving the new key, and the camera signing in with the old
 one.
+
+**The viewer's key has a history too**, under *Key history* below the
+*Connect* button, with the same buttons. Nothing checks a viewer's key against
+it yet -- cameras do not pin the viewers that connect -- but issue it anyway:
+only what is signed from seq 1 on protects the key, so a camera that starts
+pinning viewers later can trust a history issued before then. For the viewer,
+**a connect is the next open**: it carries a rotation on before connecting, and
+hands the history over beside the connection. So after *Rotate key*, connect
+once, and once more after a quarter of an hour. The viewer holds no
+certificate, so its history goes to the proxy without a statement about one.
 
 The viewer also keeps `camera-peers.json` in the per-user configuration directory, beside
 the privacy consent: the cameras it paired with, how far each camera's key has
