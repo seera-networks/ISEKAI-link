@@ -685,8 +685,14 @@ impl MyApp {
                         // The camera's key history from Identity, straight
                         // away: pairing has just started its record over. Not
                         // fatal; the connect learns it from the proxy, and
-                        // the daily check asks again.
-                        camera_core::paired::cross_check(&cfg, &grant.owner_endpoint).await;
+                        // the daily check asks again. **A task of its own**,
+                        // so that the pairing's status and the control plane
+                        // (held here) do not wait on Identity.
+                        let cfg = cfg.clone();
+                        let endpoint = grant.owner_endpoint.clone();
+                        tokio::spawn(async move {
+                            camera_core::paired::cross_check(&cfg, &endpoint).await;
+                        });
                     }
                     // Read the list back straight away rather than making the
                     // operator work out that a refresh is now needed — and it

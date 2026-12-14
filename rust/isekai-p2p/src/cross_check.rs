@@ -44,6 +44,12 @@ use crate::peer_store::PeerStore;
 /// How often a peer's key history is cross-checked: once a day.
 pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// How long Identity has to answer one peer's key history. The HTTPS
+/// transport has no timeout of its own, and a server that accepts a
+/// connection and never answers would otherwise hold up whatever waits on
+/// the check: a pairing that goes on to connect, or the daily round.
+pub const ASK_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// How long after it starts [`keep_checking`] first looks: a random point in
 /// this range, so that devices started together do not ask Identity together,
 /// and a process that only runs for a moment asks nothing.
@@ -132,7 +138,8 @@ impl std::fmt::Display for CrossCheck {
 /// Cross-check `peer`'s key history with Identity's, keep what that settles,
 /// and record when it was done.
 ///
-/// `Err` is a failure to ask, or to read or write `store`; nothing is
+/// `Err` is a failure to ask (including no answer within [`ASK_TIMEOUT`]), or
+/// to read or write `store`; nothing is
 /// recorded then, so the peer stays due ([`PeerStore::due_for_identity_check`]).
 pub async fn check_with_identity<T: ControlPlaneTransport>(
     store: &PeerStore,
@@ -140,7 +147,14 @@ pub async fn check_with_identity<T: ControlPlaneTransport>(
     peer: &str,
     now: OffsetDateTime,
 ) -> anyhow::Result<CrossCheck> {
-    let statements = identity.key_log(peer).await?;
+    let statements = tokio::time::timeout(ASK_TIMEOUT, identity.key_log(peer))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "Identity did not answer within {}s about {peer}'s key history",
+                ASK_TIMEOUT.as_secs()
+            )
+        })??;
     let kept = store.key_history(peer)?;
     let from = kept.head().seq;
     let reaches = statements.iter().map(|s| s.seq).max().unwrap_or(0);

@@ -470,6 +470,71 @@ impl Drop for AbortOnDrop {
     }
 }
 
+/// Refuse whatever `--check-key-logs` would otherwise drop, by name.
+///
+/// What it does use — `--identity-url`, `--identity-http3` — and what every
+/// run applies — `--config`, `--exclude-local` — pass, as do options with a
+/// default, which cannot be told apart from not given.
+fn check_key_logs_alone(args: &Args) -> anyhow::Result<()> {
+    let given = [
+        ("--login", args.login),
+        ("--organization", args.organization.is_some()),
+        ("--device-code", args.device_code),
+        ("--auth0-token", args.auth0_token.is_some()),
+        ("--auth0-tokens", args.auth0_tokens.is_some()),
+        ("--register", args.register),
+        ("--device-name", args.device_name.is_some()),
+        ("--key", args.key.is_some()),
+        ("--agent", args.agent),
+        ("--gateway", !args.gateway.is_empty()),
+        ("--task", args.task.is_some()),
+        ("--whoami", args.whoami),
+        ("--pair", args.pair.is_some()),
+        ("--redeem", args.redeem.is_some()),
+        ("--label", args.label.is_some()),
+        ("--peer", args.peer.is_some()),
+        ("--listener", args.listener.is_some()),
+        ("--capability", args.capability.is_some()),
+        ("--map", !args.map.is_empty()),
+        ("--relay-only", args.relay_only),
+        ("--enroll", args.enroll),
+        ("--enrollment-key-file", args.enrollment_key_file.is_some()),
+        (
+            "--provisioning-key-file (or its environment variable)",
+            args.provisioning_key_file.is_some()
+                || std::env::var_os(portal_core::ci::PROVISIONING_KEY_VAR).is_some(),
+        ),
+        ("--oidc-token-file", !args.oidc_token_file.is_empty()),
+        ("--issue-enrollment-key", args.issue_enrollment_key),
+        ("--enrollment-keys", args.enrollment_keys),
+        (
+            "--enrollment-key-enrollments",
+            args.enrollment_key_enrollments.is_some(),
+        ),
+        (
+            "--revoke-enrollment-key",
+            args.revoke_enrollment_key.is_some(),
+        ),
+        ("--endpoints", args.endpoints),
+        ("--endpoint-status", args.endpoint_status.is_some()),
+        ("--revoke-endpoint", args.revoke_endpoint.is_some()),
+        ("--reason", args.reason.is_some()),
+        ("--note", args.note.is_some()),
+        ("--relays", args.relays),
+    ];
+    let named: Vec<&str> = given
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| *name)
+        .collect();
+    anyhow::ensure!(
+        named.is_empty(),
+        "--check-key-logs only asks Identity and prints; drop {}",
+        named.join(", ")
+    );
+    Ok(())
+}
+
 /// `--check-key-logs`: cross-check every server this device paired with or
 /// pinned, however recently it was checked, and say what each answer was.
 ///
@@ -626,6 +691,13 @@ async fn run(
     // **Before the key**, which signing in does not need — and a corrupt
     // `portal-client.pem` should not block the one command that has nothing to
     // do with it. `portal-server` orders these the same way.
+    // **Before signing in, and before the key**: Identity answers this with
+    // no credentials at all, and the proxy is not asked. Every other action
+    // is refused by name rather than quietly dropped, `--login` included.
+    if args.check_key_logs {
+        check_key_logs_alone(&args)?;
+        return check_key_logs(&args).await;
+    }
     if args.login {
         return portal_core::login::sign_in(
             &tokens,
@@ -633,33 +705,6 @@ async fn run(
             args.device_code,
         )
         .await;
-    }
-    // **Before the key, and before signing in**: Identity answers this with
-    // no credentials at all, and the proxy is not asked. Everything else is
-    // refused rather than quietly dropped, as for `--relays`.
-    if args.check_key_logs {
-        let provisioning_named = args.provisioning_key_file.is_some()
-            || std::env::var_os(portal_core::ci::PROVISIONING_KEY_VAR).is_some();
-        anyhow::ensure!(
-            args.map.is_empty()
-                && args.pair.is_none()
-                && args.redeem.is_none()
-                && args.peer.is_none()
-                && args.capability.is_none()
-                && !provisioning_named
-                && !args.relays
-                && !args.agent
-                && !args.whoami
-                && !args.enroll
-                && !(args.endpoints
-                    || args.revoke_endpoint.is_some()
-                    || args.issue_enrollment_key
-                    || args.enrollment_keys
-                    || args.enrollment_key_enrollments.is_some()
-                    || args.revoke_enrollment_key.is_some()),
-            "--check-key-logs only asks Identity and prints; drop the rest of the run",
-        );
-        return check_key_logs(&args).await;
     }
 
     // **Before the key**, because none of these need an Endpoint of this
@@ -2479,5 +2524,41 @@ mod tests {
         assert!(pairing_input(&uri, Some(&other)).is_err());
         // Cut short would be dropped from the URI, so it is refused.
         assert!(pairing_input("K7QM-3XPD", Some("ep:0123")).is_err());
+    }
+
+    /// `--check-key-logs` runs alone: what it does not use is refused by
+    /// name, `--login` included, and what it does use passes.
+    #[test]
+    fn check_key_logs_refuses_what_it_would_drop() {
+        let parse = |rest: &[&str]| -> Args {
+            argh::FromArgs::from_args(&["portal-client"], rest).expect("parses")
+        };
+        assert!(check_key_logs_alone(&parse(&["--check-key-logs"])).is_ok());
+        assert!(check_key_logs_alone(&parse(&[
+            "--check-key-logs",
+            "--identity-url",
+            "https://identity.example:9443",
+            "--identity-http3",
+        ]))
+        .is_ok());
+        for extra in [
+            &["--login"][..],
+            &["--endpoint-status", "revoked"],
+            &["--reason", "device_lost"],
+            &["--note", "n"],
+            &["--listener", "pl_x"],
+            &["--gateway", "g"],
+            &["--task", "t"],
+            &["--register"],
+            &["--map", "5432:db"],
+            &["--key", "k.pem"],
+        ] {
+            let mut given = vec!["--check-key-logs"];
+            given.extend_from_slice(extra);
+            let e = check_key_logs_alone(&parse(&given))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(extra[0]), "{extra:?}: {e}");
+        }
     }
 }
