@@ -1064,7 +1064,10 @@ fn rotation_refusal(error: &IdentityError, sent: bool) -> RotateAnswer {
         // key-rotation-too-frequent`, `409 key-rotation-conflict`, and `400
         // key-algorithm-not-allowed` from an Identity that does not take
         // ML-DSA keys yet -- and is asked again next time.
-        (Some(status), _) if status < 500 => RotateAnswer::NotRotated(said),
+        (Some(400..=499), _) => RotateAnswer::NotRotated(said),
+        // **Anything else after the rotation went out might have switched**:
+        // a `5xx`, no answer, and a `2xx` that would not decode, which the
+        // client reports as an error carrying its status.
         _ if sent => RotateAnswer::Lost(said),
         _ => RotateAnswer::NotRotated(said),
     }
@@ -2126,6 +2129,14 @@ mod tests {
             (
                 "5xx",
                 vec![Ok((200, CHALLENGE.into())), answer(502, "bad-gateway")],
+                "lost",
+            ),
+            (
+                "a yes that does not decode",
+                vec![
+                    Ok((200, CHALLENGE.into())),
+                    Ok((200, r#"{"key":{}}"#.into())),
+                ],
                 "lost",
             ),
             (

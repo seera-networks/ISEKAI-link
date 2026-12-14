@@ -795,7 +795,14 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
     別の鍵を名乗る答えは `Lost` で、鍵の履歴で確かめる。二度と通らないもの（フォーク、
     `ephemeral`、失効、`key-already-used` など）は `Refused`。`key-algorithm-not-allowed`
     （ML-DSA をまだ受けない Identity）は次の起動で聞き直す。
-  - §8.12.5 は Auth0 だけ。Enrollment Key の Endpoint は `CannotLook`。
+  - 送った後の `2xx` で中身が読めないもの（クライアントは状態付きのエラーにする）も `Lost`
+    （レビューで追加）。`4xx` だけが「切り替わっていない」。
+  - 証明書を出さない Proxy（`certificate_parameters` が無い）には、attestation 無しで渡す
+    （同）。渡さないと `Signed` のまま進まず、次の回転も始められない。
+  - §8.12.5 は Auth0 だけ。Enrollment Key の Endpoint は `CannotLook` で、答えを失うと
+    `Unconfirmed` のまま進まない。**所有者が `--enroll` 無しでサインインして
+    `portal-server --key-log send` すると、鍵の履歴だけを読んで決着させる**
+    （`settle_unconfirmed`。回転は送らない。同）。
   - **回転の答えのトークンは捨てる**。起動はいつも `cfg.narrowing` で自分のトークンを取る。
 - **鍵の入れ替え**（`put_rotated_key_in_place`）: `discard_old_after` を過ぎてから、ID ファイルを
   先に（無ければ書く。別の ID なら拒む）、次に新しい鍵を鍵ファイルへ原子的に書き（旧鍵は

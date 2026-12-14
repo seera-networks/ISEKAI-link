@@ -234,7 +234,8 @@ struct Args {
     /// `check` that the password opens the sealed next key; `export-next`
     /// to copy that sealed key to --key-log-out, for keeping off this device;
     /// `send` to hand it again to every carrier without it, including one
-    /// that refused it for good; `rotate` to move this Endpoint to the sealed
+    /// that refused it for good, and to settle a key rotation whose answer
+    /// was lost (signed in as the owner, without --enroll); `rotate` to move this Endpoint to the sealed
     /// next key (asks for its password; sends nothing -- the next start of
     /// the server hands it to the proxy, then Identity, and once the old key
     /// may go, puts the new one in its place)
@@ -2118,6 +2119,15 @@ async fn key_log(
                 );
             }
             let cfg = config(args, tokens).await?;
+            // A rotation whose answer was lost, on an Endpoint that cannot
+            // read the key history itself (an Enrollment Key): settled here
+            // by the owner's sign-in, from the history alone.
+            if let Some(settled) = kept.settle_unconfirmed(&cfg).await? {
+                println!("key {}", settled.rotation);
+                if let Some(said) = settled.identity {
+                    println!("Identity    : {said}");
+                }
+            }
             let handed = kept.hand_again(&cfg).await?;
             if handed.is_empty() {
                 println!("Both carriers hold the history already; nothing was sent.");

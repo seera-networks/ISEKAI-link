@@ -43,7 +43,8 @@ impl RotationCarriers for LiveCarriers<'_> {
     /// against the live certificate):
     ///
     /// - one for this device's certificate key: attested by the new key;
-    /// - none, or one that has expired: the history goes without an
+    /// - none, or one that has expired, or the Proxy issues no certificates
+    ///   at all: the history goes without an
     ///   attestation, which the Proxy allows when there is nothing to attest,
     ///   and the session's certificate is then issued with the new key's;
     /// - one for some other key -- this device's was lost: nothing is handed
@@ -59,24 +60,31 @@ impl RotationCarriers for LiveCarriers<'_> {
             Ok(proxy) => proxy,
             Err(e) => return Handed::Failed(format!("{e:#}")),
         };
+        // `None` from a Proxy that issues no certificates: it holds none, and
+        // takes the history without an attestation, as the hand-over at
+        // start does.
         let params = match proxy.certificate_parameters().await {
-            Ok(Some(params)) => params,
-            // A Proxy that issues no certificates takes no attestations.
-            Ok(None) => return Handed::NotYet,
+            Ok(params) => params,
             Err(e) => return Handed::Failed(e.to_string()),
         };
         let now = OffsetDateTime::now_utc();
         // A time that does not parse is taken as live: the attestation is then
         // sent, and the Proxy says if it is wrong.
-        let live = params.certificate.as_ref().filter(|held| {
-            OffsetDateTime::parse(&held.not_after, &Rfc3339).map_or(true, |until| until > now)
-        });
+        let live = params
+            .as_ref()
+            .and_then(|p| p.certificate.as_ref())
+            .filter(|held| {
+                OffsetDateTime::parse(&held.not_after, &Rfc3339).map_or(true, |until| until > now)
+            });
         let attestation = match live {
             None => None,
             Some(held) if held.spki_sha256 == self.spki_sha256 => Some(attest_with(
                 self.cfg.endpoint.endpoint_id(),
                 new_key,
-                &params.hostname,
+                &params
+                    .as_ref()
+                    .expect("a held certificate came with them")
+                    .hostname,
                 &self.spki_sha256,
                 &super::rfc3339(now + crate::endpoint_cert::ATTESTATION_LIFETIME),
             )),

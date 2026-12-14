@@ -645,6 +645,87 @@ impl KeyContinuity {
         }
     }
 
+    /// **Settle a rotation whose answer was lost**, by reading the key
+    /// Identity holds as current with `cfg`'s sign-in, and nothing else: no
+    /// rotation is sent. For the owner of an Endpoint whose own credential
+    /// cannot read it (an Enrollment Key; §8.12.5 is Auth0 only), which
+    /// otherwise stays [`Phase::Unconfirmed`] for good.
+    ///
+    /// `Ok(None)` when there is no rotation; a rotation in any other phase is
+    /// returned as it is.
+    pub async fn settle_unconfirmed(
+        &self,
+        cfg: &crate::P2pConfig,
+    ) -> Result<Option<Advanced>, ContinuityError> {
+        let id = cfg.endpoint.endpoint_id();
+        match self.rotation(id)? {
+            Some(Rotation {
+                phase: Phase::Unconfirmed,
+                ..
+            }) => {}
+            Some(rotation) => {
+                return Ok(Some(Advanced {
+                    rotation,
+                    proxy: None,
+                    identity: None,
+                    token: None,
+                }))
+            }
+            None => return Ok(None),
+        }
+        let current = crate::config::current_endpoint_key(cfg).await;
+        self.settle_with(id, current, OffsetDateTime::now_utc())
+            .map(Some)
+    }
+
+    /// [`Self::settle_unconfirmed`], once Identity has said.
+    fn settle_with(
+        &self,
+        endpoint_id: &str,
+        current: CurrentKey,
+        now: OffsetDateTime,
+    ) -> Result<Advanced, ContinuityError> {
+        let _one_at_a_time = self.hold()?;
+        let file = self
+            .rotation_file(endpoint_id)?
+            .ok_or_else(|| self.unreadable_rotation("it went away".into()))?;
+        let mut advanced = Advanced {
+            rotation: Rotation {
+                seq: file.seq,
+                phase: file.phase.clone(),
+            },
+            proxy: None,
+            identity: None,
+            token: None,
+        };
+        if file.phase != Phase::Unconfirmed {
+            return Ok(advanced);
+        }
+        let new_jkt = file
+            .new_key
+            .key()
+            .map_err(|why| self.unreadable_rotation(why))?
+            .jkt();
+        match current {
+            CurrentKey::Thumbprint(current) if current == new_jkt => {
+                self.set_phase(
+                    endpoint_id,
+                    Phase::Rotated {
+                        discard_old_after: rfc3339(now + OLD_KEY_GRACE),
+                    },
+                    &mut advanced,
+                )?;
+                self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
+            }
+            // Not switched: the next start asks again, with a new Challenge.
+            CurrentKey::Thumbprint(_) => {
+                self.set_phase(endpoint_id, Phase::Published, &mut advanced)?
+            }
+            CurrentKey::CannotLook(why) | CurrentKey::Failed(why) => advanced.identity = Some(why),
+        }
+        Ok(advanced)
+    }
+
     /// **The last step: the key rotated to becomes the key file at
     /// `key_path`**, and the rotation file goes. Only once
     /// [`Self::old_key_discardable`] says so -- before that, a session may hold

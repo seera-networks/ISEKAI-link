@@ -372,6 +372,59 @@ async fn between_the_carriers_the_new_key_attests() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// **An answer lost by an Endpoint that cannot read the key history is
+/// settled by its owner**, from the key history alone: switched becomes
+/// `Rotated`, not switched goes back to be asked again, and a reading that
+/// fails changes nothing.
+#[tokio::test]
+async fn an_unconfirmed_rotation_is_settled_by_reading_alone() {
+    for (name, current, expected) in [
+        ("settle-switched", "new", "rotated"),
+        ("settle-not", "old", "published"),
+        ("settle-unread", "unread", "unconfirmed"),
+    ] {
+        let (dir, kept, endpoint) = issued(name);
+        let id = endpoint.endpoint_id();
+        kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+        let carriers = Played::new(id)
+            .identity([RotateAnswer::Lost("reset".into())])
+            .history([CurrentKey::CannotLook("an Enrollment Key".into())]);
+        let advanced = kept
+            .advance_rotation(id, &carriers, now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(advanced.rotation.phase, Phase::Unconfirmed);
+
+        let current = match current {
+            "new" => CurrentKey::Thumbprint(kept.rotated_key(id).unwrap().unwrap().jkt()),
+            "old" => CurrentKey::Thumbprint(endpoint.jkt()),
+            _ => CurrentKey::Failed("unreachable".into()),
+        };
+        let settled = kept.settle_with(id, current, now()).unwrap();
+        let phase = kept.rotation(id).unwrap().unwrap().phase;
+        assert_eq!(settled.rotation.phase, phase);
+        match expected {
+            "rotated" => {
+                assert!(matches!(phase, Phase::Rotated { .. }), "{name}: {phase:?}");
+                // Identity holds it, as recorded.
+                assert!(matches!(
+                    kept.status(id).unwrap(),
+                    Status::Issued { waiting_for, .. } if waiting_for.is_empty()
+                ));
+            }
+            "published" => assert_eq!(phase, Phase::Published, "{name}"),
+            _ => {
+                assert_eq!(phase, Phase::Unconfirmed, "{name}");
+                assert!(settled.identity.is_some());
+            }
+        }
+        // Nothing was sent to Identity again.
+        assert_eq!(carriers.times_identity_asked(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// A rotation taken to `Rotated` (the old key may go at 10:15), with the
 /// old key in its key file and no ID file beside it yet: an Endpoint from
 /// before IDs were stored.
