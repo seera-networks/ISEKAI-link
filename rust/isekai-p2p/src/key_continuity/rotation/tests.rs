@@ -573,15 +573,28 @@ async fn a_lost_answer_that_did_not_switch() {
             RotateAnswer::Lost("timed out".into()),
             rotated("2026-12-12T10:15:00Z"),
         ])
-        .history([CurrentKey::Thumbprint(endpoint.key().jkt())]);
+        .history([
+            CurrentKey::Thumbprint(endpoint.key().jkt()),
+            CurrentKey::Thumbprint(endpoint.key().jkt()),
+        ]);
+    // **Not believed in the call that lost the answer**: the request may
+    // still be going through, and one asked again with the old key's PoP
+    // after a switch lands is refused for good.
     let advanced = kept
         .advance_rotation(id, &carriers, now())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(advanced.rotation.phase, Phase::Published);
+    assert_eq!(advanced.rotation.phase, Phase::Unconfirmed);
+    assert!(
+        advanced.identity.as_deref().unwrap().contains("next start"),
+        "{:?}",
+        advanced.identity
+    );
     assert_eq!(carriers.times_identity_asked(), 1);
+    assert_eq!(phase_on_disk(&kept, id), Phase::Unconfirmed);
 
+    // The next call reads it again, and asks again.
     let advanced = kept
         .advance_rotation(id, &carriers, now())
         .await

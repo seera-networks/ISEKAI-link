@@ -450,7 +450,8 @@ waits after step 1, asked again at every start: clients already pin the new
 key, and the server keeps signing in with the old one.
 
 If Identity's answer to step 2 is lost, the same start finds out whether it
-switched, and asks again only if it did not. Signed in as the owner, it reads
+switched. If it still holds the old key, the next start checks again and asks
+again only then: the request may still have been going through. Signed in as the owner, it reads
 the key Identity holds. **A server run with `--enroll` cannot read it** --
 Identity shows an Endpoint's keys only to its owner's sign-in -- so it renews a
 token with each key in turn, the new one first: Identity renews only for the key

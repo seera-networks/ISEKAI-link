@@ -622,34 +622,54 @@ impl KeyContinuity {
                         RotateAnswer::Lost(why) => advanced.identity = Some(why),
                     }
                 }
-                Phase::Unconfirmed => match carriers
-                    .current_key(
-                        file.new_key
-                            .key()
-                            .map_err(|why| self.unreadable_rotation(why))?,
-                    )
-                    .await
-                {
-                    CurrentKey::Thumbprint(current) if current == new_jkt => {
-                        self.set_phase(
-                            endpoint_id,
-                            Phase::Rotated {
-                                discard_old_after: rfc3339(now + OLD_KEY_GRACE),
-                            },
-                            &mut advanced,
-                        )?;
-                        self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
+                Phase::Unconfirmed => {
+                    match carriers
+                        .current_key(
+                            file.new_key
+                                .key()
+                                .map_err(|why| self.unreadable_rotation(why))?,
+                        )
+                        .await
+                    {
+                        CurrentKey::Thumbprint(current) if current == new_jkt => {
+                            self.set_phase(
+                                endpoint_id,
+                                Phase::Rotated {
+                                    discard_old_after: rfc3339(now + OLD_KEY_GRACE),
+                                },
+                                &mut advanced,
+                            )?;
+                            self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
+                        }
+                        // **Still the old key, straight after a request whose
+                        // answer this call lost, is not yet a no.** A request
+                        // that timed out may still be going through at Identity,
+                        // and one read as not switched is asked again -- with PoP
+                        // by the old key, which a switch that lands meanwhile has
+                        // retired, so it is refused for good. A later call reads
+                        // again. A yes needs no such wait: a key Identity holds as
+                        // current is not taken back.
+                        CurrentKey::Thumbprint(_) if asked_identity => {
+                            advanced.identity =
+                                Some(format!(
+                            "{}; Identity still holds the old key straight after it, which \
+                             may be the request still going through: checked again at the \
+                             next start",
+                            advanced.identity.as_deref().unwrap_or("its answer was lost")
+                        ));
+                            return Ok(Some(advanced));
+                        }
+                        // Not switched: the rotation can be asked for again, with
+                        // a new Challenge.
+                        CurrentKey::Thumbprint(_) => {
+                            self.set_phase(endpoint_id, Phase::Published, &mut advanced)?;
+                        }
+                        CurrentKey::CannotLook(why) | CurrentKey::Failed(why) => {
+                            advanced.identity = Some(why);
+                            return Ok(Some(advanced));
+                        }
                     }
-                    // Not switched: the rotation can be asked for again, with
-                    // a new Challenge -- next call, if this one already asked.
-                    CurrentKey::Thumbprint(_) => {
-                        self.set_phase(endpoint_id, Phase::Published, &mut advanced)?;
-                    }
-                    CurrentKey::CannotLook(why) | CurrentKey::Failed(why) => {
-                        advanced.identity = Some(why);
-                        return Ok(Some(advanced));
-                    }
-                },
+                }
                 Phase::Rotated { .. } | Phase::Stuck { .. } => return Ok(Some(advanced)),
             }
         }
