@@ -285,7 +285,7 @@ async fn a_failure_to_ask_leaves_the_peer_due() {
         std::slice::from_ref(&p.id)
     );
 
-    let outcomes = check_due(&store, &Identity::failing(500), now())
+    let outcomes = check_due(&store, &Identity::failing(500), now(), CHECK_EVERY)
         .await
         .unwrap();
     assert_eq!(outcomes.len(), 1);
@@ -311,15 +311,37 @@ async fn which_peers_are_due() {
     expected.sort();
     assert_eq!(due, expected);
 
-    let outcomes = check_due(&store, &Identity::answering(&p.statements), now())
-        .await
-        .unwrap();
+    let outcomes = check_due(
+        &store,
+        &Identity::answering(&p.statements),
+        now(),
+        CHECK_EVERY,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    let an_hour_on = now() + time::Duration::hours(1);
+    assert!(store
+        .due_for_identity_check(an_hour_on, CHECK_EVERY)
+        .unwrap()
+        .is_empty());
+    // **Asked for by hand** (`--check-key-logs`): every peer, however
+    // recently checked -- and still not one that is neither paired nor
+    // pinned.
+    let outcomes = check_due(
+        &store,
+        &Identity::answering(&p.statements),
+        an_hour_on,
+        Duration::ZERO,
+    )
+    .await
+    .unwrap();
     assert_eq!(outcomes.len(), 2);
     assert!(store
         .due_for_identity_check(now() + time::Duration::hours(23), CHECK_EVERY)
         .unwrap()
         .is_empty());
-    let a_day_on = now() + time::Duration::hours(24);
+    let a_day_on = an_hour_on + time::Duration::hours(24);
     assert_eq!(
         store
             .due_for_identity_check(a_day_on, CHECK_EVERY)

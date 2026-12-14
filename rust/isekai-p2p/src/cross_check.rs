@@ -12,7 +12,9 @@
 //!
 //! **Not on the connect path**, so that a connection still works without
 //! Identity, and Identity is not told when this device connects. The callers
-//! are pairing, a long-running process's timer, and an explicit request.
+//! are pairing ([`check_now`]), a long-running process's timer
+//! ([`keep_checking`]), and an explicit request ([`check_due_now`] with
+//! [`Duration::ZERO`]).
 //!
 //! What an answer leads to ([`CrossCheck`]):
 //!
@@ -28,15 +30,31 @@
 
 use std::time::Duration;
 
+use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::IdentityClient;
 use isekai_p2p_core::key_log::KeyLogError;
 use isekai_p2p_core::proxy::ControlPlaneTransport;
+use isekai_p2p_core::transport::MasqueH3Transport;
+use rand::Rng as _;
 use time::OffsetDateTime;
 
+use crate::enrollment::Identity;
 use crate::peer_store::PeerStore;
 
 /// How often a peer's key history is cross-checked: once a day.
 pub const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How long after it starts [`keep_checking`] first looks: a random point in
+/// this range, so that devices started together do not ask Identity together,
+/// and a process that only runs for a moment asks nothing.
+pub const FIRST_LOOK: (Duration, Duration) =
+    (Duration::from_secs(2 * 60), Duration::from_secs(10 * 60));
+
+/// How often [`keep_checking`] looks for peers that are due. Each peer is
+/// still asked about only once per [`CHECK_EVERY`]; looking more often than
+/// that is what retries a peer whose check failed, an hour later rather than
+/// a day.
+pub const LOOK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// What a cross-check with Identity found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +92,41 @@ pub enum CrossCheck {
         /// Why.
         why: String,
     },
+}
+
+impl std::fmt::Display for CrossCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CrossCheck::MovedOn { from, to } => write!(
+                f,
+                "Identity holds a newer key history; kept (seq {from} -> {to})"
+            ),
+            CrossCheck::Agrees { kept, identity } => write!(
+                f,
+                "agrees (kept seq {kept}, Identity's reaches seq {identity})"
+            ),
+            CrossCheck::Forked {
+                seq,
+                recorded: true,
+            } => write!(
+                f,
+                "FORKED at seq {seq}: Identity holds another signed statement for a kept \
+                 step. Connections to it are refused until it is paired again"
+            ),
+            CrossCheck::Forked {
+                seq,
+                recorded: false,
+            } => write!(
+                f,
+                "FORKED at seq {seq}: Identity holds another signed statement for a kept \
+                 step. Not recorded: never paired with on this device, or paired again \
+                 meanwhile"
+            ),
+            CrossCheck::Unusable { why } => {
+                write!(f, "Identity's copy is unusable ({why}); nothing kept")
+            }
+        }
+    }
 }
 
 /// Cross-check `peer`'s key history with Identity's, keep what that settles,
@@ -155,16 +208,19 @@ pub async fn check_with_identity<T: ControlPlaneTransport>(
     Ok(found)
 }
 
-/// Cross-check every peer that is due at `now`, one after another.
+/// Cross-check every peer last checked `every` or longer ago at `now`
+/// ([`PeerStore::due_for_identity_check`]), one after another.
+/// [`CHECK_EVERY`] is the daily round; [`Duration::ZERO`] is every peer.
 ///
 /// Each peer's outcome is its own: one that fails does not stop the rest.
 pub async fn check_due<T: ControlPlaneTransport>(
     store: &PeerStore,
     identity: &IdentityClient<T>,
     now: OffsetDateTime,
+    every: Duration,
 ) -> anyhow::Result<Vec<(String, anyhow::Result<CrossCheck>)>> {
     let mut outcomes = Vec::new();
-    for peer in store.due_for_identity_check(now, CHECK_EVERY)? {
+    for peer in store.due_for_identity_check(now, every)? {
         let found = check_with_identity(store, identity, &peer, now).await;
         if let Err(e) = &found {
             tracing::warn!(
@@ -179,3 +235,61 @@ pub async fn check_due<T: ControlPlaneTransport>(
 
 #[cfg(test)]
 mod tests;
+
+/// [`check_with_identity`] for `peer` now, over whichever transport
+/// `identity` is reached by. What pairing calls: the pairing just started the
+/// record over, and this fills in the history Identity holds.
+pub async fn check_now(
+    identity: &Identity,
+    store: &PeerStore,
+    peer: &str,
+) -> anyhow::Result<CrossCheck> {
+    let now = OffsetDateTime::now_utc();
+    if identity.http3 {
+        let client = IdentityClient::new(MasqueH3Transport::connect(&identity.url)?);
+        check_with_identity(store, &client, peer, now).await
+    } else {
+        let client = IdentityClient::new(HttpsTransport::connect(&identity.url)?);
+        check_with_identity(store, &client, peer, now).await
+    }
+}
+
+/// [`check_due`] now, over whichever transport `identity` is reached by.
+pub async fn check_due_now(
+    identity: &Identity,
+    store: &PeerStore,
+    every: Duration,
+) -> anyhow::Result<Vec<(String, anyhow::Result<CrossCheck>)>> {
+    let now = OffsetDateTime::now_utc();
+    if identity.http3 {
+        let client = IdentityClient::new(MasqueH3Transport::connect(&identity.url)?);
+        check_due(store, &client, now, every).await
+    } else {
+        let client = IdentityClient::new(HttpsTransport::connect(&identity.url)?);
+        check_due(store, &client, now, every).await
+    }
+}
+
+/// The daily round, for a process that runs for a long time: first after a
+/// random point in [`FIRST_LOOK`], then every [`LOOK_EVERY`], cross-check the
+/// peers that are due ([`CHECK_EVERY`]). Never returns; spawn it, and drop or
+/// abort the task to stop it.
+///
+/// A failure is said and waited out: a peer whose check failed stays due, and
+/// is asked about again at the next look.
+pub async fn keep_checking(identity: Identity, store: PeerStore) {
+    let first = rand::thread_rng().gen_range(FIRST_LOOK.0..=FIRST_LOOK.1);
+    tokio::time::sleep(first).await;
+    loop {
+        match check_due_now(&identity, &store, CHECK_EVERY).await {
+            Ok(outcomes) if outcomes.is_empty() => {}
+            Ok(outcomes) => tracing::info!(
+                peers = outcomes.len(),
+                failed = outcomes.iter().filter(|(_, r)| r.is_err()).count(),
+                "cross-checked key histories with Identity"
+            ),
+            Err(e) => tracing::warn!("{e:#}; key histories are cross-checked at the next look"),
+        }
+        tokio::time::sleep(LOOK_EVERY).await;
+    }
+}

@@ -320,6 +320,12 @@ struct Args {
     /// so it is also the answer to "why did my connection go that way"
     #[argh(switch)]
     relays: bool,
+    /// cross-check the key history of every server this device paired with
+    /// or pinned against Identity's copy, print what was found, and exit.
+    /// Identity is asked with no credentials, and the proxy not at all. A
+    /// forwarding run (--map) does this by itself once a day
+    #[argh(switch)]
+    check_key_logs: bool,
     /// path to this client's configuration: which of the host's own addresses
     /// its connections may use. Only the `[network]` section, and an absent
     /// file means nothing is excluded -- see --example-config
@@ -455,6 +461,57 @@ async fn main() -> anyhow::Result<()> {
     portal_core::shutdown::leave(code).await
 }
 
+/// A task that is aborted when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// `--check-key-logs`: cross-check every server this device paired with or
+/// pinned, however recently it was checked, and say what each answer was.
+///
+/// **An error if any could not be asked, or has forked**, so that a script
+/// running this sees it in the exit code.
+async fn check_key_logs(args: &Args) -> anyhow::Result<()> {
+    let store = portal_core::session::peer_store()?;
+    let identity = isekai_p2p::enrollment::Identity::new(&args.identity_url, args.identity_http3);
+    let outcomes =
+        isekai_p2p::cross_check::check_due_now(&identity, &store, std::time::Duration::ZERO)
+            .await?;
+    if outcomes.is_empty() {
+        println!(
+            "no server to check: none in {} has been paired with or pinned (forked ones \
+             are not asked about again until paired again)",
+            store.path().display()
+        );
+        return Ok(());
+    }
+    let mut wrong = 0;
+    for (peer, found) in &outcomes {
+        match found {
+            Ok(found) => {
+                if matches!(found, isekai_p2p::cross_check::CrossCheck::Forked { .. }) {
+                    wrong += 1;
+                }
+                println!("{peer}: {found}");
+            }
+            Err(e) => {
+                wrong += 1;
+                println!("{peer}: not checked: {e:#}");
+            }
+        }
+    }
+    anyhow::ensure!(
+        wrong == 0,
+        "{wrong} of {} servers could not be checked or have forked",
+        outcomes.len()
+    );
+    Ok(())
+}
+
 /// Revoke the task's Endpoint, and let a failure reach the exit code.
 ///
 /// **Unlike returning an enrolment slot, this is not best effort.** A slot
@@ -576,6 +633,33 @@ async fn run(
             args.device_code,
         )
         .await;
+    }
+    // **Before the key, and before signing in**: Identity answers this with
+    // no credentials at all, and the proxy is not asked. Everything else is
+    // refused rather than quietly dropped, as for `--relays`.
+    if args.check_key_logs {
+        let provisioning_named = args.provisioning_key_file.is_some()
+            || std::env::var_os(portal_core::ci::PROVISIONING_KEY_VAR).is_some();
+        anyhow::ensure!(
+            args.map.is_empty()
+                && args.pair.is_none()
+                && args.redeem.is_none()
+                && args.peer.is_none()
+                && args.capability.is_none()
+                && !provisioning_named
+                && !args.relays
+                && !args.agent
+                && !args.whoami
+                && !args.enroll
+                && !(args.endpoints
+                    || args.revoke_endpoint.is_some()
+                    || args.issue_enrollment_key
+                    || args.enrollment_keys
+                    || args.enrollment_key_enrollments.is_some()
+                    || args.revoke_enrollment_key.is_some()),
+            "--check-key-logs only asks Identity and prints; drop the rest of the run",
+        );
+        return check_key_logs(&args).await;
     }
 
     // **Before the key**, because none of these need an Endpoint of this
@@ -929,6 +1013,16 @@ async fn run(
     // knowing how many to expect. `camera-core`'s `synthetic_server` prints the
     // same word and `ios-ffi.yml` waits on it with `grep -q '^ready$'`.
     println!("ready");
+    // **The daily cross-check with Identity** (`isekai_p2p::cross_check`),
+    // for as long as this runs. It moves the kept heads past anything the
+    // proxy withheld, for the next connect; this connection is already
+    // pinned. Aborted on the way out, so that nothing is mid-request then.
+    let cross_checking = peers.clone().map(|store| {
+        AbortOnDrop(tokio::spawn(isekai_p2p::cross_check::keep_checking(
+            isekai_p2p::enrollment::Identity::new(cfg.identity_url.clone(), cfg.identity_http3),
+            store,
+        )))
+    });
 
     // **Both ways this can end without us**, and watching only one of them is
     // the worse failure: the forwarded ports stay bound over a connection that
@@ -984,6 +1078,7 @@ async fn run(
             tracing::warn!("the peer connection closed; the forwards are going with it");
         }
     }
+    drop(cross_checking);
     if interrupted {
         // **Armed before the revocation, not after.** Nothing polls the signal
         // handlers once the `select!` has returned, so a revocation placed
@@ -1343,10 +1438,28 @@ async fn redeem(
     println!("paired with : {}", grant.owner_endpoint);
     println!("grant       : {}", grant.grant_id);
     // Not fatal: the pairing stands, and a later `--peer` names it anyway.
-    if let Err(e) = portal_core::session::peer_store()
-        .and_then(|store| store.remember_pairing(&grant.owner_endpoint))
-    {
-        tracing::warn!("{e:#}; the pairing is not recorded on this device");
+    match portal_core::session::peer_store().and_then(|store| {
+        store
+            .remember_pairing(&grant.owner_endpoint)
+            .map(|()| store)
+    }) {
+        // **The server's key history from Identity, straight away**: pairing
+        // has just started its record over, and this is the history the
+        // first connect is then held to. Not fatal either way: the connect
+        // learns it from the proxy, and the daily check asks again.
+        Ok(store) => {
+            let identity =
+                isekai_p2p::enrollment::Identity::new(cfg.identity_url.clone(), cfg.identity_http3);
+            match isekai_p2p::cross_check::check_now(&identity, &store, &grant.owner_endpoint).await
+            {
+                Ok(found) => println!("key history : {found}"),
+                Err(e) => tracing::warn!(
+                    "{e:#}; the server's key history was not cross-checked with Identity, \
+                     and is at the next daily check"
+                ),
+            }
+        }
+        Err(e) => tracing::warn!("{e:#}; the pairing is not recorded on this device"),
     }
     if !then_connect {
         println!("\nConnect with --map alone; the listener is found for you.");

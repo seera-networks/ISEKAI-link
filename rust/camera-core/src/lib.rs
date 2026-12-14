@@ -63,6 +63,11 @@ pub use isekai_p2p::{
 pub use isekai_p2p::key_continuity;
 pub use isekai_p2p::Narrowing;
 
+/// Cross-checking a peer's key history with Identity's copy (key continuity,
+/// P5), and how Identity is reached for it.
+pub use isekai_p2p::cross_check;
+pub use isekai_p2p::enrollment::Identity;
+
 /// Open the msquic registration an application should run everything on.
 ///
 /// One per process, shared by the relay leg and the video listener or

@@ -680,6 +680,24 @@ CLI・GUI の入口は P6 に回す（今の Proxy は ML-DSA を検証できず
   `due_for_identity_check`。`remember_pairing` は記録をやり直すので分岐も消える。
 - `check_peer` は `forked_at` のある相手を、履歴を重ねる前に `PinRefused::Fork` で拒否する。
 
+**P5b で入れたもの**:
+
+- `cross_check::check_now`（ペアリングの直後）、`check_due_now`、`keep_checking`（長く動く
+  プロセスのタイマー）。Identity へは設定どおりの transport（HTTPS か H3）で行く。
+- `keep_checking` は起動から 2〜10 分のランダムな時点で最初に見て、その後は **1 時間ごとに
+  期限の来た相手だけ**を照合する。各相手を照合するのは 24 時間に 1 回のまま。1 時間ごとに
+  見るのは、失敗した相手を翌日ではなく 1 時間後に聞き直すため。
+- 呼び出す場所:
+
+  | | ペアリングの直後 | タイマー | 手動 |
+  | --- | --- | --- | --- |
+  | portal-client | `--pair` の後（`key history : …` を表示） | `--map` で動いている間 | `--check-key-logs`（期限に関係なく全員。分岐か失敗があれば終了コード 1） |
+  | camera-client | ペアリングの後（ログ） | プライバシーポリシーに同意した後、アプリが動いている間 | なし |
+
+- `--check-key-logs` は鍵もサインインも要らない（Identity へ資格なしで聞くだけで、Proxy には
+  行かない）。ほかの操作との組み合わせは拒否する。
+- モバイル（`isekai-client-ffi`、Android）はモバイルの作業とまとめて後に回す。
+
 ### P6 ML-DSA
 
 - 鍵型 `ML-DSA-65`（既定）/ `ML-DSA-87`。JWK は RFC 9964 の AKP（`kty`・`alg`・`pub`、

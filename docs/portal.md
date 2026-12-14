@@ -577,6 +577,26 @@ proxy's answer does not hold together. If the file itself is damaged, the next
 Deleting `portal-peers.json` forgets every pin and trusts the proxy again about
 every server; do that only on purpose.
 
+**The proxy could hold back a server's newer keys**, and keep showing the one
+it moved away from. So the client also asks Identity, which keeps a second copy
+of each server's key history, and keeps whatever is newer:
+
+- right after `--pair`, which prints the answer as `key history : …`;
+- once a day while `--map` is running, first a few minutes after it starts;
+- whenever you ask:
+
+  ```sh
+  portal-client --check-key-logs
+  ```
+
+  This prints one line for each server you paired with or pinned. It exits
+  non-zero if one could not be asked or has forked.
+
+Identity is asked about a server's ID without any credentials, and is never
+told when you connect. If Identity holds a *different* signed key for a step
+this client already keeps, the server's keys have forked, and every connection
+to it is refused until you pair with it again.
+
 And then, from anything on that machine:
 
 ```sh

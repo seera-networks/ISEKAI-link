@@ -132,6 +132,28 @@ pub fn remember(endpoint: &str) -> anyhow::Result<()> {
     store.remember_pairing(endpoint)
 }
 
+/// Cross-check `endpoint`'s key history with Identity's copy now, and say
+/// what was found (`isekai_p2p::cross_check`). What a pairing calls, after
+/// [`remember`]: the pairing has just started the camera's record over.
+///
+/// **Not fatal, and nothing to report**: a connect learns the history from
+/// the proxy, and the daily check asks Identity again.
+pub async fn cross_check(cfg: &isekai_p2p::P2pConfig, endpoint: &str) {
+    let identity = crate::Identity::new(cfg.identity_url.clone(), cfg.identity_http3);
+    let checked = match store() {
+        Ok(store) => isekai_p2p::cross_check::check_now(&identity, &store, endpoint).await,
+        Err(e) => Err(e),
+    };
+    match checked {
+        Ok(found) => tracing::info!(endpoint, "key history: {found}"),
+        Err(e) => tracing::warn!(
+            endpoint,
+            "{e:#}; the key history was not cross-checked with Identity, and is at the \
+             next daily check"
+        ),
+    }
+}
+
 /// Whether `endpoint` is one this device paired with.
 pub fn is_paired(endpoint: &str) -> bool {
     paired().contains(endpoint)

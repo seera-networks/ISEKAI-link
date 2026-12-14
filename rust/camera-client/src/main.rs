@@ -187,6 +187,10 @@ struct MyApp {
     /// The privacy policy, until it has been agreed to. Nothing else in the
     /// window is reachable while it has not been.
     consent: camera_ui::ConsentGate,
+    /// The daily cross-check of the cameras' key histories with Identity
+    /// (`isekai_p2p::cross_check::keep_checking`). Started once the policy
+    /// has been agreed to, and aborted when the app is dropped.
+    cross_checking: Option<tokio::task::AbortHandle>,
 }
 
 impl MyApp {
@@ -226,6 +230,7 @@ impl MyApp {
             path_rx: None,
             migrate_tx: None,
             consent: camera_ui::ConsentGate::new("camera-client", japanese),
+            cross_checking: None,
         }
         .with_stored_auth0()
     }
@@ -615,6 +620,31 @@ impl MyApp {
         });
     }
 
+    /// Start the daily cross-check of the paired and pinned cameras' key
+    /// histories with Identity, once (`isekai_p2p::cross_check`).
+    ///
+    /// **Only after the privacy policy has been agreed to**, like everything
+    /// else that reaches the service. The Identity URL is the one set when it
+    /// starts.
+    fn start_cross_checking(&mut self) {
+        if self.cross_checking.is_some() {
+            return;
+        }
+        let store = match camera_core::paired::store() {
+            Ok(store) => store,
+            Err(e) => {
+                tracing::warn!("{e:#}; the cameras' key histories are not cross-checked");
+                // Not tried again every frame.
+                self.cross_checking = Some(tokio::spawn(async {}).abort_handle());
+                return;
+            }
+        };
+        let identity = camera_core::Identity::new(self.identity_url.clone(), false);
+        self.cross_checking = Some(
+            tokio::spawn(camera_core::cross_check::keep_checking(identity, store)).abort_handle(),
+        );
+    }
+
     /// Redeem a code the camera displayed. Nothing goes back the other way.
     fn pair(&self, code: String) {
         let cfg = match self.p2p_config() {
@@ -651,6 +681,12 @@ impl MyApp {
                             "paired, but could not remember which Endpoint: {e:#}; later \
                              connections to this camera cannot be checked against it",
                         );
+                    } else {
+                        // The camera's key history from Identity, straight
+                        // away: pairing has just started its record over. Not
+                        // fatal; the connect learns it from the proxy, and
+                        // the daily check asks again.
+                        camera_core::paired::cross_check(&cfg, &grant.owner_endpoint).await;
                     }
                     // Read the list back straight away rather than making the
                     // operator work out that a refresh is now needed — and it
@@ -916,6 +952,9 @@ impl Drop for MyApp {
         // the connection task. Without this its msquic handles stay open and
         // the drain in `main` times out.
         self.disconnect();
+        if let Some(task) = self.cross_checking.take() {
+            task.abort();
+        }
     }
 }
 
@@ -927,6 +966,7 @@ impl eframe::App for MyApp {
         if !self.consent.show(ui) {
             return;
         }
+        self.start_cross_checking();
         let ctx = ui.ctx().clone();
         // 新しいフレーム受信（最新のみ使う）
         // Drain first, decode once: decoding inside the drain loop livelocks
