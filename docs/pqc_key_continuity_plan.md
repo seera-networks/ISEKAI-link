@@ -835,8 +835,11 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   失ったとき）。どちらも通らなければ分からないまま（`Failed`）で、次の起動で試す。拒否の
   理由は読まない（`pop-signature-invalid` は持っていない鍵以外にも返る）。
   `RotationCarriers::current_key` は新しい鍵を受け取る。
-- **外の道具で回した Endpoint**（回転のファイルが無いのに、Proxy の頭が ML-DSA）は、まだ
-  `400 attestation-invalid` で起動しない。鍵ファイルを新しい鍵にすれば起動する。
+- **外の道具で回した Endpoint**（回転のファイルが無いのに、Proxy の頭が ML-DSA）は、
+  `400 attestation-invalid` で起動しない。鍵ファイルを新しい鍵にすれば起動する。この端末には
+  新しい鍵が無いので自動では直せない。**証明書の発行でこの拒否を受けたら、署名した鍵
+  （`alg` と thumbprint）と直し方（鍵ファイルに新しい鍵、横に ID ファイル）をエラーに書く**
+  （`CertificateError::AttestationRefused`。分類は Proxy の答えのまま）。
 
 ### P7 相手 Endpoint からの直接受け取り
 

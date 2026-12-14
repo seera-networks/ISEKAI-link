@@ -466,6 +466,12 @@ portal-server --key-log send --key <the server's key>
 If a start logs that Identity *"refused it"*, the rotation is stuck and a
 person has to look; the server keeps both keys and goes on working.
 
+A server whose key was rotated **without it** -- by another tool, or with its
+`<key>.rotation.json` lost -- holds a key the proxy no longer pins, and every
+start stops at its certificate with `400 attestation-invalid`. The error names
+the key the server attested with. Put the key it was rotated to in the key file,
+with the Endpoint ID in `<key>.id` beside it, and start again.
+
 ### Leaving it running, under systemd
 
 The Linux archive ships the unit it needs, at

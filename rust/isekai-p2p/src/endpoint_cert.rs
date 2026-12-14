@@ -142,6 +142,24 @@ pub enum CertificateError {
         explain: String,
     },
 
+    /// The proxy refused the attestation, which takes the certificate with it.
+    ///
+    /// **Most often this device does not hold the key the proxy pins.** The
+    /// proxy takes an attestation only by the head of the Endpoint's key
+    /// history, and the head moved on without this device: rotated by another
+    /// tool, or the rotation file that held the new key was lost. Nothing here
+    /// can mend that -- the key that would is not on this device -- so the
+    /// error says so, and what to do. Read like [`Self::Proxy`]: the words are
+    /// added, the outcome is the proxy's.
+    #[error("{answer}. {explain}")]
+    AttestationRefused {
+        /// What the proxy said. Boxed: it is the larger half, and this error
+        /// is in every `Result` of this module.
+        answer: Box<ProxyError>,
+        /// Which key this device attested with, and what to do.
+        explain: String,
+    },
+
     /// Something this host had to do first failed, so **nothing was sent**.
     ///
     /// Reading or generating the key, building the CSR, formatting the
@@ -173,6 +191,9 @@ impl CertificateError {
     pub fn outcome(&self) -> Outcome {
         match self {
             CertificateError::Proxy { answer, reading } => Outcome::of_proxy(answer, reading),
+            CertificateError::AttestationRefused { answer, .. } => {
+                Outcome::of_proxy(answer, &reading::CERTIFICATE_ISSUE)
+            }
             CertificateError::Malformed { explain } => Outcome::Malformed {
                 explain: explain.clone(),
             },
@@ -309,9 +330,18 @@ pub async fn issue(
 
     let issued = issue_with_retries(proxy, &csr, attestation.as_ref())
         .await
-        .map_err(|answer| CertificateError::Proxy {
-            answer,
-            reading: &reading::CERTIFICATE_ISSUE,
+        .map_err(|answer| {
+            if attestation_refused(&answer, attestation.is_some()) {
+                CertificateError::AttestationRefused {
+                    explain: not_the_head(endpoint_key),
+                    answer: Box::new(answer),
+                }
+            } else {
+                CertificateError::Proxy {
+                    answer,
+                    reading: &reading::CERTIFICATE_ISSUE,
+                }
+            }
         })?;
     let Some(issued) = issued else {
         // `parameters` answered and this did not. They arrived in the same
@@ -354,6 +384,30 @@ pub async fn issue(
     bundle(&issued.hostname, &issued.cert_pem, key)
         .map(Some)
         .map_err(|e| CertificateError::local("assemble the certificate bundle", e))
+}
+
+/// Whether the proxy refused the attestation this device sent (`400
+/// attestation-invalid`).
+fn attestation_refused(answer: &ProxyError, sent: bool) -> bool {
+    sent && matches!(answer, ProxyError::Problem { status: 400, .. })
+        && answer.kind() == Some("attestation-invalid")
+}
+
+/// What to say about [`CertificateError::AttestationRefused`]: which key this
+/// device attested with, and how an Endpoint gets back the key its history
+/// moved on to (#470: a rotation by another tool, or a lost rotation file).
+fn not_the_head(endpoint: &EndpointIdentity) -> String {
+    let key = endpoint.attesting_key();
+    format!(
+        "This device attested {} with its {} key {}. The proxy takes an attestation only by \
+         the head of the Endpoint's key history, so if the history has moved on to another \
+         key -- rotated without this device, by another tool or with its rotation file lost \
+         -- this device cannot attest until it holds that key: put it in the Endpoint's key \
+         file, with the Endpoint ID in the ID file beside it, and start again",
+        endpoint.endpoint_id(),
+        key.alg(),
+        key.jkt(),
+    )
 }
 
 /// How long a statement stands.
@@ -633,14 +687,69 @@ fn pkcs12_bundle(_cert_pem: &str, _key_pem: &str) -> anyhow::Result<Option<Strin
 
 #[cfg(test)]
 mod attestation_tests {
-    use super::attestation_withheld;
+    use super::{attestation_refused, attestation_withheld, not_the_head, CertificateError};
     use base64::Engine as _;
+    use isekai_p2p_core::endpoint::EndpointIdentity;
+    use isekai_p2p_core::outcome::Outcome;
+    use isekai_p2p_core::proxy::{Problem, ProxyError};
 
     fn jwt(claims: &str) -> String {
         format!(
             "header.{}.signature",
             base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
         )
+    }
+
+    fn refused(status: u16, kind: &str) -> ProxyError {
+        ProxyError::Problem {
+            status,
+            problem: Some(Problem {
+                type_uri: format!("https://isekai.tools/problems/{kind}"),
+                title: String::new(),
+                status,
+                detail: Some("attestation jwk is not this endpoint's pin key".into()),
+            }),
+            retry_after: None,
+        }
+    }
+
+    /// **A refused attestation says which key this device signed with, and how
+    /// to get the one its history moved on to.** An Endpoint rotated without
+    /// this device -- by another tool, or with its rotation file lost --
+    /// otherwise stops at every start with the proxy's bare `400`.
+    #[test]
+    fn a_refused_attestation_names_the_key_and_the_way_back() {
+        assert!(attestation_refused(
+            &refused(400, "attestation-invalid"),
+            true
+        ));
+        // Not sent, so not this device's attestation that was refused.
+        assert!(!attestation_refused(
+            &refused(400, "attestation-invalid"),
+            false
+        ));
+        assert!(!attestation_refused(&refused(400, "csr-invalid"), true));
+        assert!(!attestation_refused(
+            &refused(429, "certificate-rate-limited"),
+            true
+        ));
+
+        let endpoint = EndpointIdentity::generate();
+        let error = CertificateError::AttestationRefused {
+            answer: Box::new(refused(400, "attestation-invalid")),
+            explain: not_the_head(&endpoint),
+        };
+        let text = error.to_string();
+        assert!(text.contains("not this endpoint's pin key"), "{text}");
+        assert!(text.contains(&endpoint.jkt()), "{text}");
+        assert!(text.contains("ES256"), "{text}");
+        assert!(text.contains("key file"), "{text}");
+        // Read as the proxy's answer -- a refusal -- not as a disagreement.
+        assert!(
+            matches!(error.outcome(), Outcome::Rejected { .. }),
+            "{:?}",
+            error.outcome()
+        );
     }
 
     /// A token for a row registered under a prefix of the ID: publishing would
