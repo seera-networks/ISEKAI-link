@@ -870,6 +870,22 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   鍵を検査する者がいないが、履歴が守るのは seq 1 を出した時点から後だけなので、target が
   initiator をピン留めし始める前に出しておく必要がある。
 - camera-client（GUI）とモバイルは後（P8）。
+- **テストベッドで確かめた（2026-12-14、main c57bc6f）**:
+  - portal-client（C1、回転済みの Auth0 target R12 へ接続）: `--key-log init`（登録前は
+    渡せず保存、登録後の `send` で両方が seq 1 を受け取った）→ 接続 → `rotate` → 次の接続で
+    同じ実行のうちに Proxy が seq 2 を受け取り、Identity の `keys/rotate` は 1 回、ML-DSA-65 で
+    接続 → `pop_accepted_until`（15 分）後の実行で鍵ファイルが ML-DSA-65 に入れ替わり、回転の
+    ファイルが消えた → その後も接続。
+  - 同じ鍵の portal-client 2 つを 3 ms 差で起動（C2）: 片方がロックを約 0.3 秒待ち、相手の
+    進めた状態を読んで「done」。何も送らず、Identity の `keys/rotate` は 1 回。どちらも転送した。
+  - #503 の文言: 外の道具で回した T9 は、署名した鍵（ES256 と thumbprint。鍵ファイルの
+    公開鍵から別に計算した値と一致）と直し方を出して止まった。
+  - **試していないこと**: T9 を案内どおり（頭の鍵を鍵ファイルへ）直すこと、自分の回転の
+    途中で attestation を拒否されたときの文言（意図して起こしにくい）、camera-server の回転。
+  - ログ: 接続のたびの `H3_NO_ERROR`（WARN、以前から）。回転の頃から動いていた
+    portal-client を止めたときの `msquic still had live handles after 5s`（WARN）は、
+    テストベッドの以前の記録にもあり、今回の変更によるものではないと見ている（原因は未確認）。
+    panic は無し。
 
 **initiator のピン留め（将来）に向けて、仕様で決まっていないこと**（P6c の外）:
 
