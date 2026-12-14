@@ -2132,7 +2132,15 @@ async fn run(args: Args, enrolled: &mut Option<P2pConfig>) -> anyhow::Result<()>
             &args.key,
             args.key_log_out.as_deref(),
             action,
-            || config(&args, &tokens),
+            // **An enrolled run owes its slot back** like any other, once it
+            // has a config to enrol with: `init` and `send` sign in.
+            || async {
+                let cfg = config(&args, &tokens).await?;
+                if args.enroll {
+                    *enrolled = Some(cfg.clone());
+                }
+                Ok(cfg)
+            },
         )
         .await;
     }

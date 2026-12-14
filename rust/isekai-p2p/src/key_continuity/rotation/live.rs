@@ -166,6 +166,14 @@ fn attesting<'a>(
 /// with the keys the rotation is at: a carrier that is down costs a start's
 /// worth of waiting, and nothing more.
 ///
+/// **One process at a time**, by a lock beside the rotation file
+/// (`<key>.rotation.json.lock`), held until the key is loaded again. Two
+/// clients started together on one key would otherwise both send the
+/// rotation to Identity, and the second, signed with a key Identity has just
+/// retired, would read as a refusal. The second waits, and finds the
+/// rotation where the first left it. A lock that cannot be taken skips the
+/// rotation for this start.
+///
 /// **The Endpoint Token Identity answers a rotation with is dropped.** It
 /// carries the narrowing of the token session (Identity spec §4.4.7), and a
 /// start asks for its own with the same narrowing (`cfg.narrowing`), as every
@@ -183,6 +191,9 @@ pub async fn carry_rotation_on(
         // Said by the loader already, which went on with the key filed.
         Err(_) => return cfg,
     }
+    let Some(_held) = hold_rotation(kept.rotation_path()).await else {
+        return cfg;
+    };
     let now = OffsetDateTime::now_utc();
     let spki_sha256 = cert_key_path
         .map(|path| {
@@ -235,6 +246,40 @@ pub async fn carry_rotation_on(
     cfg
 }
 
+/// Wait for the lock beside `rotation`, and hold it while the returned file
+/// is open. `None`, said, if it cannot be taken.
+async fn hold_rotation(rotation: &Path) -> Option<std::fs::File> {
+    let mut path = rotation.as_os_str().to_owned();
+    path.push(".lock");
+    let path = std::path::PathBuf::from(path);
+    let shown = path.display().to_string();
+    let held = tokio::task::spawn_blocking(move || {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        file.lock()?;
+        Ok::<_, std::io::Error>(file)
+    })
+    .await;
+    match held {
+        Ok(Ok(file)) => Some(file),
+        Ok(Err(e)) => {
+            tracing::warn!(
+                "key rotation: not carried on this start, for want of the lock {shown}: {e}"
+            );
+            None
+        }
+        Err(e) => {
+            tracing::warn!(
+                "key rotation: not carried on this start, for want of the lock {shown}: {e}"
+            );
+            None
+        }
+    }
+}
+
 fn say(attention: bool, line: String) {
     if attention {
         tracing::error!("{line}");
@@ -245,7 +290,28 @@ fn say(attention: bool, line: String) {
 
 #[cfg(test)]
 mod tests {
-    use super::attesting;
+    use super::{attesting, hold_rotation};
+
+    /// The lock is held while its file is open, and free once it is dropped:
+    /// a second process's attempt fails in between.
+    #[tokio::test]
+    async fn a_rotation_is_held_by_one_process_at_a_time() {
+        let dir = std::env::temp_dir().join(format!("rotation-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rotation = dir.join("k.pem.rotation.json");
+        let lock = dir.join("k.pem.rotation.json.lock");
+
+        let held = hold_rotation(&rotation).await.expect("taken");
+        let other = std::fs::File::open(&lock).unwrap();
+        assert!(matches!(
+            other.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(held);
+        other.try_lock().expect("free once dropped");
+        drop(other);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// The attestation names the certificate the Proxy holds, and only a key
     /// this device keeps: none held is no attestation, with a certificate key

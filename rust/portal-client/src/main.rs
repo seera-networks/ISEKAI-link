@@ -798,9 +798,15 @@ async fn run(
             &key_path,
             args.key_log_out.as_deref(),
             action,
+            // **An enrolled run owes its slot back** like any other, once it
+            // has a config to enrol with: `init` and `send` sign in.
             || async {
                 let key = isekai_p2p::load_endpoint(&key_path)?;
-                config(&args, &tokens, key).await
+                let cfg = config(&args, &tokens, key).await?;
+                if args.enroll {
+                    *enrolled = Some(cfg.clone());
+                }
+                Ok(cfg)
             },
         )
         .await;
@@ -1012,21 +1018,13 @@ async fn run(
 
     let cfg = config(&args, &tokens, key).await?;
     // **A key rotation goes on here**, before anything uses the key, as it
-    // does at a server's start (`--key-log rotate` starts one); and the key
-    // history is handed to whatever does not hold it yet, beside the run.
-    // Never fatal. Not for an agent run, whose key was made for this task and
+    // does at a server's start (`--key-log rotate` starts one). Never fatal. Not for an agent run, whose key was made for this task and
     // has no history. No certificate key: an initiator holds no certificate,
     // so its history goes to the proxy without an attestation.
     let cfg = if args.agent {
         cfg
     } else {
-        let cfg = isekai_p2p::key_continuity::carry_rotation_on(cfg, &key_path, None).await;
-        tokio::spawn(portal_core::key_log::keep_key_history(
-            PROGRAM,
-            cfg.clone(),
-            key_path.clone(),
-        ));
-        cfg
+        isekai_p2p::key_continuity::carry_rotation_on(cfg, &key_path, None).await
     };
     // From here on this Endpoint may exist, so every way out owes a slot back.
     if args.enroll {
@@ -1085,6 +1083,17 @@ async fn run(
     };
     if maps.is_empty() {
         return Ok(());
+    }
+    // **The key history is handed over beside a run that forwards**, and
+    // only one: a run that stops after pairing would leave in the middle of
+    // the hand-over, and wait for it on the way out. Not an agent run's key,
+    // which has no history.
+    if !args.agent {
+        tokio::spawn(portal_core::key_log::keep_key_history(
+            PROGRAM,
+            cfg.clone(),
+            key_path.clone(),
+        ));
     }
     // **The peer we were just let in by**, which is better than working it out:
     // a client paired with more than one server would otherwise have to be told

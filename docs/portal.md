@@ -696,11 +696,16 @@ connects says so.
 
 The differences from the server's:
 
-- **A run that connects is the "next start".** It hands the history to the
-  proxy and to Identity, beside the connection, and carries a rotation on
+- **A run that connects is the "next start".** It carries a rotation on
   before connecting: the first such run after `rotate` hands it over and
   switches Identity to the new key, and one after the old key's tokens have
-  run out puts the new key in its place.
+  run out puts the new key in its place. A run that forwards (`--map`) also
+  hands the history to the proxy and to Identity, beside the connection.
+- **Stop the other runs on the same key first.** A run already going keeps
+  the key it started with, and once Identity has switched it cannot renew
+  its tokens with that key, so it stops working within the quarter of an
+  hour; start it again. Runs started together take the rotation one at a
+  time (a lock beside the key, `<key>.rotation.json.lock`).
 - **No certificate.** The proxy issues certificates only for a server's
   listener, so the client's history goes to the proxy without a statement
   about one.
