@@ -6,12 +6,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.drawable.ColorDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Window
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -35,7 +35,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -269,10 +268,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // targetSdk 35+ draws every app edge to edge whether it asks or not
         // (and 36 removes the opt-out), so ask for it here too, for the same
-        // look on older Android. The insets themselves are handled by the
-        // safeDrawingPadding below.
+        // look on older Android. The insets themselves are handled in
+        // Compose, below.
         //
-        // Both bars sit over dark colour -- the window's title bar at the top,
+        // **No platform title bar** (#531). Edge to edge, where the window
+        // put it and where the content began did not agree, and
+        // `safeDrawingPadding` knows the system bars, not the title bar:
+        // LocalLine's connection panel was drawn under it, tappable only at
+        // its bottom edge. The same bar is drawn in Compose instead
+        // ([TitleBar]), where the insets are all in one place.
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        //
+        // Both bars sit over dark colour -- the title bar's navy at the top,
         // the app's navy background at the bottom -- so ask for light icons
         // on both. The default style would pick dark ones whenever the phone
         // is in light mode: dark on dark.
@@ -281,10 +288,9 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
-        // The title bar is the platform's (the app sets no theme); colour it
-        // to match the app's navy rather than the default charcoal.
-        actionBar?.setBackgroundDrawable(ColorDrawable(IsekaiColors.Navy.toArgb()))
         handleIfAuthRedirect(intent)
+        // What the platform's title bar showed: the activity's label.
+        val appTitle = title.toString()
         setContent {
             IsekaiTheme {
                 Surface(
@@ -302,18 +308,32 @@ class MainActivity : ComponentActivity() {
                     // act on. Nothing behind it runs until then: no sign-in,
                     // no Endpoint key, no connect. Same gate as the camera
                     // app's MainActivity.
-                    // Keep content out from under the status bar, the
-                    // navigation bar, a display cutout and the keyboard. The
-                    // Surface behind still fills the whole window, so the
-                    // bars show the app's own background.
-                    Box(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
-                        if (consent.needsAgreement) {
-                            PrivacyConsentScreen(consent)
-                        } else {
-                            PortalScreen(
-                                keyFile = File(filesDir, "endpoint_key.pem"),
-                                pairedFile = File(filesDir, "paired_endpoint"),
-                            )
+                    // The title bar takes the top of the safe area -- the status
+                    // bar and a cutout behind its navy -- and the content the
+                    // rest: out from under the navigation bar, the sides of a
+                    // cutout and the keyboard. The Surface behind still fills
+                    // the whole window, so the bottom bar shows the app's own
+                    // background.
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        TitleBar(appTitle)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .windowInsetsPadding(
+                                    WindowInsets.safeDrawing.only(
+                                        WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal,
+                                    ),
+                                ),
+                        ) {
+                            if (consent.needsAgreement) {
+                                PrivacyConsentScreen(consent)
+                            } else {
+                                PortalScreen(
+                                    keyFile = File(filesDir, "endpoint_key.pem"),
+                                    pairedFile = File(filesDir, "paired_endpoint"),
+                                )
+                            }
                         }
                     }
                 }
@@ -355,6 +375,26 @@ class MainActivity : ComponentActivity() {
         if (uri.scheme == Auth0Config.CALLBACK_SCHEME) {
             Auth0CallbackBroker.handleRedirect(uri)
         }
+    }
+}
+
+/**
+ * The window's title bar, drawn here rather than by the platform (#531): the
+ * app's name on navy, as the platform bar showed it, with the status bar and
+ * a cutout above it inside the same colour.
+ */
+@Composable
+private fun TitleBar(title: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(IsekaiColors.Navy)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(title, style = MaterialTheme.typography.titleLarge, color = IsekaiColors.Text)
     }
 }
 
