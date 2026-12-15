@@ -77,6 +77,11 @@ fn show_rtt_plot(ui: &mut egui::Ui, rtt_history: &VecDeque<f64>) {
 /// listing, pairing and connecting runs next.
 struct ControlPlane {
     directory: camera_core::PeerDirectory,
+    /// The thumbprint of the key it was opened with. A key rotation changes
+    /// the key in use, and a plane opened with the old one is opened again
+    /// -- whichever task finds it first, so one that began before the
+    /// rotation cannot leave it on the retired key.
+    jkt: String,
     /// When to stop using it. Short of the token's real expiry, so a call does
     /// not start on a token that runs out partway through.
     good_until: Instant,
@@ -91,15 +96,17 @@ async fn control_plane<'a>(
     slot: &'a mut Option<ControlPlane>,
     cfg: &P2pConfig,
 ) -> anyhow::Result<&'a camera_core::PeerDirectory> {
+    let jkt = cfg.endpoint.jkt();
     if slot
         .as_ref()
-        .is_none_or(|held| held.good_until <= Instant::now())
+        .is_none_or(|held| held.good_until <= Instant::now() || held.jkt != jkt)
     {
         let token = camera_core::issue_endpoint_token(cfg).await?;
         let life = Duration::from_secs(token.expires_in.max(0) as u64);
         *slot = Some(ControlPlane {
             directory: camera_core::PeerDirectory::open_with_token(cfg, &token.endpoint_token)?,
             good_until: Instant::now() + life.saturating_sub(TOKEN_MARGIN),
+            jkt,
         });
     }
     Ok(&slot.as_ref().expect("just filled").directory)
@@ -335,18 +342,14 @@ impl MyApp {
             // starts one). Never fatal. No certificate key: a viewer holds
             // no certificate, so its history goes to the proxy without an
             // attestation.
-            let before = cfg.endpoint.jkt();
+            // A control plane held open with the key this replaces is opened
+            // again with the one now in use ([`ControlPlane::jkt`]).
             let cfg = camera_core::key_continuity::carry_rotation_on(
                 cfg,
                 std::path::Path::new(&key_path),
                 None,
             )
             .await;
-            // The control plane held open was opened with the key this
-            // replaced: opened again with the one now in use.
-            if cfg.endpoint.jkt() != before {
-                *plane.lock().await = None;
-            }
             // The relay leg goes on a shared, unconnected socket so a direct
             // path can be opened from its binding, and on the app's
             // registration so the video connection can share it.
@@ -604,7 +607,12 @@ impl MyApp {
     fn p2p_config(&self) -> anyhow::Result<P2pConfig> {
         let endpoint =
             camera_core::load_or_generate_endpoint(std::path::Path::new(&self.key_path))?;
-        Ok(P2pConfig {
+        Ok(self.config_for(endpoint))
+    }
+
+    /// [`Self::p2p_config`], for an Endpoint already loaded.
+    fn config_for(&self, endpoint: camera_core::EndpointIdentity) -> P2pConfig {
+        P2pConfig {
             narrowing: Default::default(),
             identity_url: self.identity_url.clone(),
             identity_http3: false,
@@ -624,7 +632,7 @@ impl MyApp {
             device_name: Some("camera-client".to_string()),
             token_ttl: None,
             endpoint,
-        })
+        }
     }
 
     /// Ask the proxy which cameras this device may connect to.
@@ -954,9 +962,12 @@ impl MyApp {
         }
         if let Some(action) = self.key_log.ui(ui) {
             // Issuing hands the history over with it, and sending again
-            // needs it. Only offered for a key that is there, so this loads
-            // rather than generates.
-            let cfg = self.p2p_config().ok();
+            // needs it. **Loaded, never generated**: the key path can have
+            // been changed since the panel was read, and a key made here
+            // would get a history nobody has paired with.
+            let cfg = camera_core::load_endpoint(std::path::Path::new(&self.key_path))
+                .ok()
+                .map(|endpoint| self.config_for(endpoint));
             self.key_log.act(action, &self.key_path, cfg);
         }
     }

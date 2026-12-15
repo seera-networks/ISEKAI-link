@@ -872,7 +872,9 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
 - camera-client（GUI）: 鍵の履歴の画面を camera-ui（`key_log::KeyLogPanel`）へ移し、
   camera-server と共有した。画面は押されたもの（`Action`）を返すだけで、設定はアプリが渡す
   （発行と再送だけが要る）。camera-client の「次の起動」は接続: 接続の前に
-  `carry_rotation_on(cfg, key, None)`、鍵が替わったら開いたままの制御プレーンを捨てて開き直し、
+  `carry_rotation_on(cfg, key, None)`。開いたままの制御プレーンは開いた鍵の thumbprint を
+  覚え、使う鍵と違えばどのタスクが取っても開き直す（回転より前に始まった一覧の取得が古い鍵で
+  開き直すのを防ぐ。レビューで変更）。画面のボタンは鍵を読むだけで作らない（同）。
   接続できたら横で履歴を渡す（未発行ならログに 1 行）。履歴の画面は *Connect* の下の
   折りたたみ。
 - モバイルは後（P8）。
