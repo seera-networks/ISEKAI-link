@@ -732,6 +732,10 @@ impl MyApp {
         let video_key_path = video_key_path_beside(&key_path);
         // To tell a session that ended on its own from one Close ended.
         let activity_shutdown = shutdown.clone();
+        // The key this Open is for is the one the panel shows: what a
+        // previous Open said or read about another key is gone, and any of
+        // its tasks still running writes nothing here (#520).
+        self.key_log.show(&key_path);
         let key_log = self.key_log.refresher();
 
         let handle = tokio::spawn(async move {
