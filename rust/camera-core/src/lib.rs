@@ -45,7 +45,7 @@ pub use isekai_p2p::{AcceptPolicy, PeerDirectory, SignalingEvent, MAX_CONCURRENT
 pub use server::{spawn_p2p_server, ServerCommand, ServerHandle, ServerInfo};
 pub use shutdown::{drain_registration, shutdown_and_exit};
 pub use video::{
-    bind_video_listener, check_peer, receive_frames, receive_frames_with,
+    bind_video_listener, check_peer, receive_frames, receive_frames_with, refused_for_good,
     require_something_to_check, serve_frames, serve_frames_with, AttestedPeer, PathEvent,
     PinRefused, RelayLegs, ServeOptions, VideoRecvOptions, VIDEO_ALPN, VIDEO_IDLE_TIMEOUT,
 };

@@ -423,7 +423,7 @@ final class ViewerModel: ObservableObject {
             Task { @MainActor in
                 switch result {
                 case .success(let session):
-                    model.attach(session)
+                    model.attach(session, from: sink)
                 case .failure(let error):
                     model.fail(error.localizedDescription)
                 }
@@ -654,7 +654,10 @@ final class ViewerModel: ObservableObject {
             phase = .closed
             statusDetail = ""
             releaseSession()
-        case .failed:
+        // A refused camera (#517) ends as a failure does; the detail says
+        // whether pairing again is the way on. This app does not reconnect on
+        // its own, so there is no retry to hold back.
+        case .failed, .wrongPeer:
             phase = .failed
             statusDetail = detail
             errorMessage = detail
@@ -705,7 +708,16 @@ final class ViewerModel: ObservableObject {
 
     // MARK: -
 
-    private func attach(_ session: ViewerSession) {
+    private func attach(_ session: ViewerSession, from sink: ViewerSink) {
+        // **The core can report the session ended before `connect` returns**
+        // -- the video handshake starts inside it, and a refused certificate
+        // is answered in milliseconds (#517). That report has already let go
+        // of the sink; adopting the dead session now would block every later
+        // `connect()` behind its `session == nil` guard.
+        guard sink === self.sink else {
+            session.disconnect()
+            return
+        }
         self.session = session
         connectionID = session.connectionId()
         // `onState(.connected)` may have landed already; do not walk it back.

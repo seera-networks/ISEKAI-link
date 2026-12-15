@@ -122,10 +122,20 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
     // Doze idle-timeout documented in the setup notes' task 4 findings)
     // should be retried; a user tapping Disconnect should not resurrect
     // itself a second later. Both paths end at applyState/fail, so this
-    // counter -- reset on a manual connect() and on any sign of a healthy
-    // connection -- is what tells them apart.
+    // counter -- reset on a manual connect() and once video arrives -- is
+    // what tells them apart.
     private var reconnectJob: Job? = null
     private var reconnectAttempt: Int = 0
+
+    /**
+     * The generation the core has already reported ended (`CLOSED`, `FAILED`,
+     * `WRONG_PEER`). **That report can arrive before `connect` returns** --
+     * the video handshake starts inside it, and a refused certificate is
+     * answered in milliseconds -- and the session `connect` then hands back
+     * is a dead one. Adopted, it blocked every later connect and showed
+     * "Connected" for a connection that had failed (#517).
+     */
+    @Volatile private var endedGeneration: Int = -1
 
     // `ViewerSession.disconnect()` tears down asynchronously -- the core
     // itself calls back with `onState(Closed, ...)` once its shutdown
@@ -543,15 +553,16 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
                     withContext(Dispatchers.Default) {
                         connect(config, token, null, sink)
                     }
-                if (generation != sessionGeneration) {
+                if (generation != sessionGeneration || generation == endedGeneration) {
                     // Superseded (disconnect(), or another connect()) while
-                    // this dial was in flight. Tear it down quietly rather
-                    // than adopting a session nothing is tracking anymore.
+                    // this dial was in flight, or already reported ended (see
+                    // [endedGeneration]), which has said what happened and
+                    // decided whether to try again. Tear it down quietly
+                    // rather than adopting a session nothing is tracking.
                     newSession.disconnect()
                     return@launch
                 }
                 session = newSession
-                reconnectAttempt = 0
                 // Connected, so signed in and online: the moment to hand the
                 // key history over if a carrier has not taken it yet.
                 refreshKeyHistory()
@@ -726,23 +737,28 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
                 ConnectionState.STREAMING -> Phase.STREAMING
                 ConnectionState.CLOSED -> Phase.CLOSED
                 ConnectionState.FAILED -> Phase.FAILED
+                ConnectionState.WRONG_PEER -> Phase.FAILED
             }
-        val terminal = state == ConnectionState.CLOSED || state == ConnectionState.FAILED
+        val failed = state == ConnectionState.FAILED || state == ConnectionState.WRONG_PEER
+        val terminal = state == ConnectionState.CLOSED || failed
+        if (terminal) endedGeneration = sessionGeneration
         val current = _uiState.value
         _uiState.value =
             current.copy(
                 phase = newPhase,
                 statusDetail = detail,
                 connectionId = if (state == ConnectionState.CONNECTED && detail.isNotEmpty()) detail else current.connectionId,
-                errorMessage = if (state == ConnectionState.FAILED) detail else current.errorMessage,
+                errorMessage = if (failed) detail else current.errorMessage,
                 // The paths a session reported are that session's, not a
                 // fact about the camera in general -- the next real
                 // connection is what gets to say what they are next.
                 paths = if (terminal) null else current.paths,
             )
-        // A connection healthy enough to reach here proves the backoff no
-        // longer applies.
-        if (state == ConnectionState.CONNECTED || state == ConnectionState.STREAMING) {
+        // Video arriving proves the backoff no longer applies. `CONNECTED`
+        // does not: every attempt reaches it before the video handshake, so a
+        // camera refused there reset the count on each try and was retried
+        // without end (#517).
+        if (state == ConnectionState.STREAMING) {
             reconnectAttempt = 0
         }
         // The core reporting a terminal state on its own -- not through
@@ -751,7 +767,10 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
         // connect() via its `session != null` guard.
         if (terminal) {
             session = null
-            scheduleReconnect()
+            // Not after a refusal: the camera is refused the same way every
+            // time, and the detail says to pair again -- as a `WrongPeer`
+            // from `connect` itself is not retried.
+            if (state != ConnectionState.WRONG_PEER) scheduleReconnect()
         }
     }
 

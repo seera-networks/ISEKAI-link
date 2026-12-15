@@ -490,6 +490,7 @@ impl MyApp {
             // and one that is would go quiet and time out half a minute later
             // without ever saying why.
             let ended = session.ended();
+            let pinned = pin.is_some();
             tokio::select! {
                 received = camera_core::receive_frames_with(
                     &hostname,
@@ -507,7 +508,12 @@ impl MyApp {
                     },
                 ) => {
                     if let Err(e) = received {
-                        shared.lock().unwrap().status = format!("receive error: {e:#}");
+                        // A refused certificate says what to do about it:
+                        // connecting again is refused the same way (#517).
+                        shared.lock().unwrap().status = match camera_core::refused_for_good(&e, pinned) {
+                            Some(said) => format!("refused: {said}"),
+                            None => format!("receive error: {e:#}"),
+                        };
                     }
                 }
                 () = ended.cancelled() => {
@@ -1039,6 +1045,20 @@ impl eframe::App for MyApp {
             return;
         }
         self.start_cross_checking();
+        // **The connection ended on its own** -- refused, timed out, the proxy
+        // let go: let go of it here too, keeping what it said, so the window
+        // offers Connect again rather than waiting for a feed that is not
+        // coming (#517).
+        if self.connected
+            && self
+                .p2p_task
+                .as_ref()
+                .is_some_and(|task| task.is_finished())
+        {
+            let said = self.p2p_shared.lock().unwrap().status.clone();
+            self.disconnect();
+            self.p2p_shared.lock().unwrap().status = said;
+        }
         let ctx = ui.ctx().clone();
         // 新しいフレーム受信（最新のみ使う）
         // Drain first, decode once: decoding inside the drain loop livelocks
