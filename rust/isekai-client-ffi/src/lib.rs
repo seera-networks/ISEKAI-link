@@ -35,11 +35,14 @@ pub enum ClientError {
     InvalidArgument(String),
     #[error("connect failed: {0}")]
     Connect(String),
-    /// The camera answered as an Endpoint other than the one it was paired as.
+    /// The camera answered as an Endpoint other than the one it was paired
+    /// as, **or as one whose key this device cannot hold it to**: its key
+    /// history forked or does not verify, or a camera pinned before came
+    /// without a statement about its key (`isekai_p2p::PinRefused`).
     ///
     /// Apart from [`Self::Connect`] because it is not a transient failure and
-    /// retrying it is wrong: it says the introduction changed, and it will say
-    /// so again every time until the pairing is redone.
+    /// retrying it is wrong: it will say so again every time until the
+    /// pairing is redone, which starts the camera's record over.
     #[error("{0}")]
     WrongPeer(String),
     #[error("runtime error: {0}")]
@@ -803,10 +806,21 @@ pub fn pair_with_code(
         // The grant names the Endpoint, not a listener, so the camera to offer
         // comes from reading the list back — which is also where its name is,
         // and which the caller wants anyway.
-        let found = directory
-            .reachable()
-            .await
-            .map_err(|e| ClientError::Connect(format!("{e:#}")))?;
+        //
+        // **Beside it, the camera's key history from Identity** (what
+        // `camera-client` does after a pairing): pairing has just started the
+        // camera's record over, and this is the history the first connect is
+        // then held to. Alongside the listing rather than after it, so the
+        // pairing waits for whichever is slower and not both; not fatal, since
+        // the connect learns the history from the proxy anyway. Only when the
+        // pairing was remembered: otherwise there is no record to check into.
+        let cross_check = async {
+            if not_remembered.is_none() {
+                camera_core::paired::cross_check(&cfg, &grant.owner_endpoint).await;
+            }
+        };
+        let (found, ()) = tokio::join!(directory.reachable(), cross_check);
+        let found = found.map_err(|e| ClientError::Connect(format!("{e:#}")))?;
         let cameras: Vec<Camera> = camera_core::one_per_camera(found)
             .into_iter()
             .map(Camera::from)
@@ -835,7 +849,7 @@ pub fn pair_with_code(
 /// [`pair_with_code`], not this function's answer. The camera's QR names its
 /// Endpoint beside the code (`&ep=`), and `pair_with_code` holds the pairing
 /// to it (Proxy spec §8.6.6); the code alone throws that away and trusts the
-/// proxy about which camera it belongs to. The apps still pass the code (P8).
+/// proxy about which camera it belongs to.
 ///
 /// A code someone read off the screen and typed goes straight to
 /// [`pair_with_code`], which takes bare codes as well.
@@ -1025,19 +1039,31 @@ pub fn connect(
     let video_port = session.local_addr().port();
     // Dial the per-endpoint relay FQDN with validation when the proxy issued a
     // relay certificate; otherwise fall back to 127.0.0.1 unvalidated (dev).
-    // Said either way. "Pinned" and "nothing to pin" look identical from
-    // outside, and only one of them is protected.
-    let pin = match camera_core::AttestedPeer::from_connection(&session.connection()) {
-        Ok(pin) => {
-            tracing::info!(
-                peer = %pin.peer_endpoint,
-                "the peer signed for its video key; the handshake has to present it",
-            );
-            Some(pin)
-        }
-        Err(why) => {
-            tracing::info!("{why}");
+    // What the camera signed about its own key, if it has said anything,
+    // held against what this device keeps about it: its key history and
+    // whether it has been pinned before (§8.6.5, §8.6.6) -- what
+    // `camera-client` does, in the directory the app's settings are in
+    // (`XDG_CONFIG_HOME` on Android, `Library/Application Support` on iOS).
+    // Before key continuity P8 this kept nothing, so a camera pinned on one
+    // connection could come back on the next without any statement at all.
+    let store = match camera_core::paired::store() {
+        Ok(store) => Some(store),
+        Err(e) => {
+            // No configuration directory: nothing is kept, as before, and
+            // said so.
+            tracing::warn!("{e:#}; no record of pinned cameras is kept");
             None
+        }
+    };
+    let pin = match camera_core::check_peer(&session.connection(), store.as_ref(), None) {
+        Ok(pin) => pin,
+        Err(e) => {
+            // Closed before returning, for the same reason as a wrong peer
+            // above. `WrongPeer` because none of these is cured by trying
+            // again, and pairing again is the way on: it starts the camera's
+            // record over.
+            runtime.block_on(session.close());
+            return Err(ClientError::WrongPeer(e.to_string()));
         }
     };
     let (hostname, verify) = match session.peer_hostname() {

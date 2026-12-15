@@ -487,7 +487,8 @@ pub fn pair_with_code(
         // it. What the two calls here used to arrange -- register, then build a
         // second config so the pairing would not register again -- is what the
         // credential's own cell does.
-        let sdk = Sdk::open(build_p2p_config(&config, key, register, None))
+        let p2p = build_p2p_config(&config, key, register, None);
+        let sdk = Sdk::open(p2p.clone())
             .with_deadlines(Deadlines::default().with_redeem(APP_PAIR_DEADLINE));
         // Whatever the user scanned, pasted or typed: a pairing URI, or the
         // eight characters with or without their dash. `redeem` normalises it.
@@ -511,6 +512,20 @@ pub fn pair_with_code(
             }
         };
 
+        // **Recorded on this device, and the server's key history fetched
+        // from Identity** (key continuity P8), as `portal-client --pair` does:
+        // pairing again starts the server's record over, which is the way out
+        // of a forked history, and the first connect is held to what is
+        // fetched here. Neither stops the pairing, which has happened.
+        match portal_core::session::remember_pairing(&p2p, &grant.owner_endpoint).await {
+            Ok(Ok(found)) => tracing::info!(server = %grant.owner_endpoint, "key history: {found}"),
+            Ok(Err(e)) => tracing::warn!(
+                server = %grant.owner_endpoint,
+                "{e:#}; the server's key history was not cross-checked with Identity, and \
+                 is at the next check"
+            ),
+            Err(e) => tracing::warn!("{e:#}; the pairing is not recorded on this device"),
+        }
         Ok(PortalConfig {
             expected_endpoint: grant.owner_endpoint,
             register: false,
@@ -762,6 +777,14 @@ pub fn connect(
     let service = config.service.clone();
     let peer = (!config.expected_endpoint.is_empty()).then_some(config.expected_endpoint.clone());
 
+    let peers = match portal_core::session::peer_store() {
+        Ok(store) => Some(store),
+        Err(e) => {
+            tracing::warn!("{e:#}; no record of pinned servers is kept");
+            None
+        }
+    };
+
     let (closed_tx, closed_rx) = watch::channel(false);
     let observer: Option<Arc<dyn SessionObserver>> = observer.map(Arc::from);
     // **Built only when somebody is listening.** `PathReports::default()` is
@@ -796,11 +819,12 @@ pub fn connect(
                         wait: None,
                     },
                     portal_core::session::Routing::PreferDirect,
-                    // **Nothing kept yet** (key continuity P2b-2): the app has
-                    // no place for it to live that this side can name, and a
-                    // field for one reaches Kotlin. The paired server is still
-                    // held to `expected_endpoint`.
-                    None,
+                    // Which servers have been pinned, and how far their keys
+                    // have moved (key continuity P8): in the app's own
+                    // directory, which `PortalApplication` points
+                    // `XDG_CONFIG_HOME` at. Without it the session connects as
+                    // before, held only to `expected_endpoint`.
+                    peers.as_ref(),
                     &shutdown,
                 ),
             )

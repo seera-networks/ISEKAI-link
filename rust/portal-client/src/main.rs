@@ -1625,27 +1625,16 @@ async fn redeem(
     println!("paired with : {}", grant.owner_endpoint);
     println!("grant       : {}", grant.grant_id);
     // Not fatal: the pairing stands, and a later `--peer` names it anyway.
-    match portal_core::session::peer_store().and_then(|store| {
-        store
-            .remember_pairing(&grant.owner_endpoint)
-            .map(|()| store)
-    }) {
-        // **The server's key history from Identity, straight away**: pairing
-        // has just started its record over, and this is the history the
-        // first connect is then held to. Not fatal either way: the connect
-        // learns it from the proxy, and the daily check asks again.
-        Ok(store) => {
-            let identity =
-                isekai_p2p::enrollment::Identity::new(cfg.identity_url.clone(), cfg.identity_http3);
-            match isekai_p2p::cross_check::check_now(&identity, &store, &grant.owner_endpoint).await
-            {
-                Ok(found) => println!("key history : {found}"),
-                Err(e) => tracing::warn!(
-                    "{e:#}; the server's key history was not cross-checked with Identity, \
-                     and is at the next daily check"
-                ),
-            }
-        }
+    // **The server's key history from Identity, straight away**: pairing has
+    // just started its record over, and this is the history the first connect
+    // is then held to. Not fatal either: the connect learns it from the
+    // proxy, and the daily check asks again.
+    match portal_core::session::remember_pairing(cfg, &grant.owner_endpoint).await {
+        Ok(Ok(found)) => println!("key history : {found}"),
+        Ok(Err(e)) => tracing::warn!(
+            "{e:#}; the server's key history was not cross-checked with Identity, and is \
+             at the next daily check"
+        ),
         Err(e) => tracing::warn!("{e:#}; the pairing is not recorded on this device"),
     }
     if !then_connect {

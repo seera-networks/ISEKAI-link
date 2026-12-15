@@ -502,6 +502,38 @@ pub fn peer_store() -> anyhow::Result<PeerStore> {
     Ok(PeerStore::in_dir(&isekai_privacy::config_dir()?, "portal"))
 }
 
+/// Record on this device that it paired with `server`, then ask Identity for
+/// the server's key history straight away -- what both `portal-client --pair`
+/// and the phone app do after a pairing.
+///
+/// Pairing again starts the server's record over
+/// ([`PeerStore::remember_pairing`]), which is the way out of a forked key
+/// history; the history fetched here is what the first connect is then held
+/// to.
+///
+/// **The outer error is the record not being written** (no configuration
+/// directory, or it cannot be written); the inner one, Identity not being
+/// asked. Neither should stop a pairing, which has happened either way: a
+/// connect learns the history from the proxy, and the next check asks again.
+pub async fn remember_pairing(
+    cfg: &P2pConfig,
+    server: &str,
+) -> anyhow::Result<anyhow::Result<isekai_p2p::cross_check::CrossCheck>> {
+    remember_pairing_in(&peer_store()?, cfg, server).await
+}
+
+/// [`remember_pairing`] in `store`.
+async fn remember_pairing_in(
+    store: &PeerStore,
+    cfg: &P2pConfig,
+    server: &str,
+) -> anyhow::Result<anyhow::Result<isekai_p2p::cross_check::CrossCheck>> {
+    store.remember_pairing(server)?;
+    let identity =
+        isekai_p2p::enrollment::Identity::new(cfg.identity_url.clone(), cfg.identity_http3);
+    Ok(isekai_p2p::cross_check::check_now(&identity, store, server).await)
+}
+
 /// Connect to a portal server and open the peer QUIC to it.
 ///
 /// See [`Reach`] for the two ways of being allowed to.
@@ -924,6 +956,40 @@ const OBSERVED_ADDRESS_WAIT: std::time::Duration = std::time::Duration::from_sec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pairing is recorded, and starts the server's record over -- its pin
+    /// dropped -- even when Identity cannot be asked, which is the inner
+    /// error and not a failure of the pairing.
+    #[tokio::test]
+    async fn a_pairing_is_recorded_and_starts_the_record_over() {
+        let dir = std::env::temp_dir().join(format!(
+            "portal-core-remember-pairing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = PeerStore::in_dir(&dir, "portal");
+        let server = format!("ep:{}", "ab".repeat(32));
+        store.mark_sticky(&server).unwrap();
+        let cfg = P2pConfig {
+            identity_url: "http://127.0.0.1:1".to_owned(),
+            identity_http3: false,
+            proxy_url: String::new(),
+            credential: isekai_p2p::Credential::auth0("AUTH0_AT", None, false),
+            protocol: "isekai-portal-v1".to_owned(),
+            device_name: None,
+            token_ttl: None,
+            endpoint: isekai_p2p::agent::EndpointIdentity::generate(),
+            narrowing: Default::default(),
+        };
+        let asked = remember_pairing_in(&store, &cfg, &server).await.unwrap();
+        assert!(asked.is_err(), "nothing answers at 127.0.0.1:1");
+        let record = store.record(&server).unwrap().unwrap();
+        assert!(record.paired);
+        assert!(!record.sticky, "pairing again starts the record over");
+        assert!(remember_pairing_in(&store, &cfg, "").await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn listener(owner: &str, protocol: &str, id: &str) -> ReachableListener {
         ReachableListener {
