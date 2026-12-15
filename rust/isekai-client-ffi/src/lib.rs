@@ -1389,6 +1389,13 @@ pub fn connect(
                         Some(said) => recv_sink.on_state(ConnectionState::WrongPeer, said),
                         None => recv_sink.on_state(ConnectionState::Failed, format!("{e:#}")),
                     }
+                    // **And let go of the session**, as when the proxy ends
+                    // it below. Nothing else would: the apps drop their
+                    // reference on a failure without disconnecting, and the
+                    // camera would go on holding its relay leg for a viewer
+                    // that is gone -- or has just refused it. The `Closed`
+                    // that follows comes after the report above.
+                    recv_shutdown_on_end.cancel();
                 }
             }
             () = ended.cancelled() => {

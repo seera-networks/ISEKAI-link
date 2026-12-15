@@ -134,8 +134,14 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
      * answered in milliseconds -- and the session `connect` then hands back
      * is a dead one. Adopted, it blocked every later connect and showed
      * "Connected" for a connection that had failed (#517).
+     *
+     * Read and written on the main thread only: [ModelFrameSink.onState]
+     * hands its report there, where the adoption after `connect` also runs,
+     * so the two are ordered. Once set, the generation's later reports (the
+     * `CLOSED` its teardown sends) are dropped: what ended it has already
+     * been said and acted on.
      */
-    @Volatile private var endedGeneration: Int = -1
+    private var endedGeneration: Int = -1
 
     // `ViewerSession.disconnect()` tears down asynchronously -- the core
     // itself calls back with `onState(Closed, ...)` once its shutdown
@@ -725,8 +731,10 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
         if (retryable) scheduleReconnect()
     }
 
-    // Called by ModelFrameSink, always on a background (tokio worker) thread.
+    // Called by ModelFrameSink, on the main thread, for the current
+    // generation -- [generation] is the reporting sink's own.
     private fun applyState(
+        generation: Int,
         state: ConnectionState,
         detail: String,
     ) {
@@ -741,7 +749,7 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
             }
         val failed = state == ConnectionState.FAILED || state == ConnectionState.WRONG_PEER
         val terminal = state == ConnectionState.CLOSED || failed
-        if (terminal) endedGeneration = sessionGeneration
+        if (terminal) endedGeneration = generation
         val current = _uiState.value
         _uiState.value =
             current.copy(
@@ -838,8 +846,11 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
             state: ConnectionState,
             detail: String,
         ) {
-            if (!isCurrent()) return
-            applyState(state, detail)
+            // On the main thread, in the order reported: see [endedGeneration].
+            viewModelScope.launch(Dispatchers.Main) {
+                if (!isCurrent() || generation == endedGeneration) return@launch
+                applyState(generation, state, detail)
+            }
         }
 
         override fun onPath(status: PathStatus) {
