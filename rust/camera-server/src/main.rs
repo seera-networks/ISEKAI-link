@@ -66,7 +66,7 @@ fn deliver_frame(
     // Taken out of the lock before encoding, so the encode neither happens
     // under it nor happens at all while nobody is connected — which is most of
     // the time a camera is started, and was thirty discarded JPEGs a second.
-    let Some(sender) = mjpeg.lock().unwrap().clone() else {
+    let Some(sender) = open_sender(mjpeg) else {
         return Ok(std::ops::ControlFlow::Continue(()));
     };
 
@@ -84,10 +84,31 @@ fn deliver_frame(
             // Drop this frame under backpressure.
         }
         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            tracing::error!("mjpeg sender closed");
+            // Closed between the check above and now: the next frame lets go.
+            tracing::debug!("the stream's session ended while a frame was being encoded");
         }
     }
     Ok(std::ops::ControlFlow::Continue(()))
+}
+
+/// The stream's sender, while a session is taking frames.
+///
+/// **One whose session has ended is let go of here, and that is said once**
+/// (#519). The session ends without the window's Close -- an Open that fails
+/// at start-up, a refused attestation -- and its receiver goes with it. Kept,
+/// every frame after was encoded for nobody and logged at `error`, about
+/// thirty lines a second until the next Open.
+fn open_sender(
+    holder: &Mutex<Option<tokio::sync::mpsc::Sender<Bytes>>>,
+) -> Option<tokio::sync::mpsc::Sender<Bytes>> {
+    let mut held = holder.lock().unwrap();
+    let sender = held.as_ref()?;
+    if !sender.is_closed() {
+        return Some(sender.clone());
+    }
+    *held = None;
+    tracing::info!("the stream's session has ended; frames are not encoded until the next Open");
+    None
 }
 
 /// The name the privacy-policy agreement is recorded under — the window's
