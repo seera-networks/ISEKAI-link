@@ -940,6 +940,33 @@ fn this_endpoint() -> Result<EndpointIdentity, ClientError> {
         .map_err(|e| ClientError::InvalidKey(format!("this app's Endpoint is not open: {e:#}")))
 }
 
+/// Tell the core where this app keeps its settings and which CA bundle to
+/// trust. **Call it first, before anything else here** -- on Android, in
+/// `Application.onCreate`.
+///
+/// - `config_home` becomes `XDG_CONFIG_HOME`: Android sets neither it nor
+///   `HOME`, so without it `config_dir()` has nowhere to keep the Endpoint
+///   key, its history or the record of paired peers.
+/// - `ca_bundle` becomes `SSL_CERT_FILE`: quictls was built with a CA path
+///   that does not exist on a phone, and this is the bundle the transport
+///   hands msquic instead. Empty leaves it as it is.
+///
+/// **Set here, by the core, rather than with `Os.setenv` in Kotlin** (#513).
+/// An arm64 library running under ARM translation on an x86_64 device
+/// (`libndk_translation`: the x86_64 emulator images, some Chromebooks) has
+/// its own libc and its own environment, and a variable the x86_64 process
+/// set does not reach it. Setting it from here puts it in the environment
+/// this code reads, whatever ABI it runs as. Idempotent.
+#[uniffi::export]
+pub fn use_app_paths(config_home: String, ca_bundle: String) {
+    if !config_home.is_empty() {
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+    }
+    if !ca_bundle.is_empty() {
+        std::env::set_var("SSL_CERT_FILE", &ca_bundle);
+    }
+}
+
 /// What [`open_endpoint`] found.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct OpenedEndpoint {

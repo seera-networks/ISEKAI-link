@@ -2,9 +2,9 @@ package tools.isekai.portalclient
 
 import android.app.Application
 import android.content.pm.ApplicationInfo
-import android.system.Os
 import android.util.Log
 import uniffi.portal_client_ffi.initLogging
+import uniffi.portal_client_ffi.useAppPaths
 import java.io.File
 
 private const val TAG = "PortalFFI"
@@ -24,8 +24,9 @@ private const val RUST_LOG_FILTER_DEBUG = "info"
 private const val RUST_LOG_FILTER_RELEASE = "warn"
 
 /**
- * Sets up `SSL_CERT_FILE` and `XDG_CONFIG_HOME` before anything else in the
- * process runs — identical in effect to the camera app's own
+ * Hands the core `SSL_CERT_FILE` and `XDG_CONFIG_HOME` before anything else in
+ * the process runs, through `useAppPaths` so that they reach it whatever ABI
+ * it runs as (#513) — identical in effect to the camera app's own
  * `IsekaiApplication`. Both are core-runtime requirements of the shared Rust
  * P2P stack on Android, not camera-specific: without `SSL_CERT_FILE`, quictls
  * has no root CAs to validate a server's certificate chain against and every
@@ -39,15 +40,20 @@ private const val RUST_LOG_FILTER_RELEASE = "warn"
 class PortalApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        val caBundle =
+            try {
+                caBundleFile().absolutePath
+            } catch (e: Exception) {
+                Log.e(TAG, "failed to install CA bundle", e)
+                ""
+            }
+        // **Through the core, not `Os.setenv`** (#513): an arm64 core running
+        // under ARM translation on an x86_64 device has its own environment,
+        // which a variable set from here never reaches.
         try {
-            Os.setenv("SSL_CERT_FILE", caBundleFile().absolutePath, true)
-        } catch (e: Exception) {
-            Log.e(TAG, "failed to install CA bundle", e)
-        }
-        try {
-            Os.setenv("XDG_CONFIG_HOME", filesDir.absolutePath, true)
-        } catch (e: Exception) {
-            Log.e(TAG, "failed to set XDG_CONFIG_HOME", e)
+            useAppPaths(configHome = filesDir.absolutePath, caBundle = caBundle)
+        } catch (e: Throwable) {
+            Log.e(TAG, "failed to hand the core its paths", e)
         }
         // Before anything calls into Rust: without it, everything the Rust
         // side logs (pairing, connect, relay, path switches, its warnings) is
