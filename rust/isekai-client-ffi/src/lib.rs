@@ -1395,11 +1395,10 @@ pub fn connect(
                     rtt: Some(rtt_tx),
                 },
             ) => {
-                if let Err(e) = received {
-                    match camera_core::refused_for_good(&e, pinned) {
-                        Some(said) => recv_sink.on_state(ConnectionState::WrongPeer, said),
-                        None => recv_sink.on_state(ConnectionState::Failed, format!("{e:#}")),
-                    }
+                if let Some((state, detail)) =
+                    receive_ended(received, recv_shutdown_on_end.is_cancelled(), pinned)
+                {
+                    recv_sink.on_state(state, detail);
                     // **And let go of the session**, as when the proxy ends
                     // it below. Nothing else would: the apps drop their
                     // reference on a failure without disconnecting, and the
@@ -1480,9 +1479,57 @@ pub fn connect(
     }))
 }
 
+/// What the receive's end means to the app, or `None` when it means nothing.
+///
+/// **An end without an error is reported too** (#529). The receive returns
+/// `Ok` when the video connection's events stop: the camera closed it --
+/// restarted, say -- or it went quiet past the idle timeout. Only an `Err` used
+/// to be reported, so that end left the app at "Streaming" over a frozen frame,
+/// with nothing to reconnect on and the session held open for good. The desktop
+/// client noticed because its task ended; the apps are only ever told.
+///
+/// `shut_down` is whether the app asked for the end (its own disconnect):
+/// that returns `Ok` as well, and is answered by `Closed`, not by a failure.
+fn receive_ended(
+    received: anyhow::Result<()>,
+    shut_down: bool,
+    pinned: bool,
+) -> Option<(ConnectionState, String)> {
+    match received {
+        Err(e) => Some(match camera_core::refused_for_good(&e, pinned) {
+            Some(said) => (ConnectionState::WrongPeer, said),
+            None => (ConnectionState::Failed, format!("{e:#}")),
+        }),
+        Ok(()) if shut_down => None,
+        Ok(()) => Some((
+            ConnectionState::Failed,
+            "the video connection to the camera ended: the camera closed it (it may have \
+             restarted) or it went quiet"
+                .to_owned(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A video connection that ends without an error is a failure to the
+    /// app** (#529), so it leaves "Streaming" and reconnects -- unless the app
+    /// asked for the end itself, which `Closed` answers.
+    #[test]
+    fn a_receive_that_ends_on_its_own_is_reported() {
+        let (state, detail) = receive_ended(Ok(()), false, true).expect("reported");
+        assert!(matches!(state, ConnectionState::Failed), "{state:?}");
+        assert!(detail.contains("ended"), "{detail}");
+        assert!(receive_ended(Ok(()), true, true).is_none());
+        // An error is reported however the end came about: it is what the
+        // receive saw, and the app's own disconnect returns `Ok`.
+        let (state, detail) = receive_ended(Err(anyhow::anyhow!("handshake failed")), false, false)
+            .expect("reported");
+        assert!(matches!(state, ConnectionState::Failed), "{state:?}");
+        assert!(detail.contains("handshake failed"), "{detail}");
+    }
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([192, 168, 1, 10], port))
