@@ -63,6 +63,9 @@ struct View {
     said: Vec<String>,
     /// Whether one of the history's actions is running.
     busy: bool,
+    /// The key path last read. What was said belongs to it: read for another
+    /// key, the panel starts without it (#520).
+    key_path: Option<String>,
 }
 
 /// The key history's panel, and the fields it keeps between frames.
@@ -78,6 +81,9 @@ pub struct KeyLogPanel {
     /// Named, so that each panel's stored text-box state can be dropped.
     password_id: egui::Id,
     again_id: egui::Id,
+    /// The key path [`Self::read_for`] last read, so that it reads again
+    /// when the field names another key.
+    read_for: Option<String>,
 }
 
 impl KeyLogPanel {
@@ -91,6 +97,18 @@ impl KeyLogPanel {
             export: export.to_owned(),
             password_id: egui::Id::new("key-log-password"),
             again_id: egui::Id::new("key-log-again"),
+            read_for: None,
+        }
+    }
+
+    /// Read the key history of the key at `key_path` -- the first time, and
+    /// again whenever `key_path` has changed since. For an app whose key path
+    /// is a field that can be edited while the panel shows: what the panel
+    /// said about one key is not left under another's (#520).
+    pub fn read_for(&mut self, key_path: &str) {
+        if self.read_for.as_deref() != Some(key_path) {
+            self.read_for = Some(key_path.to_owned());
+            self.refresh(key_path, None);
         }
     }
 
@@ -375,6 +393,21 @@ impl Refresher {
     pub async fn run(self, key_path: String, hand_over: Option<P2pConfig>) {
         refresh(self.view, self.program, key_path, hand_over).await
     }
+
+    /// Start the panel over for a new start -- the camera's Open, the
+    /// viewer's connect -- once its key rotation has been carried on: what
+    /// the last action said is dropped, and where the history stands now is
+    /// read, **whether or not the start goes on to succeed** (#520).
+    ///
+    /// What an action said is about the moment it was done -- "nothing has
+    /// been sent; stop and start" -- and a start is what makes it stale. And
+    /// carrying a rotation on changes who holds the head, before anything
+    /// else in the start; read only once the session stood up, a start that
+    /// failed after carrying it left "not yet held" on the panel.
+    pub async fn anew(self, key_path: String) {
+        self.view.lock().unwrap().said.clear();
+        refresh(self.view, self.program, key_path, None).await
+    }
 }
 
 /// Read where the key history stands into `view`, handing it over first with
@@ -385,6 +418,13 @@ async fn refresh(
     key_path: String,
     hand_over: Option<P2pConfig>,
 ) {
+    {
+        let mut v = view.lock().unwrap();
+        if v.key_path.as_deref() != Some(key_path.as_str()) {
+            v.said.clear();
+            v.key_path = Some(key_path.clone());
+        }
+    }
     let id = match camera_core::load_endpoint(Path::new(&key_path)) {
         Ok(endpoint) => endpoint.endpoint_id().to_owned(),
         Err(_) => {
@@ -482,5 +522,37 @@ mod tests {
         let v = view.lock().unwrap();
         assert_eq!(v.status.as_deref(), Some("no Endpoint key yet"));
         assert!(!v.keyed);
+    }
+
+    /// What was said is dropped when the panel is read for another key, and
+    /// when a start begins it over; read again for the same key, it stays
+    /// (#520).
+    #[tokio::test]
+    async fn what_was_said_goes_with_its_key_and_its_start() {
+        let view = Arc::new(Mutex::new(View::default()));
+        let program = Program {
+            after_rotate: "",
+            issue_where: "",
+        };
+        let dir = std::env::temp_dir().join(format!("camera-ui-said-{}", std::process::id()));
+        let one = dir.join("one.pem").display().to_string();
+        let other = dir.join("other.pem").display().to_string();
+        let said = |view: &Arc<Mutex<View>>| view.lock().unwrap().said.clone();
+
+        refresh(Arc::clone(&view), program, one.clone(), None).await;
+        view.lock().unwrap().said = vec!["about one".into()];
+        refresh(Arc::clone(&view), program, one.clone(), None).await;
+        assert_eq!(said(&view), ["about one"], "the same key keeps it");
+
+        refresh(Arc::clone(&view), program, other.clone(), None).await;
+        assert!(said(&view).is_empty(), "another key does not");
+
+        view.lock().unwrap().said = vec!["about other".into()];
+        let refresher = Refresher {
+            view: Arc::clone(&view),
+            program,
+        };
+        refresher.anew(other).await;
+        assert!(said(&view).is_empty(), "a new start does not");
     }
 }

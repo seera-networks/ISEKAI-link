@@ -764,6 +764,9 @@ impl MyApp {
                 Some(std::path::Path::new(&video_key_path)),
             )
             .await;
+            // The panel, read now that the rotation is carried on: whether
+            // the session goes on to stand up or not (#520).
+            key_log.clone().anew(key_path.clone()).await;
             // Automatic, since the proxy has already checked that a grant
             // authorizes the peer and this is what removes the operator from
             // the connection path. The UI shows who is connected.

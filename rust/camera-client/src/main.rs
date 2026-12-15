@@ -204,7 +204,6 @@ struct MyApp {
     /// This Endpoint's own key history: where it stands, and what can be done
     /// with it. Read once the policy has been agreed to.
     key_log: camera_ui::key_log::KeyLogPanel,
-    key_log_read: bool,
     /// The daily cross-check of the cameras' key histories with Identity
     /// (`isekai_p2p::cross_check::keep_checking`). Started once the policy
     /// has been agreed to, and aborted when the app is dropped.
@@ -252,7 +251,6 @@ impl MyApp {
                 KEY_LOG_PROGRAM,
                 "camera-client-next-key.json",
             ),
-            key_log_read: false,
             cross_checking: None,
         }
         .with_stored_auth0()
@@ -350,6 +348,9 @@ impl MyApp {
                 None,
             )
             .await;
+            // The panel, read now that the rotation is carried on: whether
+            // the connect goes on to work or not (#520).
+            key_log.clone().anew(key_path.clone()).await;
             // The relay leg goes on a shared, unconnected socket so a direct
             // path can be opened from its binding, and on the app's
             // registration so the video connection can share it.
@@ -962,10 +963,8 @@ impl MyApp {
     /// the first time it is drawn; a connect hands it over and reads it
     /// again.
     fn key_log_ui(&mut self, ui: &mut egui::Ui) {
-        if !self.key_log_read {
-            self.key_log_read = true;
-            self.key_log.refresh(&self.key_path, None);
-        }
+        // Again when the key path names another key (#520).
+        self.key_log.read_for(&self.key_path);
         if let Some(action) = self.key_log.ui(ui) {
             // Issuing hands the history over with it, and sending again
             // needs it. **Loaded, never generated**: the key path can have
