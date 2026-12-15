@@ -85,6 +85,60 @@ pub fn endpoint_id_path(key_path: &Path) -> PathBuf {
     key_path.with_file_name(name)
 }
 
+/// Put a key that was kept elsewhere -- an app's keychain, before key
+/// continuity P8c -- at `path`, and load the Endpoint it is.
+///
+/// **Only where there is no key yet**: one already at `path` is the Endpoint,
+/// and is loaded as it is, whatever `pem` says. That is what makes this safe
+/// to call on every start with whatever the old store still holds -- and why
+/// the old copy should be removed once this has succeeded: after the key at
+/// `path` is rotated, the old one is a key Identity has retired, and adopting
+/// it again (the file lost) would bring back an Endpoint that cannot sign.
+///
+/// `pem` is an EC P-256 key as PKCS#8 PEM -- every key an app kept before
+/// this -- and is the Endpoint's first, so its ID is derived and stored
+/// beside it.
+pub fn adopt_endpoint_key(path: &Path, pem: &str) -> anyhow::Result<EndpointIdentity> {
+    if !path.exists() {
+        isekai_p2p_core::endpoint::EndpointKey::from_pkcs8_pem(pem)
+            .context("the key to adopt is not an EC P-256 PKCS#8 PEM")?;
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .with_context(|| format!("failed to create {}", dir.display()))?;
+        }
+        // Another start may have made one meanwhile; then that one stays.
+        crate::secret::create_secret(path, pem.as_bytes())?;
+    }
+    load_or_generate_endpoint(path)
+}
+
+/// Remove the Endpoint key at `path` and everything kept beside it -- its
+/// ID, its key history, its sealed next key, a rotation -- so that the next
+/// start makes a new Endpoint. What "reset" in an app does.
+///
+/// **There is no undoing this**: the Endpoint those files were is gone from
+/// this device, and anything paired with it has to pair with the new one. A
+/// file that is not there is not an error.
+pub fn forget_endpoint(path: &Path) -> anyhow::Result<()> {
+    let kept = crate::key_continuity::KeyContinuity::beside(path);
+    for file in [
+        kept.log_path(),
+        kept.next_key_path(),
+        kept.rotation_path(),
+        &endpoint_id_path(path),
+        path,
+    ] {
+        match std::fs::remove_file(file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to remove {}", file.display()))
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Load the Endpoint whose key is at `path`, generating and persisting one
 /// (EC P-256, PKCS#8 PEM) on first use. [`load_or_generate_endpoint_with`]
 /// makes another kind.

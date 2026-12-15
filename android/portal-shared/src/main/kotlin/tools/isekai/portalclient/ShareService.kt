@@ -274,10 +274,10 @@ class ShareService : Service() {
 
     private suspend fun connectOnce(authStore: AuthStore, service: String, port: Int): PortalSession {
         val pairedEndpoint = File(filesDir, "paired_endpoint").takeIf { it.exists() }?.readText()?.trim().orEmpty()
-        val keyFile = File(filesDir, "endpoint_key.pem")
-        if (pairedEndpoint.isEmpty() || !keyFile.exists()) {
+        if (pairedEndpoint.isEmpty()) {
             throw IllegalStateException("not paired yet: pair in ${getString(R.string.app_name)} first")
         }
+        withContext(Dispatchers.IO) { openThisEndpoint(File(filesDir, "endpoint_key.pem")) }
         val token = authStore.accessToken()
         val stored = authStore.tokens.value
         return withContext(Dispatchers.IO) {
@@ -295,7 +295,6 @@ class ShareService : Service() {
                     deviceName = "",
                     protocols = emptyList(),
                 ),
-                endpointKeyPem = keyFile.readText(),
                 refreshToken = stored?.refreshToken,
                 accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
                 // The foreground notification already polls isClosed().

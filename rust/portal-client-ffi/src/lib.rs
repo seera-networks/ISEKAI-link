@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use isekai_sdk::{
     redeems_as, Auth0Config, Auth0TokenSource, Auth0Tokens, Credential, Deadlines,
-    EndpointIdentity, EndpointKey, Narrowing, P2pConfig, Redeemed, RefreshingAuth0Token, Sdk,
+    EndpointIdentity, Narrowing, P2pConfig, Redeemed, RefreshingAuth0Token, Sdk,
     ENROLLMENT_KEY_PREFIX, PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
 };
 use portal_core::session::{connect as session_connect, Reach};
@@ -124,24 +124,214 @@ isekai_sdk::redacted_debug!(
     } redacting { auth0_token }
 );
 
-#[uniffi::export]
-pub fn generate_endpoint_key_pem() -> Result<String, PortalError> {
-    EndpointKey::generate()
-        .to_pkcs8_pem()
-        .map_err(|e| PortalError::InvalidKey(e.to_string()))
+/// Where this app keeps its Endpoint key: a file in its own directory (key
+/// continuity P8c), beside its record of the servers, with the key's ID,
+/// history, sealed next key and rotation next to it -- the files
+/// `portal-client` keeps beside its key.
+fn endpoint_key_path() -> Result<std::path::PathBuf, PortalError> {
+    isekai_privacy::config_dir()
+        .map(|dir| dir.join("portal-endpoint.pem"))
+        .map_err(|e| PortalError::InvalidKey(format!("{e:#}")))
 }
 
-/// The Endpoint ID a PEM key derives to.
+/// The Endpoint this app is, from its key file -- made on first use.
 ///
-/// **The ID of an Endpoint whose first key this is** (seq 0). That is every
-/// key this app holds today, because nothing replaces one yet; once something
-/// does (`docs/pqc_key_continuity_plan.md`), the ID is the one stored the first
-/// time and this is only how that first value is made.
+/// **Through [`open_endpoint`] first**, which is what moves a key the app
+/// kept before into the file; reached here without it, an app that had one
+/// would come up as a new Endpoint.
+fn this_endpoint() -> Result<EndpointIdentity, PortalError> {
+    let path = endpoint_key_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| PortalError::InvalidKey(format!("{}: {e}", dir.display())))?;
+    }
+    portal_core::endpoint_key::load_or_generate(&path, None)
+        .map_err(|e| PortalError::InvalidKey(format!("{e:#}")))
+}
+
+/// What [`open_endpoint`] found.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OpenedEndpoint {
+    /// This app's Endpoint ID (`ep:...`), as stored beside its key.
+    pub endpoint_id: String,
+    /// **The key was made by this call**: a new Endpoint, which has to be
+    /// registered with Identity before it can be issued a token.
+    pub made: bool,
+}
+
+/// Open this app's Endpoint, and answer with its ID (`ep:...`). **Call it at
+/// start, before anything else here.**
+///
+/// The key is a file in the app's own directory (key continuity P8c). Where
+/// there is none yet:
+///
+/// - `legacy_pem` -- the key the app kept before (`endpoint_key.pem`) -- is
+///   moved into it, so the app stays the Endpoint it was. **Remove the old
+///   copy once this has answered**: after a rotation it is a retired key, and
+///   adopting it again would bring back an Endpoint that cannot sign.
+/// - with none, a new key is made (ES256): a new Endpoint.
+///
+/// A key already in the file is the Endpoint, whatever `legacy_pem` says.
 #[uniffi::export]
-pub fn endpoint_id_of(pem: String) -> Result<String, PortalError> {
-    EndpointKey::from_pkcs8_pem(&pem)
-        .map(|k| k.derive_endpoint_id())
-        .map_err(|e| PortalError::InvalidKey(e.to_string()))
+pub fn open_endpoint(legacy_pem: Option<String>) -> Result<OpenedEndpoint, PortalError> {
+    // Neither moved in nor there before: this call made the key, and with it
+    // a new Endpoint that has yet to be registered.
+    let was_there = endpoint_key_path()?.exists();
+    let adopting = legacy_pem
+        .as_deref()
+        .is_some_and(|pem| !pem.trim().is_empty());
+    let made = !was_there && !adopting;
+    let endpoint = match legacy_pem.filter(|pem| !pem.trim().is_empty()) {
+        Some(pem) => portal_core::endpoint_key::adopt_endpoint_key(&endpoint_key_path()?, &pem)
+            .map_err(|e| PortalError::InvalidKey(format!("{e:#}")))?,
+        None => this_endpoint()?,
+    };
+    Ok(OpenedEndpoint {
+        endpoint_id: endpoint.endpoint_id().to_owned(),
+        made,
+    })
+}
+
+/// Forget this app's Endpoint -- its key, ID, key history and sealed next
+/// key -- so the next [`open_endpoint`] makes a new one. **Not undoable**:
+/// the server has to be paired with again.
+#[uniffi::export]
+pub fn forget_endpoint() -> Result<(), PortalError> {
+    portal_core::endpoint_key::forget_endpoint(&endpoint_key_path()?)
+        .map_err(|e| PortalError::InvalidKey(format!("{e:#}")))
+}
+
+/// Where this app's own key history stands ([`key_history`]).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KeyHistoryView {
+    /// There is a key. Without one, nothing else here applies.
+    pub keyed: bool,
+    /// Where the history stands, in words.
+    pub status: String,
+    /// **Not issued**: whoever holds the original key can still write this
+    /// Endpoint's history. Offer to issue it, with a password.
+    pub unissued: bool,
+    /// A carrier refused the history for good. Offer to send it again.
+    pub refused: bool,
+    /// A rotation under way, in words.
+    pub rotation: Option<String>,
+    /// What handing the history over just now said, a line per carrier.
+    pub said: Vec<String>,
+}
+
+impl KeyHistoryView {
+    fn unreadable(why: String) -> Self {
+        Self {
+            keyed: false,
+            status: why,
+            unissued: false,
+            refused: false,
+            rotation: None,
+            said: Vec::new(),
+        }
+    }
+}
+
+impl From<portal_core::endpoint_key::key_history::View> for KeyHistoryView {
+    fn from(view: portal_core::endpoint_key::key_history::View) -> Self {
+        Self {
+            keyed: view.keyed,
+            status: view.status,
+            unissued: view.unissued,
+            refused: view.refused,
+            rotation: view.rotation,
+            said: view.said,
+        }
+    }
+}
+
+/// Where this app's own key history stands (key continuity P8c) -- **handing
+/// it over first** to the Proxy when `config.auth0_token` is filled in and a
+/// carrier has not taken it yet. Call it when the screen for it is shown,
+/// after issuing, and after a connect: it is how a history issued offline
+/// gets sent.
+///
+/// Blocking; call it off the main thread.
+#[uniffi::export]
+pub fn key_history(config: PortalConfig) -> KeyHistoryView {
+    let path = match endpoint_key_path() {
+        Ok(path) => path,
+        Err(e) => return KeyHistoryView::unreadable(e.to_string()),
+    };
+    let cfg = match config.auth0_token.is_empty() {
+        true => None,
+        false => this_endpoint()
+            .ok()
+            .map(|endpoint| build_p2p_config(&config, endpoint, false, None)),
+    };
+    match Runtime::new() {
+        Ok(runtime) => runtime
+            .block_on(portal_core::endpoint_key::key_history::view(
+                &path,
+                cfg.as_ref(),
+            ))
+            .into(),
+        Err(e) => KeyHistoryView::unreadable(e.to_string()),
+    }
+}
+
+/// Issue this app's key history (seq 1), sealing its next key with
+/// `password`, typed twice as `again`. **About a second of work on purpose**:
+/// call it off the main thread. Nothing is sent; [`key_history`] with a token
+/// hands it over.
+#[uniffi::export]
+pub fn issue_key_history(password: String, again: String) -> Result<(), PortalError> {
+    let password = zeroize::Zeroizing::new(password);
+    let again = zeroize::Zeroizing::new(again);
+    portal_core::endpoint_key::key_history::issue(
+        &endpoint_key_path()?,
+        password.as_bytes(),
+        again.as_bytes(),
+    )
+    .map_err(PortalError::InvalidKey)
+}
+
+/// Whether `password` opens this app's sealed next key, in words -- worth
+/// checking before the day it is needed. About a second; off the main thread.
+#[uniffi::export]
+pub fn check_key_history_password(password: String) -> String {
+    let password = zeroize::Zeroizing::new(password);
+    match endpoint_key_path() {
+        Ok(path) => portal_core::endpoint_key::key_history::check(&path, password.as_bytes()),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Copy this app's sealed next key to `dest` -- a file the app then hands to
+/// the person to keep **off this device** (a share sheet, Files). It opens
+/// only with the password, and is what lets the history go on if this device
+/// is lost.
+#[uniffi::export]
+pub fn export_sealed_next_key(dest: String) -> Result<(), PortalError> {
+    portal_core::endpoint_key::key_history::export(
+        &endpoint_key_path()?,
+        std::path::Path::new(&dest),
+    )
+    .map_err(PortalError::InvalidKey)
+}
+
+/// Hand this app's key history to its carriers again, those that refused it
+/// included -- for after fixing what a refusal was about. A line per carrier.
+/// Blocking; off the main thread.
+#[uniffi::export]
+pub fn send_key_history_again(config: PortalConfig) -> Vec<String> {
+    let found = endpoint_key_path().and_then(|path| Ok((path, this_endpoint()?)));
+    let (path, endpoint) = match found {
+        Ok(found) => found,
+        Err(e) => return vec![e.to_string()],
+    };
+    let cfg = build_p2p_config(&config, endpoint, false, None);
+    match Runtime::new() {
+        Ok(runtime) => runtime.block_on(portal_core::endpoint_key::key_history::send_again(
+            &path, &cfg,
+        )),
+        Err(e) => vec![e.to_string()],
+    }
 }
 
 /// The privacy policy this build carries, for the screen shown before anything
@@ -181,7 +371,7 @@ pub fn privacy_policy() -> PrivacyPolicy {
 
 fn build_p2p_config(
     config: &PortalConfig,
-    key: EndpointKey,
+    endpoint: EndpointIdentity,
     register: bool,
     auth0: Option<Arc<dyn Auth0TokenSource>>,
 ) -> P2pConfig {
@@ -196,11 +386,8 @@ fn build_p2p_config(
             named => named.to_owned(),
         }),
         token_ttl: None,
-        // **As its first key**, which is what `endpoint_id_of` assumes too:
-        // the app does not store the ID beside the key yet. It has to before a
-        // key can be replaced -- the follow-up to P1 in
-        // `docs/pqc_key_continuity_plan.md`.
-        endpoint: EndpointIdentity::first(key),
+        // From the app's key file, with its stored ID (key continuity P8c).
+        endpoint,
         narrowing: Narrowing {
             // **Empty means the ceiling, not "no protocols".** `None` is what
             // asks for everything the user is entitled to, which is what this
@@ -538,13 +725,7 @@ const APP_PAIR_DEADLINE: Duration = Duration::from_secs(30);
 /// long-lived session with token renewals to keep current, so the fresh
 /// token Kotlin already passed in `config.auth0_token` is all it needs.
 #[uniffi::export]
-pub fn pair_with_code(
-    config: PortalConfig,
-    endpoint_key_pem: String,
-    code: String,
-) -> Result<PortalConfig, PortalError> {
-    let key = EndpointKey::from_pkcs8_pem(&endpoint_key_pem)
-        .map_err(|e| PortalError::InvalidKey(e.to_string()))?;
+pub fn pair_with_code(config: PortalConfig, code: String) -> Result<PortalConfig, PortalError> {
     let runtime = Runtime::new().map_err(|e| PortalError::Runtime(e.to_string()))?;
     let register = config.register;
     check_narrowing(&config).map_err(PortalError::Pair)?;
@@ -583,7 +764,9 @@ pub fn pair_with_code(
         // it. What the two calls here used to arrange -- register, then build a
         // second config so the pairing would not register again -- is what the
         // credential's own cell does.
-        let p2p = build_p2p_config(&config, key, register, None);
+        // **The key file is read after every refusal above**, which is what
+        // lets them be tested without one.
+        let p2p = build_p2p_config(&config, this_endpoint()?, register, None);
         let sdk = Sdk::open(p2p.clone())
             .with_deadlines(Deadlines::default().with_redeem(APP_PAIR_DEADLINE));
         // Whatever the user scanned, pasted or typed: a pairing URI, or the
@@ -834,17 +1017,17 @@ impl Drop for PortalSession {
 #[uniffi::export]
 pub fn connect(
     config: PortalConfig,
-    endpoint_key_pem: String,
     refresh_token: Option<String>,
     access_token_expires_at_unix: u64,
     observer: Option<Box<dyn SessionObserver>>,
     listen_port: u16,
 ) -> Result<Arc<PortalSession>, PortalError> {
-    let key = EndpointKey::from_pkcs8_pem(&endpoint_key_pem)
-        .map_err(|e| PortalError::InvalidKey(e.to_string()))?;
     check_narrowing(&config).map_err(PortalError::Connect)?;
     let local = SocketAddr::from(([127, 0, 0, 1], listen_port));
     check_port_free(local)?;
+    // After the refusals above, which is what lets them be tested without a
+    // key file.
+    let endpoint = this_endpoint()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -869,7 +1052,7 @@ pub fn connect(
     let shutdown = CancellationToken::new();
     // `register: false`, always -- see this function's own doc comment for
     // the stuck-key gap that leaves open.
-    let cfg = build_p2p_config(&config, key, false, auth0);
+    let cfg = build_p2p_config(&config, endpoint, false, auth0);
     let service = config.service.clone();
     let peer = (!config.expected_endpoint.is_empty()).then_some(config.expected_endpoint.clone());
 
@@ -1277,8 +1460,7 @@ mod tests {
             // only trimmed would read this as a pairing code.
             format!("https://link.example/t#{TICKET_TRANSFER_PREFIX}abcdefghijklmnop"),
         ] {
-            let pem = generate_endpoint_key_pem().expect("a key");
-            let said = pair_with_code(a_config(), pem, code.clone())
+            let said = pair_with_code(a_config(), code.clone())
                 .expect_err("a ticket is not a pairing code")
                 .to_string();
             assert!(said.contains("ticket"), "{code}: {said}");
@@ -1290,9 +1472,8 @@ mod tests {
     fn a_taken_fixed_port_fails_before_the_network() {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = taken.local_addr().unwrap().port();
-        let key = generate_endpoint_key_pem().unwrap();
         let started = std::time::Instant::now();
-        let err = connect(a_config(), key, None, 0, None, port)
+        let err = connect(a_config(), None, 0, None, port)
             .err()
             .expect("port is taken");
         assert!(

@@ -52,6 +52,9 @@ use crate::config::P2pConfig;
 use crate::secret::{create_secret, write_secret};
 
 mod rotation;
+
+/// This Endpoint's own key history, driven from an app's screen.
+pub mod app;
 pub use rotation::{
     carry_rotation_on, ActiveKeys, Advanced, CurrentKey, KeyInUse, LiveCarriers, Phase,
     RotateAnswer, Rotation, RotationCarriers, OLD_KEY_GRACE,

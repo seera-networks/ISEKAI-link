@@ -94,8 +94,8 @@ final class ViewerModel: ObservableObject {
 
     /// Ask the proxy which cameras this Endpoint may connect to.
     func refreshCameras() {
-        runControlPlane { config, pem, token in
-            let found = try listCameras(config: config, endpointKeyPem: pem, auth0Token: token)
+        runControlPlane { config, token in
+            let found = try listCameras(config: config, auth0Token: token)
             return { model in
                 model.cameras = found
                 model.cameraStatus = found.isEmpty ? "No cameras yet — pair with one below." : nil
@@ -120,12 +120,11 @@ final class ViewerModel: ObservableObject {
         // closure: the closure escapes, and everything else it needs arrives
         // as a parameter for exactly that reason.
         let device = thisDevice
-        runControlPlane { config, pem, token in
+        runControlPlane { config, token in
             // Pairing answers with the list as well, so there is no second
             // round trip to read back what it just changed.
             let paired = try pairWithCode(
                 config: config,
-                endpointKeyPem: pem,
                 auth0Token: token,
                 code: code,
                 label: device
@@ -187,12 +186,11 @@ final class ViewerModel: ObservableObject {
     /// The core blocks for an Identity round trip and a QUIC connection to the
     /// proxy, so none of it can run on the main thread.
     private func runControlPlane(
-        _ work: @escaping (ClientConfig, String, String) throws -> (ViewerModel) -> Void
+        _ work: @escaping (ClientConfig, String) throws -> (ViewerModel) -> Void
     ) {
         guard !isBusyWithCameras else { return }
-        let pem: String
         do {
-            pem = try EndpointKeyStore.loadOrCreate()
+            try EndpointKeyStore.open()
         } catch {
             cameraStatus = "Endpoint key: \(error.localizedDescription)"
             return
@@ -209,7 +207,7 @@ final class ViewerModel: ObservableObject {
             do {
                 let token = try await self.currentToken()
                 let apply = try await Task.detached(priority: .userInitiated) {
-                    try work(config, pem, token)
+                    try work(config, token)
                 }.value
                 apply(self)
             } catch {
@@ -244,7 +242,7 @@ final class ViewerModel: ObservableObject {
     /// Load the Endpoint identity and the saved token. Safe to call repeatedly.
     func prepare() {
         do {
-            endpointID = try endpointIdOf(pem: EndpointKeyStore.loadOrCreate())
+            endpointID = try EndpointKeyStore.open()
         } catch {
             errorMessage = "Endpoint key: \(error.localizedDescription)"
         }
@@ -255,6 +253,7 @@ final class ViewerModel: ObservableObject {
             auth0Token = stored
         }
         crossCheckKeyHistories()
+        refreshOwnKeyHistory()
     }
 
     private var isCrossChecking = false
@@ -306,9 +305,8 @@ final class ViewerModel: ObservableObject {
 
         settings.save()
 
-        let pem: String
         do {
-            pem = try EndpointKeyStore.loadOrCreate()
+            try EndpointKeyStore.open()
         } catch {
             fail("Endpoint key: \(error.localizedDescription)")
             return
@@ -335,7 +333,6 @@ final class ViewerModel: ObservableObject {
                     : nil
                 self.startConnecting(
                     config: config,
-                    endpointKeyPem: pem,
                     token: token,
                     provider: provider,
                     sink: sink
@@ -404,7 +401,6 @@ final class ViewerModel: ObservableObject {
 
     private func startConnecting(
         config: ClientConfig,
-        endpointKeyPem pem: String,
         token: String,
         provider: Auth0TokenProvider?,
         sink: ViewerSink
@@ -415,7 +411,6 @@ final class ViewerModel: ObservableObject {
             let result = Result {
                 try startSession(
                     config: config,
-                    endpointKeyPem: pem,
                     auth0Token: token,
                     auth0Provider: provider,
                     sink: sink
@@ -536,10 +531,91 @@ final class ViewerModel: ObservableObject {
         guard session == nil else { return }
         do {
             try EndpointKeyStore.reset()
-            endpointID = try endpointIdOf(pem: EndpointKeyStore.loadOrCreate())
+            endpointID = try EndpointKeyStore.open()
             errorMessage = nil
         } catch {
             errorMessage = "Endpoint key: \(error.localizedDescription)"
+        }
+        refreshOwnKeyHistory()
+    }
+
+    // MARK: - This Endpoint's own key history (key continuity P8c)
+
+    /// Where this app's key history stands; `nil` until first read.
+    @Published private(set) var ownKeyHistory: KeyHistoryView?
+    /// What the last key-history action said.
+    @Published private(set) var ownKeyHistoryMessage: String?
+    @Published private(set) var isBusyWithKeyHistory = false
+
+    /// Read where the key history stands -- handing it to the Proxy first, if
+    /// signed in and it has not taken it yet. At start, after issuing, and
+    /// after a connect.
+    func refreshOwnKeyHistory() {
+        let config = clientConfig()
+        Task {
+            let token = try? await self.currentToken()
+            let view = await Task.detached(priority: .utility) { () -> KeyHistoryView in
+                _ = try? EndpointKeyStore.open()
+                return keyHistory(config: config, auth0Token: token)
+            }.value
+            self.ownKeyHistory = view
+            if !view.said.isEmpty {
+                self.ownKeyHistoryMessage = view.said.joined(separator: "\n")
+            }
+        }
+    }
+
+    /// Off the main thread, one at a time, then read again.
+    private func keyHistoryAction(_ work: @escaping @Sendable (String?) throws -> String?) {
+        guard !isBusyWithKeyHistory else { return }
+        isBusyWithKeyHistory = true
+        Task {
+            let token = try? await self.currentToken()
+            do {
+                let said = try await Task.detached(priority: .userInitiated) {
+                    try work(token)
+                }.value
+                if let said { self.ownKeyHistoryMessage = said }
+            } catch {
+                self.ownKeyHistoryMessage = error.localizedDescription
+            }
+            self.isBusyWithKeyHistory = false
+            self.refreshOwnKeyHistory()
+        }
+    }
+
+    /// Issue the key history (seq 1), sealing the next key with `password`
+    /// typed twice. About a second of work on purpose; then handed over.
+    func issueOwnKeyHistory(password: String, again: String) {
+        keyHistoryAction { _ in
+            try EndpointKeyStore.open()
+            try issueKeyHistory(password: password, again: again)
+            return "Issued. Export the sealed next key and keep it, with the password, off this phone."
+        }
+    }
+
+    /// Whether `password` opens the sealed next key.
+    func checkOwnKeyHistoryPassword(_ password: String) {
+        keyHistoryAction { _ in checkKeyHistoryPassword(password: password) }
+    }
+
+    /// Write the sealed next key to a temporary file for the share sheet,
+    /// answering with it. It opens only with the password.
+    func stageSealedNextKey() throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("isekai-next-key.json")
+        try? FileManager.default.removeItem(at: url)
+        try exportSealedNextKey(dest: url.path)
+        return url
+    }
+
+    /// Hand the key history to every carrier again, those that refused it
+    /// included.
+    func sendOwnKeyHistoryAgain() {
+        let config = clientConfig()
+        keyHistoryAction { token in
+            guard let token else { throw AuthError.notSignedIn }
+            return sendKeyHistoryAgain(config: config, auth0Token: token).joined(separator: "\n")
         }
     }
 
@@ -634,6 +710,9 @@ final class ViewerModel: ObservableObject {
         connectionID = session.connectionId()
         // `onState(.connected)` may have landed already; do not walk it back.
         if phase == .connecting { phase = .connected }
+        // Connected, so signed in and online: the moment to hand the key
+        // history over if a carrier has not taken it yet.
+        refreshOwnKeyHistory()
     }
 
     private func fail(_ message: String) {
@@ -649,14 +728,12 @@ final class ViewerModel: ObservableObject {
 /// same base name for every call made from inside the type.
 private func startSession(
     config: ClientConfig,
-    endpointKeyPem: String,
     auth0Token: String,
     auth0Provider: Auth0TokenProvider?,
     sink: FrameSink
 ) throws -> ViewerSession {
     try connect(
         config: config,
-        endpointKeyPem: endpointKeyPem,
         auth0Token: auth0Token,
         auth0Provider: auth0Provider,
         sink: sink

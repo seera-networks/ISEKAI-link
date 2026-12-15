@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -38,6 +39,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -223,6 +226,8 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
             Text("Reset Endpoint key")
         }
 
+        KeyHistorySection(model)
+
         // --- Account (Auth0) ---------------------------------------------
         Text("Account", style = MaterialTheme.typography.titleMedium)
         if (authTokens != null) {
@@ -316,6 +321,87 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
             model.updateSettings { s -> s.copy(logFilter = it) }
         }
     }
+}
+
+/**
+ * This phone's own key history (key continuity P8c): issuing it with a
+ * password, checking that password, and saving the sealed next key off the
+ * phone. What `camera-client`'s "Key history" panel offers, rotation aside
+ * (P8c-2).
+ */
+@Composable
+private fun KeyHistorySection(model: ViewerModel) {
+    val view by model.keyHistory.collectAsState()
+    val said by model.keyHistoryMessage.collectAsState()
+    val busy by model.keyHistoryBusy.collectAsState()
+    var password by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    val saveSealed =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri != null) model.exportSealedNextKey(uri)
+        }
+
+    Text("Key history", style = MaterialTheme.typography.titleMedium)
+    val current = view
+    if (current == null) {
+        Text("Reading...", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    Text(current.status, style = MaterialTheme.typography.bodySmall)
+    current.rotation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    if (current.keyed && current.unissued) {
+        Text(
+            "Choose a password for this phone's next key. It is needed to replace the key one day, " +
+                "and cannot be recovered: write it down.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        PasswordField("Password", password) { password = it }
+        PasswordField("Password again", again) { again = it }
+        Button(
+            onClick = {
+                model.issueKeyHistory(password, again)
+                password = ""
+                again = ""
+            },
+            enabled = !busy && password.isNotEmpty() && again.isNotEmpty(),
+        ) { Text("Issue key history") }
+    } else if (current.keyed) {
+        PasswordField("Password", password) { password = it }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(
+                onClick = {
+                    model.checkKeyHistoryPassword(password)
+                    password = ""
+                },
+                enabled = !busy && password.isNotEmpty(),
+            ) { Text("Check password") }
+            Button(onClick = { saveSealed.launch("isekai-next-key.json") }, enabled = !busy) {
+                Text("Save sealed next key")
+            }
+        }
+        if (current.refused) {
+            Button(onClick = { model.sendKeyHistoryAgain() }, enabled = !busy) { Text("Send again") }
+        }
+    }
+    if (busy) Text("Working...", style = MaterialTheme.typography.bodySmall)
+    said?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun PasswordField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+    )
 }
 
 @Composable

@@ -69,10 +69,19 @@ import uniffi.portal_client_ffi.PortalSession
 import uniffi.portal_client_ffi.SessionObserver
 import uniffi.portal_client_ffi.SessionState
 import uniffi.portal_client_ffi.connect as portalConnect
-import uniffi.portal_client_ffi.endpointIdOf
-import uniffi.portal_client_ffi.generateEndpointKeyPem
+import uniffi.portal_client_ffi.KeyHistoryView
+import uniffi.portal_client_ffi.OpenedEndpoint
+import uniffi.portal_client_ffi.checkKeyHistoryPassword
+import uniffi.portal_client_ffi.exportSealedNextKey
+import uniffi.portal_client_ffi.issueKeyHistory
+import uniffi.portal_client_ffi.keyHistory
+import uniffi.portal_client_ffi.sendKeyHistoryAgain
+import uniffi.portal_client_ffi.openEndpoint
 import uniffi.portal_client_ffi.pairWithCode
 import java.io.File
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -347,6 +356,25 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * Open this app's Endpoint. **Before anything that uses the key**, the share
+ * service included.
+ *
+ * The key is a file the core keeps in this app's own directory, with its ID,
+ * key history and sealed next key beside it (key continuity P8c). Before
+ * that it was [legacyKeyFile] (`endpoint_key.pem`), and the first call moves
+ * it in -- so this app stays the Endpoint it was -- and then removes the old
+ * file: after a rotation it would be a retired key, and moving it in again
+ * would bring back an Endpoint that cannot sign. A key already moved in is
+ * kept, so calling this again is safe.
+ */
+internal fun openThisEndpoint(legacyKeyFile: File): OpenedEndpoint {
+    val legacy = legacyKeyFile.takeIf { it.exists() }?.readText()
+    val opened = openEndpoint(legacy)
+    if (legacy != null) legacyKeyFile.delete()
+    return opened
+}
+
 @Composable
 fun PortalScreen(keyFile: File, pairedFile: File) {
     val scope = rememberCoroutineScope()
@@ -356,23 +384,13 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     val isCompanionApp = context.resources.getBoolean(R.bool.is_companion)
     val authStore = remember { AuthStore.shared(context) }
 
-    // Endpoint key: generated once, persisted in plain internal storage
-    // (encryption is a nice-to-have this PoC skips, per the plan). `register`
-    // is true only for the launch that actually generates a fresh key.
-    var register by remember { mutableStateOf(false) }
-    var endpointKeyPem by remember {
-        mutableStateOf(
-            if (keyFile.exists()) {
-                keyFile.readText()
-            } else {
-                val pem = generateEndpointKeyPem()
-                keyFile.writeText(pem)
-                register = true
-                pem
-            }
-        )
-    }
-    var endpointId by remember { mutableStateOf(runCatching { endpointIdOf(endpointKeyPem) }.getOrDefault("")) }
+    // Endpoint key: a file the core keeps in this app's own directory, with
+    // its ID and key history beside it (key continuity P8c) -- see
+    // [openThisEndpoint]. `register` is true only for the launch that
+    // actually makes a fresh key.
+    val opened = remember { runCatching { openThisEndpoint(keyFile) } }
+    var register by remember { mutableStateOf(opened.getOrNull()?.made == true) }
+    val endpointId = opened.getOrNull()?.endpointId.orEmpty()
 
     val authTokens by authStore.tokens.collectAsState()
     val authWorking by authStore.isWorking.collectAsState()
@@ -643,7 +661,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             val s = withContext(Dispatchers.IO) {
                 portalConnect(
                     config = config.copy(auth0Token = token, service = backend.service),
-                    endpointKeyPem = endpointKeyPem,
                     refreshToken = stored?.refreshToken,
                     accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
                     // Any free port: this screen reads it back with localPort().
@@ -1009,7 +1026,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 val updated = withContext(Dispatchers.IO) {
                     pairWithCode(
                         config = config.copy(auth0Token = token, register = register),
-                        endpointKeyPem = endpointKeyPem,
                         code = pairingCode.trim(),
                     )
                 }
@@ -1223,6 +1239,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+
+                KeyHistorySection(config, signedIn = authTokens != null) { currentAuth0Token() }
             }
         }
         return
@@ -1721,6 +1739,148 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
 }
 
 /** Mirrors cameraclient's `LabeledField`, for the same consistent field look. */
+/**
+ * This app's own key history (key continuity P8c): issuing it with a
+ * password, checking that password, and saving the sealed next key off the
+ * phone -- what `portal-client --key-log` offers, rotation aside (P8c-2).
+ * Each read hands the history to the Proxy first if signed in and it has not
+ * taken it yet.
+ */
+@Composable
+private fun KeyHistorySection(config: PortalConfig, signedIn: Boolean, token: suspend () -> String) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var view by remember { mutableStateOf<KeyHistoryView?>(null) }
+    var said by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+
+    suspend fun withToken(): PortalConfig = config.copy(auth0Token = runCatching { token() }.getOrDefault(""))
+
+    fun refresh() {
+        scope.launch {
+            val signed = withToken()
+            val read = withContext(Dispatchers.IO) { keyHistory(signed) }
+            view = read
+            if (read.said.isNotEmpty()) said = read.said.joinToString("\n")
+        }
+    }
+
+    /** Off the main thread, one at a time, then read again. */
+    fun act(work: suspend () -> String?) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                work()?.let { said = it }
+            } catch (e: Exception) {
+                Log.e(TAG, "key history", e)
+                said = e.message ?: e.toString()
+            } finally {
+                busy = false
+            }
+            refresh()
+        }
+    }
+
+    // Again on signing in: that is when a history issued offline can be
+    // handed over.
+    LaunchedEffect(signedIn) { refresh() }
+    val saveSealed =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            act {
+                withContext(Dispatchers.IO) {
+                    val staged = File.createTempFile("next-key", ".json", context.cacheDir)
+                    try {
+                        exportSealedNextKey(staged.absolutePath)
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            staged.inputStream().use { it.copyTo(out) }
+                        } ?: error("could not open the chosen file")
+                    } finally {
+                        staged.delete()
+                    }
+                }
+                "Saved the sealed next key. Keep it, and the password, off this phone."
+            }
+        }
+
+    Text("Key history", style = MaterialTheme.typography.titleSmall)
+    val current = view ?: run {
+        Text("Reading…", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    Text(current.status, style = MaterialTheme.typography.bodySmall)
+    current.rotation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    if (current.keyed && current.unissued) {
+        Text(
+            "Choose a password for this phone's next key. It is needed to replace the key one day, " +
+                "and cannot be recovered: write it down.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        PasswordField("Password", password) { password = it }
+        PasswordField("Password again", again) { again = it }
+        Button(
+            onClick = {
+                val (first, second) = password to again
+                password = ""
+                again = ""
+                act {
+                    withContext(Dispatchers.IO) { issueKeyHistory(first, second) }
+                    "Issued. Save the sealed next key and keep it, with the password, off this phone."
+                }
+            },
+            enabled = !busy && password.isNotEmpty() && again.isNotEmpty(),
+        ) { Text("Issue key history") }
+    } else if (current.keyed) {
+        PasswordField("Password", password) { password = it }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(
+                onClick = {
+                    val typed = password
+                    password = ""
+                    act { withContext(Dispatchers.IO) { checkKeyHistoryPassword(typed) } }
+                },
+                enabled = !busy && password.isNotEmpty(),
+            ) { Text("Check password") }
+            Button(onClick = { saveSealed.launch("isekai-next-key.json") }, enabled = !busy) {
+                Text("Save sealed next key")
+            }
+        }
+        if (current.refused) {
+            Button(
+                onClick = {
+                    act {
+                        val signed = withToken()
+                        withContext(Dispatchers.IO) { sendKeyHistoryAgain(signed) }.joinToString("\n")
+                    }
+                },
+                enabled = !busy,
+            ) { Text("Send again") }
+        }
+    }
+    if (busy) Text("Working…", style = MaterialTheme.typography.bodySmall)
+    said?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun PasswordField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+    )
+}
+
 @Composable
 private fun LabeledField(
     label: String,

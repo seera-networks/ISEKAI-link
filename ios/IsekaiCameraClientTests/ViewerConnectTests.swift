@@ -29,8 +29,8 @@ final class ViewerConnectTests: XCTestCase {
 
         // A fresh key per run: the capability the peer issues is bound to this
         // Endpoint ID, and reusing one across runs would hide a mismatch.
-        let pem = try generateEndpointKeyPem()
-        let endpointID = try endpointIdOf(pem: pem)
+        try forgetEndpoint()
+        let endpointID = try openEndpoint(legacyPem: nil).endpointId
         let capability = try control.field("capability", of: control.request("issue \(endpointID)"))
 
         let config = ClientConfig(
@@ -59,7 +59,6 @@ final class ViewerConnectTests: XCTestCase {
         let sink = RecordingSink()
         let session = try IsekaiCameraClient.connect(
             config: config,
-            endpointKeyPem: pem,
             auth0Token: try XCTUnwrap(peer["token"], "hello: \(hello)"),
             // The token the harness supplies is fixed and the run is far shorter
             // than its lifetime, so there is nothing to renew from.

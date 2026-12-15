@@ -1020,6 +1020,41 @@ P3・P4・P6 と並行して進める。
   `ShareService`（バックグラウンドの共有）からは呼ばない: 分岐した相手への接続は
   `PairAgain` で止まり、再ペアリングを待つ（P8a）。
 
+**P8c の分け方（2026-12-15 決定）**: 鍵は**アプリ専用ディレクトリのファイルに移す**。P8c-1（鍵の
+ファイルと保存した ID、前の鍵の引き継ぎ、パスワードでの seq 1 の発行、封印ファイルの書き出し、
+Proxy への受け渡し）→ P8c-2（回転とその状態の表示）。
+
+**P8c-1 で入れたもの**:
+
+- **鍵はコアが持つファイルになった**: camera は `config_dir()/viewer-endpoint.pem`、portal は
+  `config_dir()/portal-endpoint.pem`。デスクトップと同じく、ID（`.id`）・鍵の履歴・封印した次の鍵が
+  隣に並ぶ。前は Kotlin・Swift が PEM を持ち（Android camera は `SecureStore`、portal は
+  `filesDir/endpoint_key.pem`、iOS は Keychain）、FFI の呼び出しごとに渡していた。それでは ID を
+  保存できず（P1b）、履歴も置けない。FFI の `endpoint_key_pem` 引数と
+  `generate_endpoint_key_pem` / `endpoint_id_of` は無くなった。
+- **`open_endpoint(legacy_pem)`**: アプリは起動時と鍵を使う操作の前に必ず呼ぶ。ファイルが無ければ、
+  前の鍵（`legacy_pem`）を移す（`isekai_p2p::adopt_endpoint_key`。同じ Endpoint のまま）か、
+  無ければ新しく作る。答えは `OpenedEndpoint { endpoint_id, made }`（`made` は登録が要る新しい
+  Endpoint。portal の `register` はこれで決める）。**移した後、アプリは前の写しを消す**: 回転の後は
+  退いた鍵で、もう一度移すと署名できない Endpoint が戻ってしまう。ファイルが既にあれば
+  `legacy_pem` は無視するので、何度呼んでも安全。
+- **`forget_endpoint()`**: 「Reset Endpoint key」。鍵・ID・履歴・封印ファイル・回転の記録を消す
+  （`isekai_p2p::forget_endpoint`）。
+- **鍵の履歴の操作**（`isekai_p2p::key_continuity::app`。両 FFI が同じものを呼ぶ）:
+  `key_history`（状態。トークンがあれば、まだ受け取っていない運び手に先に渡す）、
+  `issue_key_history(password, again)`（2 回の入力が違えば断る。強さを確かめ、seq 1 を発行し、
+  次の鍵を封印する。約 1 秒かかるように調整）、`check_key_history_password`、
+  `export_sealed_next_key(dest)`、`send_key_history_again`（断った運び手にも送り直す）。
+  パスワードは FFI の中で `Zeroizing` に包む。
+- **鍵のファイルを読むのは、ネットワークを使わない断りの後**: portal の `pair_with_code` /
+  `connect` の既存テストは、ネットワークに出る前に断られることを確かめる。その手前で鍵を読むと、
+  テストが開発機の設定ディレクトリに鍵を作ってしまう。
+- **アプリの画面**: Android の camera・portal、iOS の camera に「Key history」の欄。状態、未発行なら
+  パスワード 2 つと「Issue」、発行済みなら「Check password」と封印ファイルの保存（Android は
+  システムのファイル選択、iOS は共有シート）、運び手が断ったら「Send again」。履歴は起動時・
+  発行後・接続できたとき（portal はサインインしたとき）に読み直し、そのとき受け渡しも行う。
+  オフラインで発行した履歴は、次にサインインして読み直したときに渡る。
+
 ## 5. 設計の要点
 
 ### 5.1 ID と鍵を分ける

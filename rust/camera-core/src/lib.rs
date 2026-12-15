@@ -52,12 +52,13 @@ pub use video::{
 
 /// Re-exports of the P2P types the camera apps build on.
 pub use isekai_p2p::agent::{EndpointIdentity, EndpointToken, ObservedAddressWatch, RelayOptions};
+pub use isekai_p2p::{
+    adopt_endpoint_key, forget_endpoint, issue_endpoint_token, load_endpoint,
+    load_or_generate_endpoint, InitiatorSession, P2pConfig,
+};
 /// Signing in to Auth0 and staying signed in — what keeps a camera's Endpoint
 /// Token renewable for longer than one access token's lifetime.
 pub use isekai_p2p::{auth0, AssertionSource, Auth0TokenSource, Credential, StaticAuth0Token};
-pub use isekai_p2p::{
-    issue_endpoint_token, load_endpoint, load_or_generate_endpoint, InitiatorSession, P2pConfig,
-};
 // Named by `P2pConfig`'s own field, so an app that fills it in needs the type.
 /// This Endpoint's own key history (key continuity, P4).
 pub use isekai_p2p::key_continuity;

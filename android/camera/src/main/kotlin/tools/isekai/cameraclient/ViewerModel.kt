@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
@@ -11,6 +12,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
 import androidx.lifecycle.viewModelScope
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
@@ -31,8 +33,14 @@ import uniffi.isekai_client_ffi.PathStatus
 import uniffi.isekai_client_ffi.ViewerSession
 import uniffi.isekai_client_ffi.checkKeyHistories
 import uniffi.isekai_client_ffi.connect
-import uniffi.isekai_client_ffi.endpointIdOf
-import uniffi.isekai_client_ffi.generateEndpointKeyPem
+import uniffi.isekai_client_ffi.KeyHistoryView
+import uniffi.isekai_client_ffi.checkKeyHistoryPassword as ffiCheckKeyHistoryPassword
+import uniffi.isekai_client_ffi.exportSealedNextKey as ffiExportSealedNextKey
+import uniffi.isekai_client_ffi.forgetEndpoint
+import uniffi.isekai_client_ffi.issueKeyHistory as ffiIssueKeyHistory
+import uniffi.isekai_client_ffi.keyHistory as ffiKeyHistory
+import uniffi.isekai_client_ffi.openEndpoint
+import uniffi.isekai_client_ffi.sendKeyHistoryAgain as ffiSendKeyHistoryAgain
 import uniffi.isekai_client_ffi.listCameras
 import uniffi.isekai_client_ffi.pairWithCode
 
@@ -186,41 +194,149 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
     private fun prepareEndpointId() {
         viewModelScope.launch {
             try {
-                val pem = withContext(Dispatchers.Default) { loadOrCreateEndpointKeyPem() }
-                val id = withContext(Dispatchers.Default) { endpointIdOf(pem) }
+                val id = withContext(Dispatchers.IO) { openThisEndpoint() }
                 _uiState.value = _uiState.value.copy(endpointId = id)
             } catch (e: Exception) {
                 Log.e(TAG, "endpoint key", e)
                 _uiState.value = _uiState.value.copy(errorMessage = "Endpoint key: ${e.message}")
             }
+            refreshKeyHistory()
         }
     }
 
     /**
-     * The stored key, generating and persisting one on first use. Stored
-     * encrypted (see [SecureStore]) -- task 5's version kept this in a plain
-     * internal-storage file, which this replaces outright rather than
-     * migrating: an app this early in development has no installed base
-     * whose identity is worth preserving across the switch, and starting
-     * fresh exercises the real `register=true` path cleanly instead of
-     * always hitting the "already registered" case old test keys had built
-     * up.
+     * Open this app's Endpoint, and answer with its ID. **Before anything
+     * that uses the key**, every time.
+     *
+     * The key lives in a file in the app's own directory, with its ID, key
+     * history and sealed next key beside it (key continuity P8c). Before
+     * that it was in [SecureStore], and the first call moves it into the
+     * file -- so this app stays the Endpoint it was -- and then removes the
+     * old copy: after a rotation it would be a retired key, and moving it in
+     * again would bring back an Endpoint that cannot sign. A key already in
+     * the file is kept, so calling this again is safe, and it is what stops
+     * an operation racing the move from making a new key first.
      */
-    private fun loadOrCreateEndpointKeyPem(): String {
+    private fun openThisEndpoint(): String {
         val app = getApplication<Application>()
-        SecureStore.get(app, SecureStore.ENDPOINT_KEY_PEM)?.let { return it }
-        val pem = generateEndpointKeyPem()
-        SecureStore.set(app, SecureStore.ENDPOINT_KEY_PEM, pem)
-        return pem
+        val legacy = SecureStore.get(app, SecureStore.ENDPOINT_KEY_PEM)
+        val id = openEndpoint(legacy).endpointId
+        if (legacy != null) SecureStore.delete(app, SecureStore.ENDPOINT_KEY_PEM)
+        return id
     }
 
-    /** Forget the Endpoint key so the next connect mints a new identity. */
+    /** Forget the Endpoint (its key and key history) so the next connect mints a new identity. */
     fun resetEndpointKey() {
         if (session != null) return
-        SecureStore.delete(getApplication(), SecureStore.ENDPOINT_KEY_PEM)
-        _uiState.value = _uiState.value.copy(errorMessage = null)
-        prepareEndpointId()
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    SecureStore.delete(getApplication(), SecureStore.ENDPOINT_KEY_PEM)
+                    forgetEndpoint()
+                }
+                _uiState.value = _uiState.value.copy(errorMessage = null)
+            } catch (e: Exception) {
+                Log.e(TAG, "forget endpoint", e)
+                _uiState.value = _uiState.value.copy(errorMessage = "Endpoint key: ${e.message}")
+            }
+            prepareEndpointId()
+        }
     }
+
+    // --- This Endpoint's own key history (key continuity P8c) -----------------
+
+    private val _keyHistory = MutableStateFlow<KeyHistoryView?>(null)
+    /** Where this app's key history stands; `null` until first read. */
+    val keyHistory: StateFlow<KeyHistoryView?> = _keyHistory.asStateFlow()
+
+    private val _keyHistoryMessage = MutableStateFlow<String?>(null)
+    /** What the last key-history action said. */
+    val keyHistoryMessage: StateFlow<String?> = _keyHistoryMessage.asStateFlow()
+
+    private val _keyHistoryBusy = MutableStateFlow(false)
+    val keyHistoryBusy: StateFlow<Boolean> = _keyHistoryBusy.asStateFlow()
+
+    /**
+     * Read where the key history stands -- handing it to the Proxy first, if
+     * signed in and it has not taken it yet. At start, after issuing, and
+     * after a connect.
+     */
+    fun refreshKeyHistory() {
+        viewModelScope.launch {
+            val token = runCatching { currentToken() }.getOrNull()
+            val config = clientConfig(_settings.value)
+            val view = withContext(Dispatchers.IO) {
+                runCatching { openThisEndpoint() }
+                ffiKeyHistory(config, token)
+            }
+            _keyHistory.value = view
+            if (view.said.isNotEmpty()) _keyHistoryMessage.value = view.said.joinToString("\n")
+        }
+    }
+
+    /** Off the main thread, one at a time, saying what it said. */
+    private fun keyHistoryAction(work: suspend () -> String?) {
+        if (_keyHistoryBusy.value) return
+        _keyHistoryBusy.value = true
+        viewModelScope.launch {
+            try {
+                val said = work()
+                if (said != null) _keyHistoryMessage.value = said
+            } catch (e: Exception) {
+                Log.e(TAG, "key history", e)
+                _keyHistoryMessage.value = e.message ?: e.toString()
+            } finally {
+                _keyHistoryBusy.value = false
+            }
+            refreshKeyHistory()
+        }
+    }
+
+    /**
+     * Issue the key history (seq 1), sealing the next key with [password]
+     * typed twice. About a second of work on purpose; then handed over.
+     */
+    fun issueKeyHistory(password: String, again: String) =
+        keyHistoryAction {
+            withContext(Dispatchers.IO) {
+                openThisEndpoint()
+                ffiIssueKeyHistory(password, again)
+            }
+            "Issued. Save the sealed next key and keep it, with the password, off this phone."
+        }
+
+    /** Whether [password] opens the sealed next key. */
+    fun checkKeyHistoryPassword(password: String) =
+        keyHistoryAction { withContext(Dispatchers.IO) { ffiCheckKeyHistoryPassword(password) } }
+
+    /**
+     * Write the sealed next key to [dest], a document the person chose (the
+     * system's file picker). It opens only with the password.
+     */
+    fun exportSealedNextKey(dest: Uri) =
+        keyHistoryAction {
+            val app = getApplication<Application>()
+            withContext(Dispatchers.IO) {
+                val staged = File.createTempFile("next-key", ".json", app.cacheDir)
+                try {
+                    ffiExportSealedNextKey(staged.absolutePath)
+                    app.contentResolver.openOutputStream(dest)?.use { out ->
+                        staged.inputStream().use { it.copyTo(out) }
+                    } ?: error("could not open the chosen file")
+                } finally {
+                    staged.delete()
+                }
+            }
+            "Saved the sealed next key. Keep it, and the password, off this phone."
+        }
+
+    /** Hand the key history to every carrier again, those that refused it included. */
+    fun sendKeyHistoryAgain() =
+        keyHistoryAction {
+            val token = currentToken()
+            val config = clientConfig(_settings.value)
+            withContext(Dispatchers.IO) { ffiSendKeyHistoryAgain(config, token) }.joinToString("\n")
+        }
 
     // --- Cameras -----------------------------------------------------------
 
@@ -267,8 +383,8 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
 
     /** Ask the proxy which cameras this Endpoint may connect to. */
     fun refreshCameras() {
-        runControlPlane { config, pem, token ->
-            val found = listCameras(config, pem, token)
+        runControlPlane { config, token ->
+            val found = listCameras(config, token)
             val apply: () -> Unit = {
                 _cameras.value = found
                 _cameraStatus.value =
@@ -297,8 +413,8 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
     fun pair(rawCode: String) {
         val code = rawCode.trim()
         if (code.isEmpty()) return
-        runControlPlane { config, pem, token ->
-            val paired = pairWithCode(config, pem, token, code, thisDevice)
+        runControlPlane { config, token ->
+            val paired = pairWithCode(config, token, code, thisDevice)
             val apply: () -> Unit = {
                 _cameras.value = paired.cameras
                 // Pairing worked and the grant stands either way, but if
@@ -366,16 +482,16 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
      * core blocks for an Identity round trip and a QUIC connection to the
      * proxy, so none of it can run on the main thread.
      */
-    private fun runControlPlane(work: suspend (ClientConfig, String, String) -> () -> Unit) {
+    private fun runControlPlane(work: suspend (ClientConfig, String) -> () -> Unit) {
         if (_isBusyWithCameras.value) return
         _isBusyWithCameras.value = true
         _cameraStatus.value = null
         viewModelScope.launch {
             try {
-                val pem = withContext(Dispatchers.Default) { loadOrCreateEndpointKeyPem() }
+                withContext(Dispatchers.IO) { openThisEndpoint() }
                 val token = currentToken()
                 val config = clientConfig(_settings.value)
-                val apply = withContext(Dispatchers.Default) { work(config, pem, token) }
+                val apply = withContext(Dispatchers.Default) { work(config, token) }
                 apply()
             } catch (e: Exception) {
                 Log.e(TAG, "control plane", e)
@@ -416,7 +532,7 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                val pem = withContext(Dispatchers.Default) { loadOrCreateEndpointKeyPem() }
+                withContext(Dispatchers.IO) { openThisEndpoint() }
                 val token = currentToken()
                 val config = clientConfig(settingsSnapshot)
                 val sink = ModelFrameSink(generation)
@@ -424,7 +540,7 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
                 // dial to the proxy, so this cannot run on the main thread.
                 val newSession =
                     withContext(Dispatchers.Default) {
-                        connect(config, pem, token, null, sink)
+                        connect(config, token, null, sink)
                     }
                 if (generation != sessionGeneration) {
                     // Superseded (disconnect(), or another connect()) while
@@ -435,6 +551,9 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
                 }
                 session = newSession
                 reconnectAttempt = 0
+                // Connected, so signed in and online: the moment to hand the
+                // key history over if a carrier has not taken it yet.
+                refreshKeyHistory()
                 val current = _uiState.value
                 _uiState.value =
                     current.copy(

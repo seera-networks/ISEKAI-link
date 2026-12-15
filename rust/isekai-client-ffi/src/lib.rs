@@ -19,7 +19,7 @@ use camera_core::{
     new_registration, receive_frames_with, InitiatorSession, Narrowing, P2pConfig, PathEvent,
     RelayOptions, VideoRecvOptions,
 };
-use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
+use isekai_p2p_core::endpoint::EndpointIdentity;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -687,11 +687,7 @@ fn check_narrowing(config: &ClientConfig) -> Result<(), ClientError> {
 /// assigned into the config after building it, which the credential enum no
 /// longer allows — and that is the point of the enum: a config always says
 /// which credential it carries, with no window in which it says the wrong one.
-fn directory_config(
-    config: &ClientConfig,
-    endpoint_key_pem: &str,
-    auth0_token: String,
-) -> Result<P2pConfig, ClientError> {
+fn directory_config(config: &ClientConfig, auth0_token: String) -> Result<P2pConfig, ClientError> {
     apply_insecure_skip_verify(config.insecure_skip_verify);
     check_narrowing(config)?;
     Ok(P2pConfig {
@@ -702,7 +698,7 @@ fn directory_config(
         protocol: config.protocol.clone(),
         device_name: device_name_of(config),
         token_ttl: None,
-        endpoint: endpoint_of_pem(endpoint_key_pem)?,
+        endpoint: this_endpoint()?,
         narrowing: narrowing_of(config),
     })
 }
@@ -728,12 +724,8 @@ fn on_a_runtime<T>(
 /// normal answer: it means nothing has been paired with yet, not that anything
 /// failed.
 #[uniffi::export]
-pub fn list_cameras(
-    config: ClientConfig,
-    endpoint_key_pem: String,
-    auth0_token: String,
-) -> Result<Vec<Camera>, ClientError> {
-    let cfg = directory_config(&config, &endpoint_key_pem, auth0_token)?;
+pub fn list_cameras(config: ClientConfig, auth0_token: String) -> Result<Vec<Camera>, ClientError> {
+    let cfg = directory_config(&config, auth0_token)?;
     on_a_runtime(async move {
         let directory = camera_core::PeerDirectory::open(&cfg)
             .await
@@ -765,12 +757,11 @@ pub fn list_cameras(
 #[uniffi::export]
 pub fn pair_with_code(
     config: ClientConfig,
-    endpoint_key_pem: String,
     auth0_token: String,
     code: String,
     label: String,
 ) -> Result<Paired, ClientError> {
-    let cfg = directory_config(&config, &endpoint_key_pem, auth0_token)?;
+    let cfg = directory_config(&config, auth0_token)?;
     // Passed on as it is: a scanned URI names the camera's Endpoint, and
     // `PeerDirectory::pair` holds the pairing to it.
     let read = camera_core::PairingInput::parse(&code)
@@ -925,42 +916,206 @@ pub fn pairing_code_in_scan(scanned: String) -> Option<String> {
     camera_core::pairing_code_in_uri(&scanned).map(str::to_owned)
 }
 
-/// Generate a fresh Endpoint key, returned as a PKCS#8 PEM string.
-///
-/// The caller (Swift) must persist this securely — the iOS Keychain, device-only
-/// and non-synchronizing. It is long-lived key material that must never leave the
-/// device.
-#[uniffi::export]
-pub fn generate_endpoint_key_pem() -> Result<String, ClientError> {
-    EndpointKey::generate()
-        .to_pkcs8_pem()
-        .map_err(|e| ClientError::InvalidKey(e.to_string()))
+/// Where this app keeps its Endpoint key: a file in its own directory (key
+/// continuity P8c), beside its record of the cameras, with the key's ID,
+/// history, sealed next key and rotation next to it
+/// (`camera_core::key_continuity::KeyContinuity::beside`) -- the files
+/// `camera-client` keeps beside its key. Before P8c the key was in the app's
+/// keychain, which those files cannot be kept beside.
+fn endpoint_key_path() -> Result<std::path::PathBuf, ClientError> {
+    camera_core::privacy::config_dir()
+        .map(|dir| dir.join("viewer-endpoint.pem"))
+        .map_err(|e| ClientError::InvalidKey(format!("{e:#}")))
 }
 
-/// Derive the Endpoint ID (`ep:...`) from a PKCS#8 PEM key — the value the
-/// camera server authorizes when issuing a capability.
+/// The Endpoint this app is, from its key file -- made on first use.
 ///
-/// **The ID of an Endpoint whose first key this is** (seq 0). That is every
-/// key this app holds today, because nothing replaces one yet; once something
-/// does (`docs/pqc_key_continuity_plan.md`), the ID is the one stored the first
-/// time and this is only how that first value is made.
-#[uniffi::export]
-pub fn endpoint_id_of(pem: String) -> Result<String, ClientError> {
-    EndpointKey::from_pkcs8_pem(&pem)
-        .map(|k| k.derive_endpoint_id())
-        .map_err(|e| ClientError::InvalidKey(e.to_string()))
+/// **Through [`open_endpoint`] first**, which is what moves a key the app
+/// kept before into the file; reached here without it, an app that had one
+/// would come up as a new Endpoint.
+fn this_endpoint() -> Result<EndpointIdentity, ClientError> {
+    let path = endpoint_key_path()?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| ClientError::InvalidKey(format!("{}: {e}", dir.display())))?;
+    }
+    camera_core::load_or_generate_endpoint(&path)
+        .map_err(|e| ClientError::InvalidKey(format!("{e:#}")))
 }
 
-/// The Endpoint a PEM key from the app's store names.
+/// What [`open_endpoint`] found.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OpenedEndpoint {
+    /// This app's Endpoint ID (`ep:...`), as stored beside its key.
+    pub endpoint_id: String,
+    /// **The key was made by this call**: a new Endpoint, which has to be
+    /// registered with Identity before it can be issued a token.
+    pub made: bool,
+}
+
+/// Open this app's Endpoint, and answer with its ID (`ep:...`) -- what a
+/// camera server authorizes when issuing a capability. **Call it at start,
+/// before anything else here.**
 ///
-/// **As its first key**, which is what [`endpoint_id_of`] assumes too: the app
-/// does not store the ID beside the key yet. It has to before a key can be
-/// replaced, and the follow-up to P1 in `docs/pqc_key_continuity_plan.md` is
-/// where that is done.
-fn endpoint_of_pem(pem: &str) -> Result<EndpointIdentity, ClientError> {
-    EndpointKey::from_pkcs8_pem(pem)
-        .map(EndpointIdentity::first)
-        .map_err(|e| ClientError::InvalidKey(e.to_string()))
+/// The key is a file in the app's own directory (key continuity P8c). Where
+/// there is none yet:
+///
+/// - `legacy_pem` -- the key the app kept in its keychain before -- is moved
+///   into it, so the app stays the Endpoint it was. **Remove the keychain
+///   copy once this has answered**: after a rotation it is a retired key, and
+///   adopting it again would bring back an Endpoint that cannot sign.
+/// - with none, a new key is made (ES256): a new Endpoint.
+///
+/// A key already in the file is the Endpoint, whatever `legacy_pem` says.
+#[uniffi::export]
+pub fn open_endpoint(legacy_pem: Option<String>) -> Result<OpenedEndpoint, ClientError> {
+    // Neither moved in nor there before: this call made the key, and with it
+    // a new Endpoint that has yet to be registered.
+    let was_there = endpoint_key_path()?.exists();
+    let adopting = legacy_pem
+        .as_deref()
+        .is_some_and(|pem| !pem.trim().is_empty());
+    let made = !was_there && !adopting;
+    let path = endpoint_key_path()?;
+    let endpoint = match legacy_pem.filter(|pem| !pem.trim().is_empty()) {
+        Some(pem) => camera_core::adopt_endpoint_key(&path, &pem)
+            .map_err(|e| ClientError::InvalidKey(format!("{e:#}")))?,
+        None => this_endpoint()?,
+    };
+    Ok(OpenedEndpoint {
+        endpoint_id: endpoint.endpoint_id().to_owned(),
+        made,
+    })
+}
+
+/// Forget this app's Endpoint -- its key, ID, key history and sealed next
+/// key -- so the next [`open_endpoint`] makes a new one. **Not undoable**:
+/// every camera paired with the old Endpoint has to be paired again.
+#[uniffi::export]
+pub fn forget_endpoint() -> Result<(), ClientError> {
+    camera_core::forget_endpoint(&endpoint_key_path()?)
+        .map_err(|e| ClientError::InvalidKey(format!("{e:#}")))
+}
+
+/// Where this app's own key history stands ([`key_history`]).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KeyHistoryView {
+    /// There is a key. Without one, nothing else here applies.
+    pub keyed: bool,
+    /// Where the history stands, in words.
+    pub status: String,
+    /// **Not issued**: whoever holds the original key can still write this
+    /// Endpoint's history. Offer to issue it, with a password.
+    pub unissued: bool,
+    /// A carrier refused the history for good. Offer to send it again.
+    pub refused: bool,
+    /// A rotation under way, in words.
+    pub rotation: Option<String>,
+    /// What handing the history over just now said, a line per carrier.
+    pub said: Vec<String>,
+}
+
+impl From<camera_core::key_continuity::app::View> for KeyHistoryView {
+    fn from(view: camera_core::key_continuity::app::View) -> Self {
+        Self {
+            keyed: view.keyed,
+            status: view.status,
+            unissued: view.unissued,
+            refused: view.refused,
+            rotation: view.rotation,
+            said: view.said,
+        }
+    }
+}
+
+/// Where this app's own key history stands (key continuity P8c) -- **handing
+/// it over first** to the Proxy when `auth0_token` is given and a carrier has
+/// not taken it yet. Call it when the screen for it is shown, after issuing,
+/// and after a connect: it is how a history issued offline gets sent.
+///
+/// Blocking; call it off the main thread.
+#[uniffi::export]
+pub fn key_history(config: ClientConfig, auth0_token: Option<String>) -> KeyHistoryView {
+    let path = match endpoint_key_path() {
+        Ok(path) => path,
+        Err(e) => {
+            return KeyHistoryView {
+                keyed: false,
+                status: e.to_string(),
+                unissued: false,
+                refused: false,
+                rotation: None,
+                said: Vec::new(),
+            }
+        }
+    };
+    let cfg = auth0_token
+        .filter(|token| !token.is_empty())
+        .and_then(|token| directory_config(&config, token).ok());
+    on_a_runtime(
+        async move { Ok(camera_core::key_continuity::app::view(&path, cfg.as_ref()).await) },
+    )
+    .map(KeyHistoryView::from)
+    .unwrap_or_else(|e| KeyHistoryView {
+        keyed: false,
+        status: e.to_string(),
+        unissued: false,
+        refused: false,
+        rotation: None,
+        said: Vec::new(),
+    })
+}
+
+/// Issue this app's key history (seq 1), sealing its next key with
+/// `password`, typed twice as `again`. **About a second of work on purpose**:
+/// call it off the main thread. Nothing is sent; [`key_history`] with a token
+/// hands it over.
+#[uniffi::export]
+pub fn issue_key_history(password: String, again: String) -> Result<(), ClientError> {
+    let password = zeroize::Zeroizing::new(password);
+    let again = zeroize::Zeroizing::new(again);
+    camera_core::key_continuity::app::issue(
+        &endpoint_key_path()?,
+        password.as_bytes(),
+        again.as_bytes(),
+    )
+    .map_err(ClientError::InvalidArgument)
+}
+
+/// Whether `password` opens this app's sealed next key, in words -- worth
+/// checking before the day it is needed. About a second; off the main thread.
+#[uniffi::export]
+pub fn check_key_history_password(password: String) -> String {
+    let password = zeroize::Zeroizing::new(password);
+    match endpoint_key_path() {
+        Ok(path) => camera_core::key_continuity::app::check(&path, password.as_bytes()),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Copy this app's sealed next key to `dest` -- a file the app then hands to
+/// the person to keep **off this device** (a share sheet, Files). It opens
+/// only with the password, and is what lets the history go on if this device
+/// is lost.
+#[uniffi::export]
+pub fn export_sealed_next_key(dest: String) -> Result<(), ClientError> {
+    camera_core::key_continuity::app::export(&endpoint_key_path()?, std::path::Path::new(&dest))
+        .map_err(ClientError::InvalidArgument)
+}
+
+/// Hand this app's key history to its carriers again, those that refused it
+/// included -- for after fixing what a refusal was about. A line per carrier.
+/// Blocking; off the main thread.
+#[uniffi::export]
+pub fn send_key_history_again(config: ClientConfig, auth0_token: String) -> Vec<String> {
+    let (path, cfg) = match endpoint_key_path()
+        .and_then(|path| Ok((path, directory_config(&config, auth0_token)?)))
+    {
+        Ok(found) => found,
+        Err(e) => return vec![e.to_string()],
+    };
+    on_a_runtime(async move { Ok(camera_core::key_continuity::app::send_again(&path, &cfg).await) })
+        .unwrap_or_else(|e| vec![e.to_string()])
 }
 
 /// Connect over the P2P relay and start streaming.
@@ -970,7 +1125,7 @@ fn endpoint_of_pem(pem: &str) -> Result<EndpointIdentity, ClientError> {
 /// hold for the duration and its `connection_id`.
 ///
 /// `auth0_token` is the user's Auth0 access token (obtained via the app's
-/// login); `endpoint_key_pem` is the PKCS#8 PEM from the Keychain.
+/// login). The Endpoint key is the app's key file ([`open_endpoint`]).
 ///
 /// `auth0_provider` is what keeps the session alive past that token's few hours —
 /// see [`Auth0TokenProvider`]. Passing `None` keeps the old behaviour, where the
@@ -978,7 +1133,6 @@ fn endpoint_of_pem(pem: &str) -> Result<EndpointIdentity, ClientError> {
 #[uniffi::export]
 pub fn connect(
     config: ClientConfig,
-    endpoint_key_pem: String,
     auth0_token: String,
     auth0_provider: Option<Box<dyn Auth0TokenProvider>>,
     sink: Box<dyn FrameSink>,
@@ -990,7 +1144,7 @@ pub fn connect(
     // layer. Production leaves it unset so real certificates are validated.
     apply_insecure_skip_verify(config.insecure_skip_verify);
 
-    let endpoint = endpoint_of_pem(&endpoint_key_pem)?;
+    let endpoint = this_endpoint()?;
     check_narrowing(&config)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

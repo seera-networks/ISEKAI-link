@@ -22,6 +22,7 @@ struct ContentView: View {
                 camerasSection
                 serverSection
                 authSection
+                KeyHistorySection(model: model)
                 manualTokenSection
                 developmentSection
                 logSection
@@ -383,6 +384,79 @@ private struct PathRow: View {
                 Text("not available")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// This phone's own key history (key continuity P8c): issuing it with a
+/// password, checking that password, and sharing the sealed next key off the
+/// phone -- what `camera-client`'s "Key history" panel offers, rotation aside
+/// (P8c-2).
+private struct KeyHistorySection: View {
+    @ObservedObject var model: ViewerModel
+    @State private var password = ""
+    @State private var again = ""
+    @State private var sealedFile: URL?
+    @State private var exportError: String?
+
+    var body: some View {
+        Section("Key history") {
+            if let view = model.ownKeyHistory {
+                Text(view.status).font(.footnote)
+                if let rotation = view.rotation {
+                    Text(rotation).font(.footnote)
+                }
+                if view.keyed && view.unissued {
+                    Text("Choose a password for this phone's next key. It is needed to replace "
+                         + "the key one day, and cannot be recovered: write it down.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    SecureField("Password", text: $password)
+                    SecureField("Password again", text: $again)
+                    Button("Issue key history") {
+                        model.issueOwnKeyHistory(password: password, again: again)
+                        password = ""
+                        again = ""
+                    }
+                    .disabled(model.isBusyWithKeyHistory || password.isEmpty || again.isEmpty)
+                } else if view.keyed {
+                    SecureField("Password", text: $password)
+                    Button("Check password") {
+                        model.checkOwnKeyHistoryPassword(password)
+                        password = ""
+                    }
+                    .disabled(model.isBusyWithKeyHistory || password.isEmpty)
+                    Button("Prepare the sealed next key") {
+                        do {
+                            sealedFile = try model.stageSealedNextKey()
+                            exportError = nil
+                        } catch {
+                            exportError = error.localizedDescription
+                        }
+                    }
+                    .disabled(model.isBusyWithKeyHistory)
+                    if let sealedFile {
+                        ShareLink(item: sealedFile) {
+                            Label("Share the sealed next key", systemImage: "square.and.arrow.up")
+                        }
+                        Text("Keep it, and the password, off this phone.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    if view.refused {
+                        Button("Send again") { model.sendOwnKeyHistoryAgain() }
+                            .disabled(model.isBusyWithKeyHistory)
+                    }
+                }
+            } else {
+                Text("Reading…").font(.footnote)
+            }
+            if model.isBusyWithKeyHistory {
+                ProgressView()
+            }
+            if let said = exportError ?? model.ownKeyHistoryMessage {
+                Text(said).font(.footnote)
             }
         }
     }
