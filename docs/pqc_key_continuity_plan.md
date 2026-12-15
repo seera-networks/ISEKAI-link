@@ -900,7 +900,19 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   新しい鍵にだけ効き、別の種類の**最初の鍵**が既にあれば断る（回転は `--key-log`）。回転で
   移った鍵は同じ Endpoint なので照らさない（`--key-alg es256` のままのサービスが回転の後も
   起動する。レビューで変更）。作った後に照らすので、同時に起動した別のプロセスが別の種類で
-  作った鍵も断る。`--agent` の鍵にも
+  作った鍵も断る。断るときの案内は向きで変える（#508）: ES256 → ML-DSA-65 は回転を勧め、
+  ML-DSA-65 → ES256 は戻る道が無い（次の鍵はいつも ML-DSA-65 で封印され、Identity は ES256 へ
+  回転しない）ので、ES256 の鍵は新しい Endpoint だと言う。前は両方向で回転を勧めていた。
+- **テストベッドで確かめた（2026-12-15、main 724a1bf、Identity `ENDPOINT_KEY_ALGS=ES256,ML-DSA-65`）**:
+  - `--key-alg ml-dsa-65` の portal-server（M1）は登録して `ready`。鍵ファイルは
+    `{"alg":"ML-DSA-65",…}` で `.id` がある。Identity の `key_alg` も ML-DSA-65。
+  - **ML-DSA の起点の seq 1 を Proxy と Identity の両方が受け取った**（`prev_jwk` と `new_jwk` が
+    どちらも AKP ML-DSA-65）。
+  - portal-client: ES256 の CE は seq 1 の前に M1 の ML-DSA-65 の鍵へ seq 0 で固定し、後で
+    seq 1 へ進んだ。`--key-alg ml-dsa-65` の CM は ML-DSA-65 で登録し、ペアリングで seq 1 を
+    受け取り、自分の `--key-log init` も通った。どちらも転送し、直接経路へ移った。
+  - 見つかったのは #508 だけ（`--key-alg es256` を ML-DSA-65 の鍵に向けたときの案内が、届かない
+    回転を勧めていた。コードを読んで判明し、回転は試していない）。panic は無し。`--agent` の鍵にも
   効く。`--key-log` と一緒には使えない。ML-DSA-87 は作らない。SDK（`isekai-sdk`）には
   まだ出していない（独自の版の線なので、出すときに版を上げる）。
 - **テストベッドで確かめた（2026-12-14、main c57bc6f）**:

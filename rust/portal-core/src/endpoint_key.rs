@@ -51,11 +51,25 @@ fn check(alg: Option<KeyAlg>) -> anyhow::Result<()> {
     }
 }
 
+/// Why `--key-alg` was refused, and **the way on that exists in that
+/// direction** (#508): a rotation moves a key to ML-DSA-65 -- every next key
+/// is sealed as one, and Identity never rotates to ES256 -- so it is the way
+/// from ES256 to ML-DSA-65 and no way back.
 fn mismatch(path: &Path, held: KeyAlg, asked: KeyAlg) -> String {
+    let way_on = match asked {
+        KeyAlg::MlDsa65 => format!(
+            "to move it to {asked}, rotate it with --key-log (init, then rotate), which keeps \
+             the Endpoint"
+        ),
+        _ => format!(
+            "nothing moves an Endpoint back to {asked}: a rotation only goes to ML-DSA-65. An \
+             {asked} key would be a new Endpoint -- a new key file and ID, registered and \
+             paired again"
+        ),
+    };
     format!(
         "the Endpoint key at {} is already {held}, and --key-alg {asked} only chooses what a \
-         new key is. Drop --key-alg to use this key; to move it to {asked}, rotate it with \
-         --key-log (init, then rotate), which keeps the Endpoint. A new key is a new Endpoint",
+         new key is. Drop --key-alg to use this key; {way_on}",
         path.display()
     )
 }
@@ -95,10 +109,27 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("already ML-DSA-65"), "{e}");
+        // No rotation reaches ES256, so none is advised (#508).
+        assert!(!e.contains("--key-log"), "{e}");
+        assert!(e.contains("new Endpoint"), "{e}");
         assert_eq!(
             isekai_p2p::load_endpoint(&path).unwrap().endpoint_id(),
             made.endpoint_id()
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// An ES256 first key asked to be ML-DSA-65 is pointed at the rotation
+    /// that gets it there.
+    #[test]
+    fn an_es256_key_asked_for_as_ml_dsa_is_pointed_at_a_rotation() {
+        let path = scratch("to-ml-dsa");
+        load_or_generate(&path, None).unwrap();
+        let e = load_or_generate(&path, Some(KeyAlg::MlDsa65))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("already ES256"), "{e}");
+        assert!(e.contains("--key-log (init, then rotate)"), "{e}");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
