@@ -566,7 +566,7 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
                 val token = currentToken()
                 // What failed may be the listener itself, which a camera that
                 // restarted has replaced (#536).
-                val target = if (lookUpListener) currentListener(settingsSnapshot, token) else settingsSnapshot
+                val target = if (lookUpListener) currentListener(settingsSnapshot, token, generation) else settingsSnapshot
                 if (generation != sessionGeneration) return@launch
                 val config = clientConfig(target)
                 val sink = ModelFrameSink(generation)
@@ -634,10 +634,16 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
     private suspend fun currentListener(
         s: ViewerSettings,
         token: String,
+        generation: Int,
     ): ViewerSettings {
         val owner = s.expectedEndpoint.trim()
         if (owner.isEmpty() || s.capability.isNotBlank()) return s
         val found = withContext(Dispatchers.Default) { listCameras(clientConfig(s), token) }
+        // **Nothing written once the attempt is over.** A Disconnect during
+        // the lookup, then another camera picked or a listener typed, is the
+        // user's choice; this answer is about the camera before it. The
+        // caller drops the attempt on the same test.
+        if (generation != sessionGeneration) return s
         _cameras.value = found
         val theirs = found.filter { it.ownerEndpoint == owner }
         val camera =
@@ -647,7 +653,9 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
         if (camera.listenerId == s.listenerId.trim()) return s
         Log.i(TAG, "the camera's listener is now ${camera.listenerId} (was ${s.listenerId})")
         val moved = s.copy(listenerId = camera.listenerId)
-        updateSettings { it.copy(listenerId = camera.listenerId) }
+        // Only over the camera this looked up: the settings may have moved on
+        // without the attempt ending (a field edited while it dials).
+        updateSettings { if (it.expectedEndpoint.trim() == owner) it.copy(listenerId = camera.listenerId) else it }
         return moved
     }
 
