@@ -243,7 +243,12 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
 
     /** Forget the Endpoint (its key and key history) so the next connect mints a new identity. */
     fun resetEndpointKey() {
-        if (session != null) return
+        // **Not while a connection is being made, either** (#522 review):
+        // `session` stays null for the whole dial, and a scheduled reconnect
+        // dials on its own -- both with the key this would delete.
+        val phase = _uiState.value.phase
+        val settled = phase == Phase.IDLE || phase == Phase.CLOSED || phase == Phase.FAILED
+        if (session != null || !settled || reconnectJob?.isActive == true) return
         viewModelScope.launch {
             try {
                 withContext(Dispatchers.IO) {

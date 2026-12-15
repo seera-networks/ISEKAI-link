@@ -31,6 +31,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -228,11 +229,16 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
         // pairings and its key history, with nothing to undo it.
         var confirmReset by remember { mutableStateOf(false) }
         val keyHistory by model.keyHistory.collectAsState()
+        // A connection that starts while the question is open -- a scheduled
+        // reconnect -- takes it away: the answer would be to a different state.
+        LaunchedEffect(connected) { if (connected) confirmReset = false }
         Button(onClick = { confirmReset = true }, enabled = !connected) {
             Text("Reset Endpoint key")
         }
-        if (confirmReset) {
-            val issued = keyHistory?.let { it.keyed && !it.unissued } == true
+        if (confirmReset && !connected) {
+            // `null` until the history has been read: then it is not known
+            // whether one was issued, and the warning says so.
+            val issued = keyHistory?.let { it.keyed && !it.unissued }
             AlertDialog(
                 onDismissRequest = { confirmReset = false },
                 title = { Text("Reset the Endpoint key?") },
@@ -352,18 +358,25 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
  */
 private fun resetWarning(
     endpointId: String,
-    issued: Boolean,
+    issued: Boolean?,
 ): String =
     buildString {
         append("This phone becomes a new Endpoint, and cannot become this one again. ")
         if (endpointId.isNotEmpty()) append("$endpointId is gone, ")
         else append("This Endpoint is gone, ")
         append("and with it every pairing: each camera has to be paired again.")
-        if (issued) {
-            append(
-                " Its key history goes too, and the sealed next key saved for it -- " +
-                    "on this phone or elsewhere -- is of no use any more.",
-            )
+        when (issued) {
+            true ->
+                append(
+                    " Its key history goes too, and the sealed next key saved for it -- " +
+                        "on this phone or elsewhere -- is of no use any more.",
+                )
+            null ->
+                append(
+                    " If a key history was issued for it, that goes too, and the sealed next " +
+                        "key saved for it -- on this phone or elsewhere -- is of no use any more.",
+                )
+            false -> {}
         }
     }
 

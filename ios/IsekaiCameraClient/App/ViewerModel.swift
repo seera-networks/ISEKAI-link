@@ -77,6 +77,11 @@ final class ViewerModel: ObservableObject {
 
     var isConnected: Bool { session != nil }
 
+    /// Whether the Endpoint key can be reset now: not while a connection is
+    /// up, nor while one is being made -- `session` stays nil for the whole
+    /// dial, which uses the key a reset would delete (#522 review).
+    var canResetEndpoint: Bool { session == nil && phase != .connecting }
+
     /// A camera and a credential are enough. The capability is not required —
     /// leaving it empty is what connects on the standing grant that pairing
     /// creates, and filling it in is the older hand-carried route.
@@ -528,7 +533,7 @@ final class ViewerModel: ObservableObject {
     /// Forget the Endpoint key and mint a new identity. Any capability the
     /// camera server issued for the old Endpoint ID stops matching.
     func resetEndpointKey() {
-        guard session == nil else { return }
+        guard canResetEndpoint else { return }
         do {
             try EndpointKeyStore.reset()
             endpointID = try EndpointKeyStore.open()
