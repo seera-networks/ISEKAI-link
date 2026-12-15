@@ -31,6 +31,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -395,18 +396,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // Shown, with a way out: nothing that uses the key works until it opens,
     // and a key kept before that cannot be read fails the same way each start.
     val openError = opened.exceptionOrNull()?.let { it.message ?: it.toString() }
-    fun openAgain() {
-        opened = runCatching { openThisEndpoint(keyFile) }
-    }
-    // A new Endpoint: the server has to be paired with again.
-    fun startAsNewEndpoint() {
-        opened = runCatching {
-            keyFile.delete()
-            forgetEndpoint()
-            openThisEndpoint(keyFile)
-        }
-        register = opened.getOrNull()?.made == true
-    }
 
     val authTokens by authStore.tokens.collectAsState()
     val authWorking by authStore.isWorking.collectAsState()
@@ -472,6 +461,31 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         )
     }
     var paired by remember { mutableStateOf(pairedEndpoint.isNotEmpty()) }
+
+    // The two ways on from a key that would not open (#530).
+    fun openAgain() {
+        opened = runCatching { openThisEndpoint(keyFile) }
+        // A key made by this open is new to Identity, and has to be
+        // registered at pairing -- whatever the failed first open left here.
+        if (opened.getOrNull()?.made == true) register = true
+    }
+    // A new Endpoint: the server has to be paired with again.
+    fun startAsNewEndpoint() {
+        opened = runCatching {
+            keyFile.delete()
+            forgetEndpoint()
+            openThisEndpoint(keyFile)
+        }
+        register = opened.getOrNull()?.made == true
+        if (opened.isSuccess) {
+            // **The pairing goes with the old Endpoint**: the server's grant
+            // names it, not this one. Left in place, LocalLine offered Connect
+            // against a server this key was never paired with.
+            runCatching { pairedFile.delete() }
+            paired = false
+            config = config.copy(expectedEndpoint = "")
+        }
+    }
     var session by remember { mutableStateOf<PortalSession?>(null) }
 
     /**
@@ -1276,7 +1290,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     var idDialog by remember { mutableStateOf(false) }
     var detailsDialog by remember { mutableStateOf(false) }
     var modelDialog by remember { mutableStateOf(false) }
-    var keyHistoryDialog by remember { mutableStateOf(false) }
+    // Saveable: "Save sealed next key" leaves for the system's file picker,
+    // and an Activity recreated meanwhile has to bring the dialog -- and the
+    // launcher inside it that takes the picker's answer -- back.
+    var keyHistoryDialog by rememberSaveable { mutableStateOf(false) }
 
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
