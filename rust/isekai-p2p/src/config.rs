@@ -1392,12 +1392,15 @@ fn retry_delay(failures: u32) -> Duration {
 /// its id is derived from its keypair and the same key cannot be registered
 /// twice, so the answer is a new key registered under the organization.
 ///
-/// **Except with a key rotated to** (#521). Then the likelier reading is the
-/// plain one: Identity still holds an earlier key of this Endpoint, and has
-/// not switched to the one signing -- a rotation that reached the Proxy and
-/// not Identity, or one made by another tool. A new key would throw away an
-/// Endpoint that is fine, so the advice is to finish the rotation or start
-/// with the key Identity holds.
+/// **Not with a key the ID was not derived from** (#521) -- normally one the
+/// Endpoint rotated to. Then there is a likelier reading to rule out first:
+/// Identity still holds an earlier key of this Endpoint and has not switched
+/// to the one signing (a rotation that reached the Proxy and not Identity, or
+/// one made by another tool). Making a new key on the tenant reading would
+/// throw away an Endpoint that is fine, so that reading comes first and the
+/// tenant one after it -- a rotated Endpoint can meet a changed sign-in too.
+/// Nothing here claims a rotation it has not seen: a key copied beside
+/// another Endpoint's `.id` looks the same from here.
 fn pop_failure_advice(error: &IdentityError, cfg: &P2pConfig) -> Option<String> {
     if error.kind().as_deref() != Some("pop-signature-invalid") {
         return None;
@@ -1406,15 +1409,19 @@ fn pop_failure_advice(error: &IdentityError, cfg: &P2pConfig) -> Option<String> 
         return Some(format!(
             // Worded apart from the tenant advice below on purpose: the phone
             // app matches that one's opening words to answer with a sign-in
-            // hint, which is not this.
-            "Identity did not accept the {} key {} signed with (thumbprint {}). That key is \
-             one this Endpoint rotated to, so the likely cause is that Identity has not \
-             switched to it yet and still holds an earlier key -- a rotation handed to the \
-             proxy but not yet to Identity, or one made by another tool. Hand the rotation to \
-             Identity (a rotation this program started is carried on at its next start), or \
-             start with the key Identity holds in the key file. Do not make a new key: that \
-             would be a new Endpoint, and everything paired with this one would have to pair \
-             again",
+            // hint, which is not the first thing to check here.
+            "Identity did not accept the {} key {} signed with (thumbprint {}). That is not \
+             the key this Endpoint's ID was derived from -- normally because the Endpoint \
+             rotated to it -- so check first whether Identity has switched to it: see where \
+             the key history and its rotation stand (`--key-log status`, or the Key history \
+             panel). A rotation handed to the proxy and not yet to Identity is carried on at \
+             the next start if this program started it; one made by another tool has to be \
+             finished by that tool. Identity gives the same answer for an Endpoint it does not \
+             find in the tenant the Auth0 token names, so if Identity holds this key and you \
+             have signed in to another organization or a personal account since, the way on \
+             is a new key registered under the sign-in you mean. That is a new Endpoint, and \
+             everything paired with this one has to pair again, so rule out the rotation \
+             first",
             cfg.endpoint.alg(),
             cfg.endpoint.endpoint_id(),
             cfg.endpoint.jkt(),
@@ -1812,11 +1819,12 @@ mod tests {
         assert!(!is_permanent(&other));
     }
 
-    /// **With a key rotated to, a new key is the wrong advice** (#521): the
-    /// likelier cause is an Identity that has not switched to it yet, and a
-    /// new key would throw the Endpoint away.
+    /// **With a key rotated to, a new key is not the first advice** (#521):
+    /// the likelier cause is an Identity that has not switched to it yet, and
+    /// a new key would throw the Endpoint away. The tenant reading is still
+    /// given, after it -- a rotated Endpoint can meet a changed sign-in too.
     #[test]
-    fn a_rotated_key_is_told_to_finish_the_rotation_not_to_start_over() {
+    fn a_rotated_key_is_told_to_check_the_rotation_before_starting_over() {
         let first = EndpointIdentity::generate();
         let rotated = EndpointIdentity::new(
             first.endpoint_id(),
@@ -1831,10 +1839,16 @@ mod tests {
         let text = pop_failure_advice(&problem(401, "pop-signature-invalid"), &cfg)
             .expect("this one is explained");
         assert!(text.contains(first.endpoint_id()), "{text}");
-        assert!(text.contains("rotated to"), "{text}");
         assert!(text.contains(&cfg.endpoint.jkt()), "{text}");
-        assert!(text.contains("Do not make a new key"), "{text}");
-        assert!(!text.contains("tenant"), "{text}");
+        assert!(text.contains("--key-log status"), "{text}");
+        let rotation = text.find("rotated to").expect("the rotation is named");
+        let tenant = text.find("tenant").expect("the tenant reading is kept");
+        let new_key = text.find("new key").expect("and its way on");
+        assert!(
+            rotation < tenant && tenant < new_key,
+            "rotation first: {text}"
+        );
+        assert!(text.ends_with("rule out the rotation first"), "{text}");
         // What the phone app matches to answer with a sign-in hint instead.
         assert!(!text.contains("Identity could not verify"), "{text}");
     }
