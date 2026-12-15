@@ -53,8 +53,11 @@ pub use auth::{
 };
 pub use config::{
     endpoint_id_path, issue_endpoint_token, list_policies, load_endpoint,
-    load_or_generate_endpoint, policy_stream, proxy_client, P2pConfig, PolicyStream,
+    load_or_generate_endpoint, load_or_generate_endpoint_with, policy_stream, proxy_client,
+    P2pConfig, PolicyStream,
 };
+/// What [`load_or_generate_endpoint_with`] makes a new key as.
+pub use isekai_p2p_core::endpoint::KeyAlg;
 // **Named by `SessionError::Relay`**, so a caller that matches on it needs
 // this type too -- and a caller of `isekai-sdk` needs it without naming
 // `isekai-p2p-core` (D2 = B).

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use argh::FromArgs;
 use isekai_p2p::agent::{set_excluded_local_prefixes, ExcludedPrefixes};
-use isekai_p2p::{load_or_generate_endpoint, P2pConfig};
+use isekai_p2p::P2pConfig;
 use portal_core::server::Protocol;
 use tokio_util::sync::CancellationToken;
 
@@ -163,6 +163,13 @@ struct Args {
     /// refused with --agent, whose key never reaches the filesystem
     #[argh(option)]
     key: Option<PathBuf>,
+    /// what a new Endpoint key is made as: es256 (the default) or ml-dsa-65,
+    /// for --key and for --agent's. Only for a key not made yet, and refused
+    /// for one that is another kind -- `--key-log rotate` moves a key to
+    /// ML-DSA-65 and keeps the Endpoint. ML-DSA-65 needs an Identity that
+    /// registers it
+    #[argh(option)]
+    key_alg: Option<isekai_p2p::KeyAlg>,
     /// run one task as the signed-in person, under a key that lives only for
     /// it. Needs --auth0-tokens, and refuses --key
     #[argh(switch)]
@@ -501,6 +508,7 @@ fn check_key_logs_alone(args: &Args) -> anyhow::Result<()> {
         ("--register", args.register),
         ("--device-name", args.device_name.is_some()),
         ("--key", args.key.is_some()),
+        ("--key-alg", args.key_alg.is_some()),
         ("--agent", args.agent),
         ("--gateway", !args.gateway.is_empty()),
         ("--task", args.task.is_some()),
@@ -573,6 +581,7 @@ fn key_log_alone(args: &Args) -> anyhow::Result<()> {
          it has no history"
     );
     let given = [
+        ("--key-alg", args.key_alg.is_some()),
         ("--login", args.login),
         ("--organization", args.organization.is_some()),
         ("--device-code", args.device_code),
@@ -896,7 +905,7 @@ async fn run(
     // looking like a working one. `load_or_generate_endpoint` writes, so agent
     // mode does not call it.
     let key = if args.agent {
-        let key = isekai_p2p::agent::EndpointIdentity::generate();
+        let key = portal_core::endpoint_key::generate(args.key_alg)?;
         tracing::info!(
             endpoint_id = %key.endpoint_id(),
             task = args.task.as_deref().unwrap_or("-"),
@@ -912,7 +921,7 @@ async fn run(
         if !key_path.exists() {
             tracing::info!(path = %key_path.display(), "generating a new Endpoint key");
         }
-        load_or_generate_endpoint(&key_path)?
+        portal_core::endpoint_key::load_or_generate(&key_path, args.key_alg)?
     };
     if args.whoami {
         // Before any network call: this is what the operator needs in order to
@@ -2735,6 +2744,7 @@ mod tests {
             &["--relays"],
             &["--register"],
             &["--endpoints"],
+            &["--key-alg", "ml-dsa-65"],
         ] {
             let mut given = vec!["--key-log", "status"];
             given.extend_from_slice(extra);

@@ -1,7 +1,8 @@
 //! The Endpoint keypair and the Endpoint's name: JWK (`cnf`), signing, and
 //! the stored Endpoint ID.
 //!
-//! An Endpoint's first key is ECDSA P-256; a rotation replaces it with an
+//! An Endpoint's first key is ECDSA P-256, or ML-DSA-65 for one registered
+//! with it (Identity spec §4.5, stage 1); a rotation replaces either with an
 //! ML-DSA-65 key (#470), and [`EndpointSigningKey`] is either. The private
 //! key signs Proof-of-Possession (and registration challenges); the public
 //! key is published to the Identity API and bound into the Endpoint Token
@@ -62,6 +63,21 @@ impl KeyAlg {
             KeyAlg::Es256 => "ES256",
             KeyAlg::MlDsa65 => crate::ml_dsa::ML_DSA_65,
             KeyAlg::MlDsa87 => crate::ml_dsa::ML_DSA_87,
+        }
+    }
+}
+
+/// `ES256` or `ML-DSA-65` / `ML-DSA-87`, as JOSE names them, in either case.
+impl std::str::FromStr for KeyAlg {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_uppercase().as_str() {
+            "ES256" => Ok(KeyAlg::Es256),
+            "ML-DSA-65" => Ok(KeyAlg::MlDsa65),
+            "ML-DSA-87" => Ok(KeyAlg::MlDsa87),
+            _ => Err(format!(
+                "`{s}` is not a key algorithm: ES256, ML-DSA-65 or ML-DSA-87"
+            )),
         }
     }
 }
@@ -273,9 +289,10 @@ fn endpoint_id_of_thumbprint(thumbprint: &[u8; 32]) -> String {
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum EndpointSigningKey {
-    /// ECDSA P-256: every Endpoint's first key.
+    /// ECDSA P-256: the first key of an Endpoint registered with it.
     Ec(EndpointKey),
-    /// ML-DSA-65: a key rotated to.
+    /// ML-DSA-65: a key rotated to, or the first key of an Endpoint
+    /// registered with it.
     MlDsa(crate::ml_dsa::MlDsaKey),
 }
 
@@ -301,6 +318,25 @@ impl From<crate::seal::NextKey> for EndpointSigningKey {
 }
 
 impl EndpointSigningKey {
+    /// A new key of the algorithm `alg`: ES256 or ML-DSA-65. **ML-DSA-87 is
+    /// refused**: it is verified, and nothing here makes one yet.
+    pub fn generate(alg: KeyAlg) -> Result<Self, EndpointError> {
+        match alg {
+            KeyAlg::Es256 => Ok(Self::Ec(EndpointKey::generate())),
+            KeyAlg::MlDsa65 => Ok(Self::MlDsa(crate::ml_dsa::MlDsaKey::generate())),
+            other => Err(EndpointError::Key(format!(
+                "an Endpoint key is made as ES256 or ML-DSA-65, not {other}"
+            ))),
+        }
+    }
+
+    /// The Endpoint ID this key names **as a first key** (Identity spec
+    /// §4.2): what it is registered under. A key rotated to does not name
+    /// the Endpoint it signs for.
+    pub fn derive_endpoint_id(&self) -> String {
+        endpoint_id_from_jwk(&self.public_jwk()).expect("our own JWK has every member it needs")
+    }
+
     /// The EC key, if this is one.
     pub fn as_ec(&self) -> Option<&EndpointKey> {
         match self {
@@ -412,22 +448,29 @@ impl std::fmt::Debug for EndpointIdentity {
 }
 
 impl EndpointIdentity {
-    /// A new Endpoint, named by its first key (seq 0).
+    /// A new Endpoint, named by its first key (seq 0), EC or ML-DSA.
     ///
     /// **Only for a key that has never been replaced.** This is the one place
     /// a name comes from a key; an Endpoint that already has a name reads it
     /// back with [`EndpointIdentity::new`].
-    pub fn first(key: EndpointKey) -> Self {
+    pub fn first(key: impl Into<EndpointSigningKey>) -> Self {
+        let key = key.into();
         Self {
             endpoint_id: key.derive_endpoint_id(),
-            key: key.into(),
+            key,
             attesting: None,
         }
     }
 
-    /// A new Endpoint with a freshly generated key.
+    /// A new Endpoint with a freshly generated EC P-256 key.
     pub fn generate() -> Self {
         Self::first(EndpointKey::generate())
+    }
+
+    /// A new Endpoint with a freshly generated key of the algorithm `alg`
+    /// ([`EndpointSigningKey::generate`]).
+    pub fn generate_with(alg: KeyAlg) -> Result<Self, EndpointError> {
+        EndpointSigningKey::generate(alg).map(Self::first)
     }
 
     /// An Endpoint whose name was stored: `endpoint_id`, signed for by `key`.
@@ -485,12 +528,10 @@ impl EndpointIdentity {
         self.key.jkt()
     }
 
-    /// Whether the key is the one the name was derived from (seq 0). Never
-    /// an ML-DSA key: every Endpoint's first key is EC.
+    /// Whether the key is the one the name was derived from (seq 0): EC, or
+    /// ML-DSA for an Endpoint registered with it. A key rotated to never is.
     pub fn is_first_key(&self) -> bool {
-        self.key
-            .as_ec()
-            .is_some_and(|key| key.derive_endpoint_id() == self.endpoint_id)
+        self.key.derive_endpoint_id() == self.endpoint_id
     }
 
     /// The current key's public JWK. See [`EndpointSigningKey::public_jwk`].
@@ -878,6 +919,48 @@ mod tests {
         assert_eq!(key.alg().as_str(), "ES256");
         let jkt = URL_SAFE_NO_PAD.decode(key.jkt()).unwrap();
         assert_eq!(jkt, jwk_thumbprint(&key.public_jwk()).unwrap());
+    }
+
+    /// An Endpoint can be made with an ML-DSA-65 first key (Identity spec
+    /// §4.5, stage 1): it is named by that key's AKP thumbprint, and it is
+    /// the first key. The same key under another Endpoint's name is a key
+    /// rotated to. ML-DSA-87 is verified, and not made.
+    #[test]
+    fn an_ml_dsa_key_can_be_the_first() {
+        let made = EndpointIdentity::generate_with(KeyAlg::MlDsa65).unwrap();
+        assert_eq!(made.alg(), KeyAlg::MlDsa65);
+        assert_eq!(
+            made.endpoint_id(),
+            endpoint_id_from_jwk(&made.public_jwk()).unwrap()
+        );
+        assert_eq!(made.endpoint_id(), made.key().derive_endpoint_id());
+        assert!(made.is_first_key());
+
+        let other = EndpointKey::generate().derive_endpoint_id();
+        let rotated = EndpointIdentity::new(other, made.key().clone()).unwrap();
+        assert!(!rotated.is_first_key());
+
+        assert_eq!(
+            EndpointIdentity::generate_with(KeyAlg::Es256)
+                .unwrap()
+                .alg(),
+            KeyAlg::Es256
+        );
+        assert!(EndpointIdentity::generate_with(KeyAlg::MlDsa87).is_err());
+    }
+
+    /// `--key-alg` and the like name an algorithm as JOSE does, in either
+    /// case.
+    #[test]
+    fn key_algorithms_parse_by_their_jose_names() {
+        assert_eq!("ES256".parse(), Ok(KeyAlg::Es256));
+        assert_eq!("es256".parse(), Ok(KeyAlg::Es256));
+        assert_eq!("ml-dsa-65".parse(), Ok(KeyAlg::MlDsa65));
+        assert_eq!("ML-DSA-87".parse(), Ok(KeyAlg::MlDsa87));
+        assert!("Ed25519".parse::<KeyAlg>().is_err());
+        for alg in [KeyAlg::Es256, KeyAlg::MlDsa65, KeyAlg::MlDsa87] {
+            assert_eq!(alg.as_str().parse(), Ok(alg));
+        }
     }
 
     /// The first key names the Endpoint; a stored name is taken as given, so

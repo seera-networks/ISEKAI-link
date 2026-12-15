@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use isekai_p2p::agent::{set_excluded_local_prefixes, ExcludedPrefixes};
 use isekai_p2p::agent::{MasqueH3Transport, ProxyClient};
-use isekai_p2p::{load_or_generate_endpoint, AcceptPolicy, P2pConfig};
+use isekai_p2p::{AcceptPolicy, P2pConfig};
 use tokio_util::sync::CancellationToken;
 
 /// Forward local TCP and UDP services to authorised peers over ISEKAI link.
@@ -228,6 +228,13 @@ struct Args {
     /// to a QUIC stack
     #[argh(option)]
     cert_key: Option<PathBuf>,
+    /// what a new Endpoint key is made as: es256 (the default) or ml-dsa-65.
+    /// Only for a key not made yet, and refused for one that is another kind
+    /// -- `--key-log rotate` moves a key to ML-DSA-65 and keeps the Endpoint.
+    /// ML-DSA-65 needs an Identity that registers it, and clients that check
+    /// it (0.11.0 and later)
+    #[argh(option)]
+    key_alg: Option<isekai_p2p::KeyAlg>,
     /// this Endpoint's key history, and exit: `status`; `init` to issue it
     /// (asks for a password, twice, from the terminal -- it seals the next
     /// key and is never stored; lose it and continuing means pairing again);
@@ -1377,7 +1384,7 @@ async fn config(args: &Args, tokens: &std::path::Path) -> anyhow::Result<P2pConf
         // asks for a current Auth0 token instead of reusing one that expired.
         isekai_p2p::Credential::auth0(auth.token, auth.source, args.register)
     };
-    let endpoint = load_or_generate_endpoint(&args.key)?;
+    let endpoint = portal_core::endpoint_key::load_or_generate(&args.key, args.key_alg)?;
     Ok(P2pConfig {
         narrowing: Default::default(),
         identity_url: args.identity_url.clone(),
@@ -1947,6 +1954,11 @@ fn check_key_log_args(args: &Args, administering: bool) -> anyhow::Result<()> {
     if args.key_log.is_some() && (administering || !args.allow.is_empty()) {
         anyhow::bail!(
             "--key-log runs on its own: it exits without serving or administering anything"
+        );
+    }
+    if args.key_log.is_some() && args.key_alg.is_some() {
+        anyhow::bail!(
+            "--key-log works on the key that is there, and --key-alg only chooses a new one"
         );
     }
     portal_core::key_log::check_out(args.key_log, args.key_log_out.as_deref())
@@ -2582,6 +2594,13 @@ mod tests {
         .is_err());
         assert!(check_key_log_args(&parse(&["--key-log", "rotate"]), false).is_ok());
         assert!(Args::from_args(&["portal-server"], &["--key-log", "swap"]).is_err());
+        assert!(check_key_log_args(
+            &parse(&["--key-log", "init", "--key-alg", "ml-dsa-65"]),
+            false
+        )
+        .is_err());
+        assert!(check_key_log_args(&parse(&["--key-alg", "ml-dsa-65"]), false).is_ok());
+        assert!(Args::from_args(&["portal-server"], &["--key-alg", "ed25519"]).is_err());
     }
 
     #[test]

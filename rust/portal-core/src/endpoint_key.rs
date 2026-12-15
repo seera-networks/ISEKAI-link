@@ -1,0 +1,116 @@
+//! The Endpoint key both binaries load or make: `--key`, and `--key-alg` for
+//! what a new one is.
+
+use std::path::Path;
+
+use isekai_p2p::agent::EndpointIdentity;
+use isekai_p2p::KeyAlg;
+
+/// What `--key-alg` says in `--help`, and what this file accepts.
+pub const KEY_ALGS: &str = "es256 or ml-dsa-65";
+
+/// Load the Endpoint whose key is at `path`, or make one of the algorithm
+/// `alg` (ES256 when not given) if there is none.
+///
+/// **`alg` chooses a new key, and is refused for a key that is there and is
+/// another kind** rather than ignored: someone who asked for ML-DSA-65 and
+/// got the ES256 key already on disk would believe the Endpoint is one it is
+/// not. Moving a key to ML-DSA-65 is a rotation (`--key-log`), which keeps
+/// the Endpoint; a new key would be a new Endpoint.
+pub fn load_or_generate(path: &Path, alg: Option<KeyAlg>) -> anyhow::Result<EndpointIdentity> {
+    check(alg)?;
+    if let (true, Some(asked)) = (path.exists(), alg) {
+        let endpoint = isekai_p2p::load_endpoint(path)?;
+        anyhow::ensure!(
+            endpoint.alg() == asked,
+            "{}",
+            mismatch(path, endpoint.alg(), asked)
+        );
+    }
+    isekai_p2p::load_or_generate_endpoint_with(path, alg.unwrap_or(KeyAlg::Es256))
+}
+
+/// A key for one run that is never written (`--agent`), of the algorithm
+/// `alg` (ES256 when not given).
+pub fn generate(alg: Option<KeyAlg>) -> anyhow::Result<EndpointIdentity> {
+    check(alg)?;
+    Ok(EndpointIdentity::generate_with(
+        alg.unwrap_or(KeyAlg::Es256),
+    )?)
+}
+
+/// Refuse an algorithm no new Endpoint key is made as, before anything is
+/// read or written.
+fn check(alg: Option<KeyAlg>) -> anyhow::Result<()> {
+    match alg {
+        None | Some(KeyAlg::Es256) | Some(KeyAlg::MlDsa65) => Ok(()),
+        Some(other) => anyhow::bail!("--key-alg {other}: a new Endpoint key is {KEY_ALGS}"),
+    }
+}
+
+fn mismatch(path: &Path, held: KeyAlg, asked: KeyAlg) -> String {
+    format!(
+        "the Endpoint key at {} is already {held}, and --key-alg {asked} only chooses what a \
+         new key is. Drop --key-alg to use this key; to move it to {asked}, rotate it with \
+         --key-log (init, then rotate), which keeps the Endpoint. A new key is a new Endpoint",
+        path.display()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "portal-core-endpoint-key-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("k.pem")
+    }
+
+    /// A new key is what was asked for; asked again it loads; asked for as
+    /// another kind it is refused, and the key is left as it was.
+    #[test]
+    fn a_new_key_is_the_kind_asked_for_and_a_kept_one_is_not_changed() {
+        let path = scratch("kinds");
+        let made = load_or_generate(&path, Some(KeyAlg::MlDsa65)).unwrap();
+        assert_eq!(made.alg(), KeyAlg::MlDsa65);
+        assert_eq!(
+            load_or_generate(&path, Some(KeyAlg::MlDsa65))
+                .unwrap()
+                .endpoint_id(),
+            made.endpoint_id()
+        );
+        assert_eq!(
+            load_or_generate(&path, None).unwrap().endpoint_id(),
+            made.endpoint_id()
+        );
+        let e = load_or_generate(&path, Some(KeyAlg::Es256))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("already ML-DSA-65"), "{e}");
+        assert_eq!(
+            isekai_p2p::load_endpoint(&path).unwrap().endpoint_id(),
+            made.endpoint_id()
+        );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn the_default_is_es256_and_ml_dsa_87_is_not_made() {
+        let path = scratch("default");
+        assert_eq!(load_or_generate(&path, None).unwrap().alg(), KeyAlg::Es256);
+        assert!(load_or_generate(&scratch("87"), Some(KeyAlg::MlDsa87)).is_err());
+        assert!(!scratch("87").exists());
+        assert_eq!(generate(None).unwrap().alg(), KeyAlg::Es256);
+        assert_eq!(
+            generate(Some(KeyAlg::MlDsa65)).unwrap().alg(),
+            KeyAlg::MlDsa65
+        );
+        assert!(generate(Some(KeyAlg::MlDsa87)).is_err());
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+}

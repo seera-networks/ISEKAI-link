@@ -2173,7 +2173,7 @@ mod tests {
             &id,
             1,
             &origin.key().jkt(),
-            origin.key().as_ec(),
+            Some(origin.key()),
             origin.key(),
             &next,
         );

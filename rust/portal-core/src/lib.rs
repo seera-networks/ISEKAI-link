@@ -35,6 +35,8 @@ pub mod config;
 /// The privacy policy, and refusing to run until it is agreed to.
 pub mod consent;
 pub mod datagram;
+/// The Endpoint key: `--key`, and `--key-alg` for what a new one is.
+pub mod endpoint_key;
 pub mod frame;
 /// What a Gateway is willing to be told (`docs/portal_gateway_plan.md` P0).
 pub mod gateway;

@@ -878,6 +878,26 @@ hostname と SPKI** に新しい頭の鍵で署名したものなので、手順
   接続できたら横で履歴を渡す（未発行ならログに 1 行）。履歴の画面は *Connect* の下の
   折りたたみ。
 - モバイルは後（P8）。
+
+**ML-DSA-65 での新規登録（Identity 仕様 §4.5 段階 1。2026-12-15）**:
+
+- **今は選べるようにし、既定は ES256 のまま（決定）。** 本番の Identity は `ES256` しか受けず
+  （既定を変えると新規登録がすべて `key-algorithm-not-allowed` になる）、0.10.9 までの
+  クライアントは ML-DSA の鍵を検証できない（検証は P6a から）。「検証は生成より先に配る」。
+  **既定を ML-DSA-65 に変えるのは別の PR**: 本番の Identity・Proxy が受け、0.11.0 が行き
+  渡ってから。camera アプリの GUI の選択もそのとき（今回は CLI だけ）。
+- 「最初の鍵は EC」の前提を外した: `EndpointIdentity::first` は EC と ML-DSA の両方を取り、
+  `is_first_key` は鍵の thumbprint から導いた ID と比べる（登録するか更新だけかの分かれ目。
+  #498）。seq 1 の起点（`prev_jwk`）も ML-DSA でよい（`Statement::sign` の `origin` は
+  `&dyn EndpointSigner`）。仕様は起点を EC に限っていない（例が EC なだけ）。**Proxy と
+  Identity の実装が ML-DSA の起点を受けるかはテストベッドで確かめる。**
+- `load_or_generate_endpoint_with(path, KeyAlg)`。**ML-DSA の鍵は ID ファイル無しでは作らない**
+  （回転した鍵と区別できず、ID が無いと読めない。書けなければ鍵を消して失敗）。ID ファイルを
+  失った ML-DSA の鍵は読まないが、エラーに「最初の鍵なら ID はこれ」と出す。
+- portal-server / portal-client の `--key-alg es256|ml-dsa-65`（`portal_core::endpoint_key`）。
+  新しい鍵にだけ効き、別の種類の鍵が既にあれば断る（回転は `--key-log`）。`--agent` の鍵にも
+  効く。`--key-log` と一緒には使えない。ML-DSA-87 は作らない。SDK（`isekai-sdk`）には
+  まだ出していない（独自の版の線なので、出すときに版を上げる）。
 - **テストベッドで確かめた（2026-12-14、main c57bc6f）**:
   - portal-client（C1、回転済みの Auth0 target R12 へ接続）: `--key-log init`（登録前は
     渡せず保存、登録後の `send` で両方が seq 1 を受け取った）→ 接続 → `rotate` → 次の接続で

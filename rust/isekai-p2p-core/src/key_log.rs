@@ -27,9 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::endpoint::{
-    EndpointKey, EndpointSigner, endpoint_id_from_jwk, jwk_thumbprint, verify_b64url,
-};
+use crate::endpoint::{EndpointSigner, endpoint_id_from_jwk, jwk_thumbprint, verify_b64url};
 
 /// First line of the text a rotation statement signs.
 ///
@@ -129,14 +127,14 @@ impl Statement {
     /// `head_jkt` is the thumbprint of the key being replaced: the origin's at
     /// seq 1, the previous statement's `new_jwk` after that.
     ///
-    /// `new` is any [`EndpointSigner`]: the EC origin at seq 1, the ML-DSA
-    /// key a rotation opened after that. The origin stays EC, since every
-    /// Endpoint registered so far has an EC first key.
+    /// `origin` and `new` are any [`EndpointSigner`]: the origin is EC, or
+    /// ML-DSA for an Endpoint registered with it; `new` is the origin at
+    /// seq 1, and the ML-DSA key a rotation opened after that.
     pub fn sign(
         endpoint_id: &str,
         seq: u64,
         head_jkt: &str,
-        origin: Option<&EndpointKey>,
+        origin: Option<&dyn EndpointSigner>,
         new: &impl EndpointSigner,
         next: &[u8; 32],
     ) -> Self {
@@ -149,7 +147,7 @@ impl Statement {
         let text = signing_input(endpoint_id, seq, head_jkt, &new.jkt(), &next_digest);
         Self {
             seq,
-            prev_jwk: origin.map(EndpointKey::public_jwk),
+            prev_jwk: origin.map(|key| key.public_jwk()),
             new_jwk: new.public_jwk(),
             next_digest,
             prev_signature: origin.map(|key| key.sign_b64url(text.as_bytes())),
@@ -548,6 +546,7 @@ fn verifiable(seq: u64, jwk: &Value) -> Result<(), KeyLogError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoint::EndpointKey;
 
     fn thumbprint(key: &EndpointKey) -> [u8; 32] {
         jwk_thumbprint(&key.public_jwk()).unwrap()

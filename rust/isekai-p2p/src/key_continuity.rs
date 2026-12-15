@@ -517,13 +517,14 @@ impl KeyContinuity {
         if let Some(read) = self.read(id)? {
             return Err(ContinuityError::AlreadyIssued { seq: read.head() });
         }
-        // The origin is the EC key the ID derives from; an ML-DSA key never
-        // is one.
-        let Some(origin) = endpoint.key().as_ec().filter(|_| endpoint.is_first_key()) else {
+        // The origin is the key the ID derives from: EC, or ML-DSA for an
+        // Endpoint registered with it. A key rotated to never is.
+        let origin = endpoint.key();
+        if !endpoint.is_first_key() {
             return Err(ContinuityError::NotTheOrigin {
                 endpoint_id: id.to_owned(),
             });
-        };
+        }
         // Said before the password is spent on anything.
         if self.next.exists() {
             return Err(ContinuityError::NextKeyWithoutHistory {
@@ -1062,6 +1063,32 @@ mod tests {
         assert_eq!(checked.alg, "ES256");
         assert!(!checked.rotates_at_identity());
         assert!(checked.to_string().contains("pairing again"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An Endpoint whose first key is ML-DSA-65 issues seq 1 with it: the
+    /// history verifies from that key as its root, as a carrier and an
+    /// initiator check it, and the sealed next key opens.
+    #[test]
+    fn an_ml_dsa_first_key_issues_seq_1() {
+        let (dir, kept) = scratch("ml-dsa-origin");
+        let endpoint =
+            EndpointIdentity::generate_with(isekai_p2p_core::endpoint::KeyAlg::MlDsa65).unwrap();
+        let id = endpoint.endpoint_id();
+        let status = kept.issue_first(&endpoint, b"twelve chars", CHEAP).unwrap();
+        assert!(matches!(status, Status::Issued { seq: 1, .. }), "{status}");
+
+        let read = kept.read(id).unwrap().unwrap();
+        assert_eq!(read.statements[0].prev_jwk, Some(endpoint.public_jwk()));
+        let history = isekai_p2p_core::key_log::KeyHistory::new(id)
+            .apply(&read.statements)
+            .expect("verifies from the ML-DSA root");
+        assert_eq!(history.head().seq, 1);
+
+        assert_eq!(
+            kept.check_next_key(id, b"twelve chars").unwrap().alg,
+            "ML-DSA-65"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

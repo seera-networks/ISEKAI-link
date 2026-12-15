@@ -357,6 +357,24 @@ path below needs it by hand.
 `portal-server.pem`: a new key is a new Endpoint ID, and every grant made
 against the old one stops applying.
 
+**A new key is ES256 unless `--key-alg ml-dsa-65` says otherwise** (the same
+option on `portal-client`, where it covers `--agent`'s key too). It chooses
+only what a key not made yet is: a key that is there is used as it is, and one
+of the other kind is refused rather than replaced -- moving a key to ML-DSA-65
+is [a rotation](#rotate-its-key), which keeps the Endpoint. An ML-DSA-65 key
+needs two things that ES256 does not:
+
+- **an Identity that registers it.** One that takes only ES256 refuses with
+  `key-algorithm-not-allowed`, naming what it takes; delete the new key and its
+  `.id` file, and start again without `--key-alg`.
+- **its ID file.** An ML-DSA key cannot be told from one rotated to, so
+  `portal-server.pem.id` is needed from the start, and the key is not kept if
+  the ID cannot be written beside it. A key whose ID file is lost does not
+  load; the error says what the ID is if the key is the first.
+
+Clients before 0.11.0 cannot check an ML-DSA key, so they cannot connect to a
+server made with one.
+
 ### Issue its key history, once
 
 A client that has connected to this server pins it to its key. **The key

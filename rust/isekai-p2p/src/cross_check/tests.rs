@@ -1,5 +1,5 @@
 use super::*;
-use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointKey};
+use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointKey, EndpointSigner};
 use isekai_p2p_core::key_log::Statement;
 use isekai_p2p_core::proxy::HttpResponse;
 use std::sync::{Arc, Mutex};
@@ -76,7 +76,7 @@ fn peer(n: usize) -> Peer {
     let print = |k: &EndpointKey| jwk_thumbprint(&k.public_jwk()).unwrap();
     let statements = (1..=n)
         .map(|i| {
-            let origin = (i == 1).then_some(&keys[0]);
+            let origin = (i == 1).then_some(&keys[0] as &dyn EndpointSigner);
             Statement::sign(
                 &id,
                 i as u64,
