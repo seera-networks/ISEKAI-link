@@ -62,6 +62,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import uniffi.portal_client_ffi.PortalConfig
+import uniffi.portal_client_ffi.PortalException
 import uniffi.portal_client_ffi.PathStatus
 import uniffi.portal_client_ffi.PortalSession
 import uniffi.portal_client_ffi.SessionObserver
@@ -679,6 +680,14 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // message stays put instead of being overwritten every few seconds.
             statusIsError = true
             status = "$reason failed: ${e.message}"
+            return Attempt.GiveUp
+        } catch (e: PortalException.PairAgain) {
+            // The server cannot be held to the key kept for it (a forked or
+            // broken key history, or no statement from a server pinned
+            // before). It says the same every time until it is paired again,
+            // which starts its record over -- so stop, as for AuthError.
+            statusIsError = true
+            status = "$reason failed: ${e.message}\nPair with the server again to go on."
             return Attempt.GiveUp
         } catch (e: Exception) {
             statusIsError = true

@@ -38,7 +38,8 @@ pub enum ClientError {
     /// The camera answered as an Endpoint other than the one it was paired
     /// as, **or as one whose key this device cannot hold it to**: its key
     /// history forked or does not verify, or a camera pinned before came
-    /// without a statement about its key (`isekai_p2p::PinRefused`).
+    /// without a statement about its key (`isekai_p2p::PinRefused`, except
+    /// a record that cannot be read, which is a [`Self::Connect`]).
     ///
     /// Apart from [`Self::Connect`] because it is not a transient failure and
     /// retrying it is wrong: it will say so again every time until the
@@ -1059,11 +1060,19 @@ pub fn connect(
         Ok(pin) => pin,
         Err(e) => {
             // Closed before returning, for the same reason as a wrong peer
-            // above. `WrongPeer` because none of these is cured by trying
-            // again, and pairing again is the way on: it starts the camera's
-            // record over.
+            // above.
             runtime.block_on(session.close());
-            return Err(ClientError::WrongPeer(e.to_string()));
+            return Err(match e {
+                // **The record could not be read**: nothing about the camera,
+                // and pairing again does not mend a file that cannot be read
+                // -- so `Connect`, which the app may try again, and not a
+                // refusal that sends someone on a capability to a pairing
+                // they cannot do.
+                camera_core::PinRefused::Store(_) => ClientError::Connect(e.to_string()),
+                // The rest are not cured by trying again, and pairing again
+                // is the way on: it starts the camera's record over.
+                _ => ClientError::WrongPeer(e.to_string()),
+            });
         }
     };
     let (hostname, verify) = match session.peer_hostname() {

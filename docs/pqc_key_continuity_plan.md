@@ -972,19 +972,28 @@ P3・P4・P6 と並行して進める。
   `camera_core::check_peer` と `paired::store()`（`camera-peers.json`）に替えた。
   `camera-client` と同じく、相手の鍵の履歴を適用・保存し、固定済みの相手が言明なしで来れば
   断る。断りは `ClientError::WrongPeer`（再試行では直らず、再ペアリングが出口、という既存の
-  意味に合う。アプリはこれを再試行しない）。前は接続ごとに何も残らなかった。
+  意味に合う。アプリはこれを再試行しない）。**ただし記録が読めないとき（`PinRefused::Store`）は
+  `Connect`**: 相手のことではなく、再ペアリングでも直らない。capability で使う人を、できない
+  再ペアリングへ送らない（レビューで変更）。前は接続ごとに何も残らなかった。
 - **camera の FFI（`pair_with_code`）**: ペアリングを記録した後、Identity から履歴を取る
   （`paired::cross_check`）。一覧の再取得と並行に行い、ペアリングは遅い方だけを待つ。
 - **portal の FFI（`connect`）**: `portal_core::session::peer_store()`（`portal-peers.json`）を
-  渡す（前は `None`）。
+  渡す（前は `None`）。照合での断りは新しい **`PortalError::PairAgain`**（記録が読めないときは
+  `Connect`）。アプリは再試行をやめる: チャット画面は `GiveUp` で「サーバとペアリングし直して」と
+  出し、`ShareService` は `Stuck` にして `paired_endpoint` が書き直される（再ペアリング）まで
+  待つ。前は他の失敗と同じく、間隔を空けて永遠に繋ぎ直していた（レビューで追加。P8b から前倒し）。
+- **アプリが前にしたペアリングを数える**: これまでの portal のアプリのペアリングは Kotlin の
+  `paired_endpoint` にしか無い。`connect` は `expected_endpoint` の相手に**記録がまったく無い
+  ときだけ**ペアリングとして記録する（`adopt_earlier_pairing`）。「paired」の記録が無いと、
+  分岐を記録できず照合の対象にもならない。記録が既にあれば触らない（`remember_pairing` は
+  記録をやり直すので、ピンや分岐を消してしまう）。（レビューで追加）
 - **portal の FFI（`pair_with_code`）**: ペアリングを記録し、Identity から履歴を取る。
   `portal-client --pair` と同じ処理を `portal_core::session::remember_pairing` にまとめ、
   両方から呼ぶ。どちらの失敗もペアリングを止めない。
 - **QR**: Android（`QrScanScreen`）と iOS（`QRScannerView`）が、読み取ったコードではなく
   **読み取った内容そのもの**（`isekai://pair?code=…&ep=…`）を `pairWithCode` に渡す。P3 の
   `ep` との照合がモバイルでも効く。`pairingCodeInScan` は「自分たちの QR か」の判定だけに使う。
-- **まだ**: portal のアプリは照合で断られても他の失敗と同じく再試行する（`PortalError` に
-  再ペアリング用の区別が無い。P8b）。定期の照合（P8b）。
+- **まだ**: 定期の照合（P8b）。
 
 ## 5. 設計の要点
 

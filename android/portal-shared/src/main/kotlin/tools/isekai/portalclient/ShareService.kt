@@ -58,6 +58,9 @@ private const val EXTRA_PORT = "port"
 /** Same cadence and backoff as the chat screen's own session, for the same reasons. */
 private const val HEALTH_POLL_MS = 4_000L
 private const val PORT_RELEASE_MS = 200L
+
+/** How often a share waiting for a new pairing looks at `paired_endpoint`. */
+private const val PAIRING_POLL_MS = 5_000L
 private val BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
 
 /**
@@ -241,6 +244,18 @@ class ShareService : Service() {
                 // Nothing here fixes this one: wait for a sign-in in the app.
                 publish(State.Stuck(service, port, e.message ?: "sign in again"), "Sign in to ${getString(R.string.app_name)} to share")
                 authStore.tokens.first { it != null && authStore.isSignedIn }
+                continue
+            } catch (e: PortalException.PairAgain) {
+                // Nothing here fixes this one either: the server cannot be
+                // held to the key kept for it until it is paired again, which
+                // starts its record over. Redialing with backoff would spin
+                // forever, so wait for a pairing -- the app rewrites
+                // `paired_endpoint` -- and only then try again.
+                publish(State.Stuck(service, port, e.message ?: "pair again"), "Pair with the server again in ${getString(R.string.app_name)} to share")
+                val paired = File(filesDir, "paired_endpoint")
+                val seen = paired.lastModified()
+                while (scope.isActive && paired.lastModified() == seen) delay(PAIRING_POLL_MS)
+                attempt = 0
                 continue
             } catch (e: PortalException.PortInUse) {
                 "port $port is already in use"

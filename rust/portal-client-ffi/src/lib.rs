@@ -51,6 +51,15 @@ pub enum PortalError {
     /// the other thing), not anything about the peer.
     #[error("local port {0} is already in use")]
     PortInUse(u16),
+    /// The server cannot be held to the key this phone has kept for it: its
+    /// key history forked or does not verify, or a server pinned before came
+    /// without a statement about its key (`PinRefused`, key continuity P8).
+    ///
+    /// Its own variant because **trying again does not help**, and the app
+    /// must stop rather than redial with backoff forever: it will say so every
+    /// time until the server is paired again, which starts its record over.
+    #[error("{0}")]
+    PairAgain(String),
 }
 
 /// Mirrors isekai-client-ffi's `ClientConfig`, with `service` in place of
@@ -427,6 +436,30 @@ const DEFAULT_DEVICE_NAME: &str = "portal-client-android";
 /// with no cancel path reachable during the wait, so an unbounded hang means
 /// `busy = true` forever with no way out but force-closing the app
 /// (isekai-link#184). Sized generously since this can include a full
+/// Count a pairing made before this phone kept a record of its servers.
+///
+/// Until key continuity P8 the app's pairing lived only in its own
+/// `paired_endpoint` file, which it hands over as `expected_endpoint`. A
+/// server with no record yet is recorded as paired here, once: a record that
+/// says "paired" is what keeps a fork on the record, and what lets the server
+/// be cross-checked. **Only with no record at all**: `remember_pairing` starts
+/// a record over, and one already there -- a pin, a fork -- is not this
+/// function's to drop.
+fn adopt_earlier_pairing(store: &isekai_sdk::quic::PeerStore, server: &str) {
+    if server.is_empty() {
+        return;
+    }
+    let adopted = store.record(server).and_then(|record| match record {
+        Some(_) => Ok(false),
+        None => store.remember_pairing(server).map(|()| true),
+    });
+    match adopted {
+        Ok(true) => tracing::info!(server, "recorded the app's earlier pairing on this device"),
+        Ok(false) => {}
+        Err(e) => tracing::warn!(server, "{e:#}; the app's earlier pairing is not recorded"),
+    }
+}
+
 /// Endpoint registration round trip, not just the pairing call.
 const APP_PAIR_DEADLINE: Duration = Duration::from_secs(30);
 
@@ -778,7 +811,10 @@ pub fn connect(
     let peer = (!config.expected_endpoint.is_empty()).then_some(config.expected_endpoint.clone());
 
     let peers = match portal_core::session::peer_store() {
-        Ok(store) => Some(store),
+        Ok(store) => {
+            adopt_earlier_pairing(&store, &config.expected_endpoint);
+            Some(store)
+        }
         Err(e) => {
             tracing::warn!("{e:#}; no record of pinned servers is kept");
             None
@@ -834,7 +870,14 @@ pub fn connect(
                     "no response from the peer within {APP_CONNECT_DEADLINE:?}"
                 ))
             })?
-            .map_err(|e| PortalError::Connect(format!("{e:#}")))?;
+            .map_err(|e| match isekai_sdk::quic::PinRefused::find(&e) {
+                // A record that cannot be read is nothing about the server,
+                // and pairing again does not mend it.
+                Some(isekai_sdk::quic::PinRefused::Store(_)) | None => {
+                    PortalError::Connect(format!("{e:#}"))
+                }
+                Some(_) => PortalError::PairAgain(format!("{e:#}")),
+            })?;
 
             let conn = connected.peer.connection().clone();
             // Checked free above, but another app can still take it while
@@ -973,6 +1016,30 @@ fn check_port_free(local: SocketAddr) -> Result<(), PortalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pairing the app made before this phone kept a record is recorded
+    /// once, and a record already there -- here a pin -- is left alone.
+    #[test]
+    fn an_earlier_pairing_is_adopted_only_where_there_is_no_record() {
+        let dir = std::env::temp_dir().join(format!("portal-ffi-adopt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = isekai_sdk::quic::PeerStore::in_dir(&dir, "portal");
+        let (new, pinned) = (format!("ep:{}", "ab".repeat(32)), format!("ep:{}", "cd".repeat(32)));
+
+        adopt_earlier_pairing(&store, "");
+        assert!(store.records().unwrap().is_empty());
+
+        adopt_earlier_pairing(&store, &new);
+        assert!(store.record(&new).unwrap().unwrap().paired);
+
+        store.mark_sticky(&pinned).unwrap();
+        adopt_earlier_pairing(&store, &pinned);
+        let kept = store.record(&pinned).unwrap().unwrap();
+        assert!(kept.sticky, "the pin is not dropped");
+        assert!(!kept.paired);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// The app records `version` with the answer and asks again when it
     /// changes, so it has to be the one the CLIs and camera apps compare
