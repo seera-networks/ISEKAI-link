@@ -265,7 +265,7 @@ struct ContentView: View {
             } catch let failure as Auth0Client.Failure where failure == .cancelled {
                 // The user backed out; not worth reporting.
             } catch {
-                signInError = error.localizedDescription
+                signInError = error.shownMessage
             }
         }
     }
@@ -432,7 +432,7 @@ private struct KeyHistorySection: View {
                             sealedFile = try model.stageSealedNextKey()
                             exportError = nil
                         } catch {
-                            exportError = error.localizedDescription
+                            exportError = error.shownMessage
                         }
                     }
                     .disabled(model.isBusyWithKeyHistory)

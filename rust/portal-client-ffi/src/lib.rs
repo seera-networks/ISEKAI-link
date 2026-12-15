@@ -35,7 +35,14 @@ uniffi::setup_scaffolding!();
 mod logging;
 pub use logging::init_logging;
 
+/// Errors surfaced across the FFI boundary.
+///
+/// **Flat** (`flat_error`): each variant reaches Kotlin and Swift as its
+/// message, the `Display` below. With a field instead, uniffi builds the
+/// Kotlin exception's `message` from the field's name, and the apps showed
+/// `v1=connect failed: ...` (#518).
 #[derive(Debug, Clone, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
 pub enum PortalError {
     #[error("invalid key: {0}")]
     InvalidKey(String),
@@ -60,6 +67,11 @@ pub enum PortalError {
     /// time until the server is paired again, which starts its record over.
     #[error("{0}")]
     PairAgain(String),
+    /// This app's own key history refused what was asked (two passwords
+    /// that differ, one too short, a file already there). Said as it is: the
+    /// message is written for the person.
+    #[error("{0}")]
+    KeyHistory(String),
 }
 
 /// Mirrors isekai-client-ffi's `ClientConfig`, with `service` in place of
@@ -321,7 +333,7 @@ pub fn issue_key_history(password: String, again: String) -> Result<(), PortalEr
         password.as_bytes(),
         again.as_bytes(),
     )
-    .map_err(PortalError::InvalidKey)
+    .map_err(PortalError::KeyHistory)
 }
 
 /// Whether `password` opens this app's sealed next key, in words -- worth
@@ -345,7 +357,7 @@ pub fn export_sealed_next_key(dest: String) -> Result<(), PortalError> {
         &endpoint_key_path()?,
         std::path::Path::new(&dest),
     )
-    .map_err(PortalError::InvalidKey)
+    .map_err(PortalError::KeyHistory)
 }
 
 /// Hand this app's key history to its carriers again, those that refused it

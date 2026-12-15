@@ -27,7 +27,13 @@ use tokio_util::sync::CancellationToken;
 uniffi::setup_scaffolding!();
 
 /// Errors surfaced across the FFI boundary.
+///
+/// **Flat** (`flat_error`): each variant reaches Kotlin and Swift as its
+/// message, the `Display` below. With a field instead, uniffi builds the
+/// Kotlin exception's `message` from the field's name, and the apps showed
+/// `v1=connect failed: ...` (#518).
 #[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
 pub enum ClientError {
     #[error("invalid endpoint key: {0}")]
     InvalidKey(String),
@@ -48,6 +54,11 @@ pub enum ClientError {
     WrongPeer(String),
     #[error("runtime error: {0}")]
     Runtime(String),
+    /// This device's own key history refused what was asked (two passwords
+    /// that differ, one too short, a file already there). Said as it is: the
+    /// message is written for the person.
+    #[error("{0}")]
+    KeyHistory(String),
 }
 
 /// Lifecycle of the viewer connection, reported to the Swift `FrameSink`.
@@ -1118,7 +1129,7 @@ pub fn issue_key_history(password: String, again: String) -> Result<(), ClientEr
         password.as_bytes(),
         again.as_bytes(),
     )
-    .map_err(ClientError::InvalidArgument)
+    .map_err(ClientError::KeyHistory)
 }
 
 /// Whether `password` opens this app's sealed next key, in words -- worth
@@ -1139,7 +1150,7 @@ pub fn check_key_history_password(password: String) -> String {
 #[uniffi::export]
 pub fn export_sealed_next_key(dest: String) -> Result<(), ClientError> {
     camera_core::key_continuity::app::export(&endpoint_key_path()?, std::path::Path::new(&dest))
-        .map_err(ClientError::InvalidArgument)
+        .map_err(ClientError::KeyHistory)
 }
 
 /// Hand this app's key history to its carriers again, those that refused it

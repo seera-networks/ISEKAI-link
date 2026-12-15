@@ -192,7 +192,7 @@ final class ViewerModel: ObservableObject {
         do {
             try EndpointKeyStore.open()
         } catch {
-            cameraStatus = "Endpoint key: \(error.localizedDescription)"
+            cameraStatus = "Endpoint key: \(error.shownMessage)"
             return
         }
         let config = clientConfig()
@@ -211,7 +211,7 @@ final class ViewerModel: ObservableObject {
                 }.value
                 apply(self)
             } catch {
-                self.cameraStatus = error.localizedDescription
+                self.cameraStatus = error.shownMessage
             }
             self.isBusyWithCameras = false
             self.append(log: "control plane: before \(before.summary), "
@@ -244,7 +244,7 @@ final class ViewerModel: ObservableObject {
         do {
             endpointID = try EndpointKeyStore.open()
         } catch {
-            errorMessage = "Endpoint key: \(error.localizedDescription)"
+            errorMessage = "Endpoint key: \(error.shownMessage)"
         }
         // The hand-pasted fallback, if one was ever used. `try?` flattens the
         // throwing call's optional result, so this binds only when a token was
@@ -308,7 +308,7 @@ final class ViewerModel: ObservableObject {
         do {
             try EndpointKeyStore.open()
         } catch {
-            fail("Endpoint key: \(error.localizedDescription)")
+            fail("Endpoint key: \(error.shownMessage)")
             return
         }
 
@@ -338,7 +338,7 @@ final class ViewerModel: ObservableObject {
                     sink: sink
                 )
             } catch {
-                self.fail(error.localizedDescription)
+                self.fail(error.shownMessage)
             }
         }
     }
@@ -425,7 +425,7 @@ final class ViewerModel: ObservableObject {
                 case .success(let session):
                     model.attach(session, from: sink)
                 case .failure(let error):
-                    model.fail(error.localizedDescription)
+                    model.fail(error.shownMessage)
                 }
             }
         }
@@ -534,7 +534,7 @@ final class ViewerModel: ObservableObject {
             endpointID = try EndpointKeyStore.open()
             errorMessage = nil
         } catch {
-            errorMessage = "Endpoint key: \(error.localizedDescription)"
+            errorMessage = "Endpoint key: \(error.shownMessage)"
         }
         refreshOwnKeyHistory()
     }
@@ -577,7 +577,7 @@ final class ViewerModel: ObservableObject {
                 }.value
                 if let said { self.ownKeyHistoryMessage = said }
             } catch {
-                self.ownKeyHistoryMessage = error.localizedDescription
+                self.ownKeyHistoryMessage = error.shownMessage
             }
             self.isBusyWithKeyHistory = false
             self.refreshOwnKeyHistory()
@@ -755,4 +755,21 @@ private func startSession(
 extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
     var isBlank: Bool { trimmed.isEmpty }
+}
+
+extension Error {
+    /// What to show the person about this error.
+    ///
+    /// The core's `ClientError` says its message as it is. Its
+    /// `localizedDescription` is uniffi's `String(reflecting:)` -- the type
+    /// and case around the message, `ClientError.WrongPeer(message: "...")`
+    /// -- which is not for a person (#518). Anything else says what it says.
+    var shownMessage: String {
+        guard let error = self as? ClientError else { return localizedDescription }
+        switch error {
+        case .InvalidKey(let message), .InvalidArgument(let message), .Connect(let message),
+             .WrongPeer(let message), .Runtime(let message), .KeyHistory(let message):
+            return message
+        }
+    }
 }
