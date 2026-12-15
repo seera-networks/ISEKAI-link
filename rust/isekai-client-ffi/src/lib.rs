@@ -860,8 +860,11 @@ pub struct KeyHistoryCheck {
 /// runs all day, which a phone app has no place for. So the app calls this
 /// when it comes to the foreground, and it asks Identity only about cameras
 /// last checked a day or more ago -- **mostly nothing at all**, and cheap to
-/// call often. What it settles is kept: a history that moved on, and a fork,
-/// which the next connect to that camera then refuses.
+/// call often -- and gives up on the rest after a minute. What it settles is
+/// kept: a history that moved on, and a fork, which the next connect to that
+/// camera then refuses. **Every camera whose fork is on record is reported on
+/// every call**, not only when it is found: a fork is found once, and an app
+/// that lost that answer would otherwise never hear of it again.
 ///
 /// Blocking; call it off the main thread. Asks nothing, and answers empty,
 /// when this device keeps no record of its cameras. **Only after the privacy
@@ -878,33 +881,22 @@ pub fn check_key_histories(config: ClientConfig) -> Vec<KeyHistoryCheck> {
     };
     let identity = camera_core::Identity::new(config.identity_url.clone(), false);
     let checked = on_a_runtime(async move {
-        Ok(camera_core::cross_check::check_due_now(
-            &identity,
-            &store,
-            camera_core::cross_check::CHECK_EVERY,
-        )
-        .await)
+        camera_core::cross_check::round_for_an_app(&identity, &store)
+            .await
+            .map_err(|e| ClientError::Connect(format!("{e:#}")))
     });
     match checked {
-        Ok(Ok(outcomes)) => outcomes
+        Ok(outcomes) => outcomes
             .into_iter()
-            .map(|(endpoint, found)| {
-                let (pair_again, detail) = match found {
-                    Ok(found) => (found.needs_pairing_again(), found.to_string()),
-                    Err(e) => (false, format!("{e:#}")),
-                };
-                tracing::info!(%endpoint, "key history: {detail}");
+            .map(|found| {
+                tracing::info!(endpoint = %found.peer, "key history: {}", found.detail);
                 KeyHistoryCheck {
-                    endpoint,
-                    pair_again,
-                    detail,
+                    endpoint: found.peer,
+                    pair_again: found.pair_again,
+                    detail: found.detail,
                 }
             })
             .collect(),
-        Ok(Err(e)) => {
-            tracing::warn!("{e:#}; the cameras' key histories are cross-checked next time");
-            Vec::new()
-        }
         Err(e) => {
             tracing::warn!("{e}; the cameras' key histories are cross-checked next time");
             Vec::new()

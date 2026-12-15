@@ -459,8 +459,12 @@ pub struct KeyHistoryCheck {
 /// that runs all day, which a phone app has no place for. So the app calls
 /// this when it comes to the foreground, and it asks Identity only about
 /// servers last checked a day or more ago -- **mostly nothing at all**, and
-/// cheap to call often. What it settles is kept: a history that moved on, and
-/// a fork, which the next connect to that server then refuses.
+/// cheap to call often -- and gives up on the rest after a minute. What it
+/// settles is kept: a history that moved on, and a fork, which the next
+/// connect to that server then refuses. **Every server whose fork is on
+/// record is reported on every call**, not only when it is found: a fork is
+/// found once, and an app that lost that answer would otherwise never hear of
+/// it again.
 ///
 /// Blocking; call it off the main thread. Asks nothing, and answers empty,
 /// when this phone keeps no record of its servers. **Only after the privacy
@@ -479,16 +483,12 @@ pub fn check_key_histories(identity_url: String) -> Vec<KeyHistoryCheck> {
     match checked {
         Ok(outcomes) => outcomes
             .into_iter()
-            .map(|(endpoint, found)| {
-                let (pair_again, detail) = match found {
-                    Ok(found) => (found.needs_pairing_again(), found.to_string()),
-                    Err(e) => (false, format!("{e:#}")),
-                };
-                tracing::info!(%endpoint, "key history: {detail}");
+            .map(|found| {
+                tracing::info!(endpoint = %found.peer, "key history: {}", found.detail);
                 KeyHistoryCheck {
-                    endpoint,
-                    pair_again,
-                    detail,
+                    endpoint: found.peer,
+                    pair_again: found.pair_again,
+                    detail: found.detail,
                 }
             })
             .collect(),

@@ -414,3 +414,40 @@ fn only_a_recorded_fork_needs_pairing_again() {
     .needs_pairing_again());
     assert!(!CrossCheck::Unusable { why: String::new() }.needs_pairing_again());
 }
+
+/// A fork on record is reported on every round, though it is never due
+/// again: an app that lost the round that found it hears of it next time.
+#[tokio::test]
+async fn an_apps_round_repeats_a_recorded_fork() {
+    let dir = std::env::temp_dir().join(format!("cross-check-app-round-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = PeerStore::in_dir(&dir, "test");
+    let (forked, fine) = (
+        format!("ep:{}", "ab".repeat(32)),
+        format!("ep:{}", "cd".repeat(32)),
+    );
+    std::fs::write(
+        store.path(),
+        serde_json::to_vec(&serde_json::json!({"peers": {
+            &forked: {"paired": true, "sticky": true, "forked_at": 2,
+                      "identity_checked_at": "2026-01-01T00:00:00Z"},
+            &fine: {"paired": true, "identity_checked_at": "2999-01-01T00:00:00Z"},
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(store.forked_peers().unwrap(), vec![(forked.clone(), 2)]);
+
+    // Nothing is due (one forked, one checked in the future), so Identity
+    // -- nothing listens here -- is never asked.
+    let identity = crate::enrollment::Identity::new("http://127.0.0.1:1".to_owned(), false);
+    for _ in 0..2 {
+        let round = round_for_an_app(&identity, &store).await.unwrap();
+        assert_eq!(round.len(), 1, "{round:?}");
+        assert_eq!(round[0].peer, forked);
+        assert!(round[0].pair_again);
+        assert!(round[0].detail.contains("seq 2"), "{}", round[0].detail);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -293,6 +293,89 @@ pub async fn check_due_now(
     }
 }
 
+/// How long [`round_for_an_app`] spends asking Identity. Each peer already
+/// has [`ASK_TIMEOUT`]; this bounds the round, however many peers are due.
+pub const APP_ROUND_DEADLINE: Duration = Duration::from_secs(60);
+
+/// One peer in what [`round_for_an_app`] reports.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppRoundOutcome {
+    /// The peer.
+    pub peer: String,
+    /// Connections to it are refused until it is paired again: what an app
+    /// has to tell a person, since nothing else will fix it.
+    pub pair_again: bool,
+    /// What was found, or why Identity could not be asked, in words.
+    pub detail: String,
+}
+
+/// The daily round for an app that does not run all day, which calls this
+/// each time it comes to the front: cross-check the peers that are due
+/// ([`CHECK_EVERY`]) within [`APP_ROUND_DEADLINE`], **then name every peer
+/// whose fork is on record**.
+///
+/// The second part is why this is not just [`check_due_now`]: a forked peer
+/// is never due again ([`PeerStore::due_for_identity_check`]), so a round
+/// reports a fork only once -- and an app can lose that one report (its
+/// screen gone before the answer came, a status line overwritten). Read back
+/// from the record, it is said on every call until the peer is paired again.
+///
+/// A deadline that passes leaves the rest of the due peers due for the next
+/// call. The error is the record not being readable at all.
+pub async fn round_for_an_app(
+    identity: &Identity,
+    store: &PeerStore,
+) -> anyhow::Result<Vec<AppRoundOutcome>> {
+    let checked = tokio::time::timeout(
+        APP_ROUND_DEADLINE,
+        check_due_now(identity, store, CHECK_EVERY),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        tracing::warn!(
+            "the key-history round took more than {}s; the peers not reached are \
+             cross-checked next time",
+            APP_ROUND_DEADLINE.as_secs()
+        );
+        Ok(Vec::new())
+    });
+    let mut outcomes: Vec<AppRoundOutcome> = match checked {
+        Ok(checked) => checked
+            .into_iter()
+            .map(|(peer, found)| match found {
+                Ok(found) => AppRoundOutcome {
+                    peer,
+                    pair_again: found.needs_pairing_again(),
+                    detail: found.to_string(),
+                },
+                Err(e) => AppRoundOutcome {
+                    peer,
+                    pair_again: false,
+                    detail: format!("{e:#}"),
+                },
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("{e:#}; key histories are cross-checked next time");
+            Vec::new()
+        }
+    };
+    for (peer, seq) in store.forked_peers()? {
+        match outcomes.iter_mut().find(|o| o.peer == peer) {
+            Some(found) => found.pair_again = true,
+            None => outcomes.push(AppRoundOutcome {
+                peer,
+                pair_again: true,
+                detail: format!(
+                    "its key history has two different signed statements for seq {seq}; \
+                     connections to it are refused until it is paired again"
+                ),
+            }),
+        }
+    }
+    Ok(outcomes)
+}
+
 /// The daily round, for a process that runs for a long time: first after a
 /// random point in [`FIRST_LOOK`], then every [`LOOK_EVERY`], cross-check the
 /// peers that are due ([`CHECK_EVERY`]). Never returns; spawn it, and drop or

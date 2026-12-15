@@ -522,22 +522,17 @@ pub async fn remember_pairing(
     remember_pairing_in(&peer_store()?, cfg, server).await
 }
 
-/// Cross-check the key history of every server due for it
-/// ([`isekai_p2p::cross_check::CHECK_EVERY`]) with Identity's copy -- the
-/// daily round, for an app that has no process running all day to keep it
-/// (`isekai_p2p::cross_check::keep_checking`). Cheap to call often: a server
-/// checked within the day is not asked about again.
-///
-/// Each server's outcome is its own; the error is the record not being
-/// readable at all.
+/// [`isekai_p2p::cross_check::round_for_an_app`] on this device's record of
+/// its servers: the daily round, for an app that has no process running all
+/// day to keep it, and every server whose fork is on record. Cheap to call
+/// often: a server checked within the day is not asked about again.
 pub async fn check_due_key_histories(
     identity_url: &str,
     identity_http3: bool,
-) -> anyhow::Result<Vec<(String, anyhow::Result<isekai_p2p::cross_check::CrossCheck>)>> {
+) -> anyhow::Result<Vec<isekai_p2p::cross_check::AppRoundOutcome>> {
     let store = peer_store()?;
     let identity = isekai_p2p::enrollment::Identity::new(identity_url.to_owned(), identity_http3);
-    isekai_p2p::cross_check::check_due_now(&identity, &store, isekai_p2p::cross_check::CHECK_EVERY)
-        .await
+    isekai_p2p::cross_check::round_for_an_app(&identity, &store).await
 }
 
 /// [`remember_pairing`] in `store`.

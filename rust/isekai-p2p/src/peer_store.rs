@@ -270,6 +270,17 @@ impl PeerStore {
         self.update(endpoint_id, |r| r.identity_checked_at = Some(at))
     }
 
+    /// The peers whose key history has forked on record, and at which step:
+    /// connections to them are refused until they are paired again.
+    pub fn forked_peers(&self) -> anyhow::Result<Vec<(String, u64)>> {
+        Ok(self
+            .load()?
+            .peers
+            .into_iter()
+            .filter_map(|(id, r)| r.forked_at.map(|seq| (id, seq)))
+            .collect())
+    }
+
     /// The peers whose key history is due a cross-check with Identity at
     /// `now`: last checked `every` or longer ago, or never.
     ///
