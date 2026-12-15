@@ -21,12 +21,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
@@ -222,8 +224,29 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
                 Text("Disconnect")
             }
         }
-        Button(onClick = { model.resetEndpointKey() }, enabled = !connected) {
+        // **Asked first** (#522): one tap threw away the Endpoint, its
+        // pairings and its key history, with nothing to undo it.
+        var confirmReset by remember { mutableStateOf(false) }
+        val keyHistory by model.keyHistory.collectAsState()
+        Button(onClick = { confirmReset = true }, enabled = !connected) {
             Text("Reset Endpoint key")
+        }
+        if (confirmReset) {
+            val issued = keyHistory?.let { it.keyed && !it.unissued } == true
+            AlertDialog(
+                onDismissRequest = { confirmReset = false },
+                title = { Text("Reset the Endpoint key?") },
+                text = { Text(resetWarning(uiState.endpointId, issued)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmReset = false
+                        model.resetEndpointKey()
+                    }) { Text("Reset", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmReset = false }) { Text("Cancel") }
+                },
+            )
         }
 
         KeyHistorySection(model)
@@ -322,6 +345,27 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
         }
     }
 }
+
+/**
+ * What resetting the Endpoint key throws away, said before it is done
+ * (#522). Mirrors iOS's `resetWarning`.
+ */
+private fun resetWarning(
+    endpointId: String,
+    issued: Boolean,
+): String =
+    buildString {
+        append("This phone becomes a new Endpoint, and cannot become this one again. ")
+        if (endpointId.isNotEmpty()) append("$endpointId is gone, ")
+        else append("This Endpoint is gone, ")
+        append("and with it every pairing: each camera has to be paired again.")
+        if (issued) {
+            append(
+                " Its key history goes too, and the sealed next key saved for it -- " +
+                    "on this phone or elsewhere -- is of no use any more.",
+            )
+        }
+    }
 
 /**
  * This phone's own key history (key continuity P8c): issuing it with a

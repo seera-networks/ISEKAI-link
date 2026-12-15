@@ -13,6 +13,8 @@ struct ContentView: View {
     @State private var signInError: String?
     @State private var pairingCode = ""
     @State private var isScanning = false
+    /// Asked before the Endpoint key is reset (#522).
+    @State private var confirmingReset = false
 
     var body: some View {
         NavigationStack {
@@ -199,8 +201,19 @@ struct ContentView: View {
                     set: { model.enterListenerByHand($0) }
                 ))
                 CopyableValue(label: "Endpoint ID", value: model.endpointID)
-                Button("Reset Endpoint key", role: .destructive) { model.resetEndpointKey() }
+                // **Asked first** (#522): one tap threw away the Endpoint, its
+                // pairings and its key history, with nothing to undo it.
+                Button("Reset Endpoint key", role: .destructive) { confirmingReset = true }
                     .disabled(model.isConnected)
+                    .alert("Reset the Endpoint key?", isPresented: $confirmingReset) {
+                        Button("Reset", role: .destructive) { model.resetEndpointKey() }
+                        Button("Cancel", role: .cancel) {}
+                    } message: {
+                        Text(resetWarning(
+                            endpointID: model.endpointID,
+                            issued: model.ownKeyHistory.map { $0.keyed && !$0.unissued } ?? false
+                        ))
+                    }
                 Text("An empty Capability connects on a standing grant, which is what pairing "
                      + "creates. The Endpoint ID is what a camera needs before it can issue a "
                      + "capability; pairing does not need it.")
@@ -460,4 +473,17 @@ private struct KeyHistorySection: View {
             }
         }
     }
+}
+
+/// What resetting the Endpoint key throws away, said before it is done
+/// (#522). Mirrors Android's `resetWarning`.
+private func resetWarning(endpointID: String, issued: Bool) -> String {
+    var said = "This phone becomes a new Endpoint, and cannot become this one again. "
+    said += endpointID.isEmpty ? "This Endpoint is gone, " : "\(endpointID) is gone, "
+    said += "and with it every pairing: each camera has to be paired again."
+    if issued {
+        said += " Its key history goes too, and the sealed next key saved for it -- "
+            + "on this phone or elsewhere -- is of no use any more."
+    }
+    return said
 }
