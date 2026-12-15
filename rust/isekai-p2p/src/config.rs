@@ -1391,9 +1391,34 @@ fn retry_delay(failures: u32) -> Duration {
 /// error a machine meets the first time it does. An Endpoint cannot follow:
 /// its id is derived from its keypair and the same key cannot be registered
 /// twice, so the answer is a new key registered under the organization.
+///
+/// **Except with a key rotated to** (#521). Then the likelier reading is the
+/// plain one: Identity still holds an earlier key of this Endpoint, and has
+/// not switched to the one signing -- a rotation that reached the Proxy and
+/// not Identity, or one made by another tool. A new key would throw away an
+/// Endpoint that is fine, so the advice is to finish the rotation or start
+/// with the key Identity holds.
 fn pop_failure_advice(error: &IdentityError, cfg: &P2pConfig) -> Option<String> {
     if error.kind().as_deref() != Some("pop-signature-invalid") {
         return None;
+    }
+    if !cfg.endpoint.is_first_key() {
+        return Some(format!(
+            // Worded apart from the tenant advice below on purpose: the phone
+            // app matches that one's opening words to answer with a sign-in
+            // hint, which is not this.
+            "Identity did not accept the {} key {} signed with (thumbprint {}). That key is \
+             one this Endpoint rotated to, so the likely cause is that Identity has not \
+             switched to it yet and still holds an earlier key -- a rotation handed to the \
+             proxy but not yet to Identity, or one made by another tool. Hand the rotation to \
+             Identity (a rotation this program started is carried on at its next start), or \
+             start with the key Identity holds in the key file. Do not make a new key: that \
+             would be a new Endpoint, and everything paired with this one would have to pair \
+             again",
+            cfg.endpoint.alg(),
+            cfg.endpoint.endpoint_id(),
+            cfg.endpoint.jkt(),
+        ));
     }
     Some(format!(
         "Identity could not verify {}. It answers this both for a bad signature and for an \
@@ -1785,6 +1810,33 @@ mod tests {
         // the source is about to replace is one of them.
         let other = explain_issue_failure(problem(401, "token-invalid"), &cfg, false);
         assert!(!is_permanent(&other));
+    }
+
+    /// **With a key rotated to, a new key is the wrong advice** (#521): the
+    /// likelier cause is an Identity that has not switched to it yet, and a
+    /// new key would throw the Endpoint away.
+    #[test]
+    fn a_rotated_key_is_told_to_finish_the_rotation_not_to_start_over() {
+        let first = EndpointIdentity::generate();
+        let rotated = EndpointIdentity::new(
+            first.endpoint_id(),
+            isekai_p2p_core::endpoint::EndpointKey::generate(),
+        )
+        .unwrap();
+        assert!(!rotated.is_first_key());
+        let cfg = P2pConfig {
+            endpoint: rotated,
+            ..a_config()
+        };
+        let text = pop_failure_advice(&problem(401, "pop-signature-invalid"), &cfg)
+            .expect("this one is explained");
+        assert!(text.contains(first.endpoint_id()), "{text}");
+        assert!(text.contains("rotated to"), "{text}");
+        assert!(text.contains(&cfg.endpoint.jkt()), "{text}");
+        assert!(text.contains("Do not make a new key"), "{text}");
+        assert!(!text.contains("tenant"), "{text}");
+        // What the phone app matches to answer with a sign-in hint instead.
+        assert!(!text.contains("Identity could not verify"), "{text}");
     }
 
     /// Every other refusal is left as it came: this explains one message, it

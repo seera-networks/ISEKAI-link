@@ -221,6 +221,13 @@ which is Identity hiding the truth from a stranger and, incidentally, from its
 owner: it answers the same thing for a bad signature and for an Endpoint it
 cannot find. The signature was fine.
 
+**Not when the key is one the Endpoint rotated to.** Then the same `401` most
+likely means Identity has not switched to that key yet, and the error says so
+instead ("Identity did not accept the ML-DSA-65 key ep:… signed with …"). Let
+the rotation reach Identity (`--key-log status` shows where it stands, and the
+next start carries on one this program started), or start with the key
+Identity holds. A new key there would be a new Endpoint, for nothing.
+
 Moving means a **new key, registered under the organization**:
 
 ```sh
