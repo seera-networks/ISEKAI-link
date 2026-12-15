@@ -367,10 +367,11 @@ needs two things that ES256 does not:
 - **an Identity that registers it.** One that takes only ES256 refuses with
   `key-algorithm-not-allowed`, naming what it takes; delete the new key and its
   `.id` file, and start again without `--key-alg`.
-- **its ID file.** An ML-DSA key cannot be told from one rotated to, so
-  `portal-server.pem.id` is needed from the start, and the key is not kept if
-  the ID cannot be written beside it. A key whose ID file is lost does not
-  load; the error says what the ID is if the key is the first.
+- **its ID file.** An ML-DSA key cannot be told from one rotated to once a
+  key history is beside it, so `portal-server.pem.id` is written with the key,
+  and the key is not kept if the ID cannot be. Without the ID file the key
+  still loads until its history is issued; after that it does not, and the
+  error says what the ID is if the key is the first.
 
 Clients before 0.11.0 cannot check an ML-DSA key, so they cannot connect to a
 server made with one.

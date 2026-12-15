@@ -116,9 +116,10 @@ pub fn load_or_generate_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity
 ///
 /// **An ML-DSA-65 key is not made without its ID stored.** An EC first key
 /// can be told from a key rotated to, so its ID is derived again when the
-/// file cannot be written; an ML-DSA one cannot, and a key whose ID file is
-/// missing would not load. So if the ID cannot be written the new key is
-/// removed again, and this fails.
+/// file cannot be written; an ML-DSA one only while no key history is beside
+/// it (`first_of`), and once one is, a key whose ID file is missing would not
+/// load. So if the ID cannot be written the new key is removed again, and
+/// this fails.
 pub fn load_or_generate_endpoint_with(
     path: &Path,
     alg: KeyAlg,
@@ -254,21 +255,34 @@ pub fn load_endpoint(path: &Path) -> anyhow::Result<EndpointIdentity> {
 }
 
 /// The Endpoint a key with no stored ID makes: one named by the key, which
-/// only a first key -- always EC -- can be. **An ML-DSA key without its ID
-/// is refused**: it was rotated to, so the name is not in it, and deriving
-/// one would be a different Endpoint that nothing has registered.
+/// only a first key can be.
+///
+/// **An EC key is always taken as the first**: nothing rotates to EC. An
+/// ML-DSA key may be the first (registered with it) or one rotated to, and
+/// only the files beside it tell: **with no key history and no rotation file
+/// beside it, it is the first**, since a rotation needs both and leaves the
+/// history behind. That is what lets a first ML-DSA key whose ID file was
+/// never written -- a start that lost a race to make the key, or stopped
+/// between writing the key and its ID -- load as the Endpoint it is.
+/// **With either file there, it is refused**: deriving a name from a key
+/// rotated to would be a different Endpoint that nothing has registered.
 fn first_of(
     key: EndpointSigningKey,
     key_path: &Path,
     id_path: &Path,
 ) -> anyhow::Result<EndpointIdentity> {
+    let kept = crate::key_continuity::KeyContinuity::beside(key_path);
     match key {
         EndpointSigningKey::Ec(key) => Ok(EndpointIdentity::first(key)),
+        other if !kept.log_path().exists() && !kept.rotation_path().exists() => {
+            Ok(EndpointIdentity::first(other))
+        }
         other => anyhow::bail!(
             "the Endpoint key at {} is {}, and the Endpoint ID that belongs with it is not at \
-             {}: an ML-DSA key may have been rotated to, and an Endpoint's name cannot be \
-             derived from any key but its first. Put the ID file back beside the key. (If this \
-             key is the Endpoint's first -- it was registered as {} -- its ID is {}.)",
+             {}: with a key history beside it, it may be a key rotated to, and an Endpoint's \
+             name cannot be derived from any key but its first. Put the ID file back beside \
+             the key. (If this key is the Endpoint's first -- it was registered as {} -- its \
+             ID is {}.)",
             key_path.display(),
             other.alg(),
             id_path.display(),
@@ -2077,10 +2091,34 @@ mod tests {
         assert_eq!(again.alg(), KeyAlg::MlDsa65);
         assert_eq!(load_endpoint(&path).unwrap().jkt(), made.jkt());
 
+        // Its ID file never written -- a start that lost the race to make
+        // it, or stopped in between: with nothing beside it, it is the first
+        // key, and loads as the Endpoint it is. The start that may write
+        // stores the ID again.
         std::fs::remove_file(&id_path).unwrap();
+        assert_eq!(
+            load_endpoint(&path).unwrap().endpoint_id(),
+            made.endpoint_id()
+        );
+        assert!(!id_path.exists(), "load_endpoint must not write");
+        assert_eq!(
+            load_or_generate_endpoint(&path).unwrap().endpoint_id(),
+            made.endpoint_id()
+        );
+        assert_eq!(
+            std::fs::read_to_string(&id_path).unwrap().trim(),
+            made.endpoint_id()
+        );
+
+        // With a key history beside it, it may be a key rotated to: refused,
+        // saying what the ID is if it is the first.
+        std::fs::remove_file(&id_path).unwrap();
+        let kept = crate::key_continuity::KeyContinuity::beside(&path);
+        std::fs::write(kept.log_path(), b"{}").unwrap();
         let e = format!("{:#}", load_endpoint(&path).unwrap_err());
         assert!(e.contains(made.endpoint_id()), "{e}");
         assert!(e.contains("Put the ID file back"), "{e}");
+        let _ = std::fs::remove_file(kept.log_path());
 
         cleanup(&path);
     }
@@ -2471,9 +2509,10 @@ mod tests {
         }
     }
 
-    /// An ML-DSA key -- one rotated to -- is read with the ID beside it, and
-    /// signs for that name; without the ID it is refused, since no name can
-    /// be derived from it. Neither load writes anything.
+    /// An ML-DSA key -- one rotated to, with the key history beside it -- is
+    /// read with the ID beside it, and signs for that name; without the ID it
+    /// is refused, since no name can be derived from it. Neither load writes
+    /// anything.
     #[test]
     fn an_ml_dsa_key_signs_for_its_stored_id() {
         let path = scratch_key("ml-dsa");
@@ -2481,6 +2520,10 @@ mod tests {
         let key = MlDsaKey::generate();
         std::fs::write(&path, key.to_key_file().as_bytes()).unwrap();
         let id_path = endpoint_id_path(&path);
+        let history = crate::key_continuity::KeyContinuity::beside(&path)
+            .log_path()
+            .to_path_buf();
+        std::fs::write(&history, b"{}").unwrap();
 
         for loaded in [load_endpoint(&path), load_or_generate_endpoint(&path)] {
             let text = format!("{:#}", loaded.unwrap_err());
@@ -2504,6 +2547,7 @@ mod tests {
         }
         // Not overwritten with a PEM.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), *key.to_key_file());
+        let _ = std::fs::remove_file(&history);
         cleanup(&path);
     }
 
@@ -2511,7 +2555,13 @@ mod tests {
     /// gets the key that stayed, and the ID beside it is that key's.
     #[test]
     fn racing_first_starts_agree_on_one_endpoint() {
-        for round in 0..20 {
+        // An ML-DSA key too, whose ID cannot be derived once it has a
+        // history: a start that reads the key before its ID is written takes
+        // it as the first key it is.
+        for (round, alg) in (0..20)
+            .map(|r| (r, KeyAlg::Es256))
+            .chain((20..30).map(|r| (r, KeyAlg::MlDsa65)))
+        {
             let path = scratch_key(&format!("race-{round}"));
             let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
             let ids: Vec<String> = (0..8)
@@ -2519,7 +2569,7 @@ mod tests {
                     let (path, barrier) = (path.clone(), barrier.clone());
                     std::thread::spawn(move || {
                         barrier.wait();
-                        load_or_generate_endpoint(&path)
+                        load_or_generate_endpoint_with(&path, alg)
                             .unwrap()
                             .endpoint_id()
                             .to_owned()
@@ -2531,6 +2581,7 @@ mod tests {
                 .collect();
             assert!(ids.windows(2).all(|w| w[0] == w[1]), "{ids:?}");
             assert_eq!(load_endpoint(&path).unwrap().endpoint_id(), ids[0]);
+            assert_eq!(load_endpoint(&path).unwrap().alg(), alg);
             cleanup(&path);
         }
     }

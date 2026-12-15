@@ -12,22 +12,25 @@ pub const KEY_ALGS: &str = "es256 or ml-dsa-65";
 /// Load the Endpoint whose key is at `path`, or make one of the algorithm
 /// `alg` (ES256 when not given) if there is none.
 ///
-/// **`alg` chooses a new key, and is refused for a key that is there and is
-/// another kind** rather than ignored: someone who asked for ML-DSA-65 and
-/// got the ES256 key already on disk would believe the Endpoint is one it is
-/// not. Moving a key to ML-DSA-65 is a rotation (`--key-log`), which keeps
-/// the Endpoint; a new key would be a new Endpoint.
+/// **`alg` chooses a new key, and is refused for a first key of another
+/// kind** rather than ignored: someone who asked for ML-DSA-65 and got the
+/// ES256 key already on disk -- or one another start made at the same moment
+/// -- would believe the Endpoint is one it is not. Moving a key to ML-DSA-65
+/// is a rotation (`--key-log`), which keeps the Endpoint; a new key would be
+/// a new Endpoint. **A key rotated to is not checked**: it is the same
+/// Endpoint, and a service whose command line still says `--key-alg es256`
+/// keeps starting after the rotation that `--key-log` advises.
 pub fn load_or_generate(path: &Path, alg: Option<KeyAlg>) -> anyhow::Result<EndpointIdentity> {
     check(alg)?;
-    if let (true, Some(asked)) = (path.exists(), alg) {
-        let endpoint = isekai_p2p::load_endpoint(path)?;
+    let endpoint = isekai_p2p::load_or_generate_endpoint_with(path, alg.unwrap_or(KeyAlg::Es256))?;
+    if let Some(asked) = alg {
         anyhow::ensure!(
-            endpoint.alg() == asked,
+            !endpoint.is_first_key() || endpoint.alg() == asked,
             "{}",
             mismatch(path, endpoint.alg(), asked)
         );
     }
-    isekai_p2p::load_or_generate_endpoint_with(path, alg.unwrap_or(KeyAlg::Es256))
+    Ok(endpoint)
 }
 
 /// A key for one run that is never written (`--agent`), of the algorithm
@@ -96,6 +99,23 @@ mod tests {
             isekai_p2p::load_endpoint(&path).unwrap().endpoint_id(),
             made.endpoint_id()
         );
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A key rotated to is the same Endpoint, whatever `--key-alg` says: a
+    /// service started with `--key-alg es256` keeps starting after its key
+    /// was moved to ML-DSA-65.
+    #[test]
+    fn a_key_rotated_to_is_not_held_to_the_flag() {
+        let path = scratch("rotated");
+        let first = load_or_generate(&path, Some(KeyAlg::Es256)).unwrap();
+        // What putting the rotated key in place leaves: an ML-DSA key under
+        // the ID the first key named.
+        let rotated = isekai_p2p::agent::EndpointIdentity::generate_with(KeyAlg::MlDsa65).unwrap();
+        std::fs::write(&path, rotated.key().to_key_file().unwrap().as_bytes()).unwrap();
+        let loaded = load_or_generate(&path, Some(KeyAlg::Es256)).unwrap();
+        assert_eq!(loaded.endpoint_id(), first.endpoint_id());
+        assert_eq!(loaded.alg(), KeyAlg::MlDsa65);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
