@@ -162,6 +162,12 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "0.1"
+        // **Only the ABIs the core was built for**, as `:localline` does with
+        // `portalAbis`. JNA's AAR carries `libjnidispatch.so` for every ABI;
+        // left in, a device whose ABI has JNA but no core picks that directory
+        // and the first native call fails -- an x86_64 emulator given an
+        // arm64-only APK, or a phone given an x86_64-only one.
+        ndk { abiFilters += cameraAbis }
     }
 
     compileOptions {
