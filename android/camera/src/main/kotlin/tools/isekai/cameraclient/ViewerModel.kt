@@ -43,6 +43,7 @@ import uniffi.isekai_client_ffi.openEndpoint
 import uniffi.isekai_client_ffi.sendKeyHistoryAgain as ffiSendKeyHistoryAgain
 import uniffi.isekai_client_ffi.listCameras
 import uniffi.isekai_client_ffi.pairWithCode
+import uniffi.isekai_client_ffi.videoIdleTimeoutSeconds
 
 private const val TAG = "IsekaiFFI"
 
@@ -142,6 +143,9 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
      * been said and acted on.
      */
     private var endedGeneration: Int = -1
+
+    /** Gives up on a connection that is up but brings no video (#536). */
+    private var videoWatchdog: Job? = null
 
     // `ViewerSession.disconnect()` tears down asynchronously -- the core
     // itself calls back with `onState(Closed, ...)` once its shutdown
@@ -532,10 +536,12 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
         reconnectJob?.cancel()
         reconnectJob = null
         reconnectAttempt = 0
-        attemptConnect()
+        // After a failure -- the retries spent, say -- the listener may be
+        // what failed, as for a retry.
+        attemptConnect(lookUpListener = _uiState.value.phase == Phase.FAILED)
     }
 
-    private fun attemptConnect() {
+    private fun attemptConnect(lookUpListener: Boolean) {
         val generation = ++sessionGeneration
 
         _uiState.value =
@@ -549,6 +555,8 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
             )
         lastSeq = -1
 
+        videoWatchdog?.cancel()
+        videoWatchdog = null
         val settingsSnapshot = _settings.value
         settingsSnapshot.save(getApplication())
 
@@ -556,7 +564,11 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
             try {
                 withContext(Dispatchers.IO) { openThisEndpoint() }
                 val token = currentToken()
-                val config = clientConfig(settingsSnapshot)
+                // What failed may be the listener itself, which a camera that
+                // restarted has replaced (#536).
+                val target = if (lookUpListener) currentListener(settingsSnapshot, token) else settingsSnapshot
+                if (generation != sessionGeneration) return@launch
+                val config = clientConfig(target)
                 val sink = ModelFrameSink(generation)
                 // The core blocks for the Identity round trip and the QUIC
                 // dial to the proxy, so this cannot run on the main thread.
@@ -574,6 +586,11 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
                 session = newSession
+                // A camera reached through a grant binds by itself, within
+                // seconds. A capability carried by hand waits for a person
+                // to paste the connection ID on the camera, so it gets no
+                // limit.
+                if (config.capability.isEmpty()) watchForVideo(generation)
                 // Connected, so signed in and online: the moment to hand the
                 // key history over if a carrier has not taken it yet.
                 refreshKeyHistory()
@@ -600,6 +617,68 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * The settings to retry with: the paired camera's listener as the proxy
+     * lists it now (#536).
+     *
+     * **A listener does not survive its camera restarting**; the camera's
+     * Endpoint does. Retrying the listener picked before the restart reached
+     * a listener the proxy still kept, and a connection nobody would answer.
+     * So a retry reads the camera list again, keyed on the paired Endpoint,
+     * and takes that camera's listener -- one other than the listener that
+     * just failed, when the proxy still lists both. A camera that is not
+     * listed is a failure to retry later, not a listener to try.
+     *
+     * Only for a camera picked from the list: a listener entered by hand, or
+     * one reached with a capability, has no Endpoint to look it up by.
+     */
+    private suspend fun currentListener(
+        s: ViewerSettings,
+        token: String,
+    ): ViewerSettings {
+        val owner = s.expectedEndpoint.trim()
+        if (owner.isEmpty() || s.capability.isNotBlank()) return s
+        val found = withContext(Dispatchers.Default) { listCameras(clientConfig(s), token) }
+        _cameras.value = found
+        val theirs = found.filter { it.ownerEndpoint == owner }
+        val camera =
+            theirs.firstOrNull { it.listenerId != s.listenerId.trim() }
+                ?: theirs.firstOrNull()
+                ?: throw IllegalStateException("${cameraName(owner)} is not running right now.")
+        if (camera.listenerId == s.listenerId.trim()) return s
+        Log.i(TAG, "the camera's listener is now ${camera.listenerId} (was ${s.listenerId})")
+        val moved = s.copy(listenerId = camera.listenerId)
+        updateSettings { it.copy(listenerId = camera.listenerId) }
+        return moved
+    }
+
+    /**
+     * Fail a connection that is up and brings no video within the core's idle
+     * timeout, so the backoff goes on (#536).
+     *
+     * "Connected — waiting for video" had no limit. A connection to a
+     * listener whose camera has gone -- the proxy keeps it for a while --
+     * stayed there for good, with no error and no further attempt.
+     */
+    private fun watchForVideo(generation: Int) {
+        videoWatchdog?.cancel()
+        val limitSeconds = videoIdleTimeoutSeconds().toLong()
+        videoWatchdog =
+            viewModelScope.launch {
+                delay(limitSeconds * 1000L)
+                if (generation != sessionGeneration || generation == endedGeneration) return@launch
+                if (_uiState.value.phase != Phase.CONNECTED) return@launch
+                // Its own report of the teardown is not wanted: this one says
+                // what happened.
+                endedGeneration = generation
+                session?.disconnect()
+                fail(
+                    "No video from the camera within $limitSeconds s. It may have restarted; " +
+                        "trying it again.",
+                )
+            }
+    }
+
+    /**
      * Backs off 1s, 2s, 4s, 8s, 16s, capped at 30s, up to
      * [MAX_RECONNECT_ATTEMPTS] tries -- then leaves the phase as FAILED/CLOSED
      * for a manual retry rather than looping forever against, say, a
@@ -619,7 +698,7 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
         reconnectJob =
             viewModelScope.launch {
                 delay(delayMs)
-                attemptConnect()
+                attemptConnect(lookUpListener = true)
             }
     }
 
