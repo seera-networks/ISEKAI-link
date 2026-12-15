@@ -100,6 +100,15 @@ pub enum CrossCheck {
     },
 }
 
+impl CrossCheck {
+    /// Whether this found a fork **and recorded it**, so that connections to
+    /// the peer are refused until it is paired again: what an application
+    /// has to tell a person, since nothing else will fix it.
+    pub fn needs_pairing_again(&self) -> bool {
+        matches!(self, CrossCheck::Forked { recorded: true, .. })
+    }
+}
+
 impl std::fmt::Display for CrossCheck {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

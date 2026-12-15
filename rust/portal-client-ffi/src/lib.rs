@@ -436,6 +436,69 @@ const DEFAULT_DEVICE_NAME: &str = "portal-client-android";
 /// with no cancel path reachable during the wait, so an unbounded hang means
 /// `busy = true` forever with no way out but force-closing the app
 /// (isekai-link#184). Sized generously since this can include a full
+/// What cross-checking one server's key history with Identity found
+/// ([`check_key_histories`]).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KeyHistoryCheck {
+    /// The server's Endpoint.
+    pub endpoint: String,
+    /// **Connections to it are refused until it is paired again**: Identity
+    /// holds another signed statement for a step of its key history this
+    /// phone kept, and that was recorded. What the app has to say, since
+    /// nothing else will fix it -- a connect then fails with
+    /// [`PortalError::PairAgain`].
+    pub pair_again: bool,
+    /// What was found, or why Identity could not be asked, in words.
+    pub detail: String,
+}
+
+/// Cross-check the key history of every server due for it with Identity's
+/// copy, and say what was found (key continuity P8b).
+///
+/// **The daily round, for an app**: `portal-client` keeps it in a process
+/// that runs all day, which a phone app has no place for. So the app calls
+/// this when it comes to the foreground, and it asks Identity only about
+/// servers last checked a day or more ago -- **mostly nothing at all**, and
+/// cheap to call often. What it settles is kept: a history that moved on, and
+/// a fork, which the next connect to that server then refuses.
+///
+/// Blocking; call it off the main thread. Asks nothing, and answers empty,
+/// when this phone keeps no record of its servers. **Only after the privacy
+/// policy has been agreed to**, like everything else that reaches the
+/// service.
+#[uniffi::export]
+pub fn check_key_histories(identity_url: String) -> Vec<KeyHistoryCheck> {
+    let checked = Runtime::new()
+        .map_err(anyhow::Error::from)
+        .and_then(|runtime| {
+            runtime.block_on(portal_core::session::check_due_key_histories(
+                &identity_url,
+                false,
+            ))
+        });
+    match checked {
+        Ok(outcomes) => outcomes
+            .into_iter()
+            .map(|(endpoint, found)| {
+                let (pair_again, detail) = match found {
+                    Ok(found) => (found.needs_pairing_again(), found.to_string()),
+                    Err(e) => (false, format!("{e:#}")),
+                };
+                tracing::info!(%endpoint, "key history: {detail}");
+                KeyHistoryCheck {
+                    endpoint,
+                    pair_again,
+                    detail,
+                }
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("{e:#}; the servers' key histories are cross-checked next time");
+            Vec::new()
+        }
+    }
+}
+
 /// Count a pairing made before this phone kept a record of its servers.
 ///
 /// Until key continuity P8 the app's pairing lived only in its own
@@ -1025,7 +1088,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let store = isekai_sdk::quic::PeerStore::in_dir(&dir, "portal");
-        let (new, pinned) = (format!("ep:{}", "ab".repeat(32)), format!("ep:{}", "cd".repeat(32)));
+        let (new, pinned) = (
+            format!("ep:{}", "ab".repeat(32)),
+            format!("ep:{}", "cd".repeat(32)),
+        );
 
         adopt_earlier_pairing(&store, "");
         assert!(store.records().unwrap().is_empty());

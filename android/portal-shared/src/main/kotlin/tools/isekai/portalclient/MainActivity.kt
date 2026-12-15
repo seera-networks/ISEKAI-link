@@ -63,6 +63,7 @@ import org.json.JSONException
 import org.json.JSONObject
 import uniffi.portal_client_ffi.PortalConfig
 import uniffi.portal_client_ffi.PortalException
+import uniffi.portal_client_ffi.checkKeyHistories
 import uniffi.portal_client_ffi.PathStatus
 import uniffi.portal_client_ffi.PortalSession
 import uniffi.portal_client_ffi.SessionObserver
@@ -501,6 +502,38 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     }
     var statusIsError by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+
+    // The servers' key histories, cross-checked with Identity each time the
+    // app comes to the front (key continuity P8b): the daily round
+    // `portal-client` keeps in a process that runs all day. The core asks
+    // only about servers last checked a day or more ago, so most resumes send
+    // nothing. A fork it finds makes the next connect fail as `PairAgain`
+    // anyway; this says so before anyone tries. Here, behind the privacy
+    // consent, because it reaches the service.
+    val crossChecking = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event != Lifecycle.Event.ON_RESUME || !crossChecking.compareAndSet(false, true)) {
+                return@LifecycleEventObserver
+            }
+            scope.launch {
+                try {
+                    val found = withContext(Dispatchers.IO) { checkKeyHistories(IDENTITY_URL) }
+                    for (check in found) Log.i(TAG, "key history of ${check.endpoint}: ${check.detail}")
+                    val forked = found.filter { it.pairAgain }
+                    if (forked.isNotEmpty()) {
+                        statusIsError = true
+                        status = forked.joinToString("\n") { "Pair with ${it.endpoint} again: ${it.detail}" }
+                    }
+                } finally {
+                    crossChecking.set(false)
+                }
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
 
     /**
      * Whether a session is wanted — true from Connect until Disconnect.

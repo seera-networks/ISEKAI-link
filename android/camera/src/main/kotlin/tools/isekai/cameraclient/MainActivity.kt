@@ -27,6 +27,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,6 +40,9 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import uniffi.isekai_client_ffi.PathInfo
 
@@ -114,6 +118,17 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
     val isBusyWithCameras by model.isBusyWithCameras.collectAsState()
 
     val context = LocalContext.current
+    // The cameras' key histories, cross-checked with Identity each time the
+    // app comes to the front (key continuity P8b). Here, behind the privacy
+    // consent, because it reaches the service.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) model.crossCheckKeyHistories()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     var showScanner by remember { mutableStateOf(false) }
     var pairingCodeInput by remember { mutableStateOf("") }
 

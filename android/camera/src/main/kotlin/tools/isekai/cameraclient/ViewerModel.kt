@@ -29,6 +29,7 @@ import uniffi.isekai_client_ffi.ConnectionState
 import uniffi.isekai_client_ffi.FrameSink
 import uniffi.isekai_client_ffi.PathStatus
 import uniffi.isekai_client_ffi.ViewerSession
+import uniffi.isekai_client_ffi.checkKeyHistories
 import uniffi.isekai_client_ffi.connect
 import uniffi.isekai_client_ffi.endpointIdOf
 import uniffi.isekai_client_ffi.generateEndpointKeyPem
@@ -222,6 +223,47 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
     }
 
     // --- Cameras -----------------------------------------------------------
+
+    private var crossChecking = false
+
+    /**
+     * Cross-check the paired cameras' key histories with Identity (key
+     * continuity P8b): the daily round `camera-client` keeps in a task that
+     * runs all day, asked for here each time the app comes to the front.
+     * The core asks only about cameras last checked a day or more ago, so
+     * most calls send nothing.
+     *
+     * What it settles is kept by the core, and a fork makes the next connect
+     * to that camera fail as [ClientException.WrongPeer] anyway -- this is
+     * what says so before anyone tries, with the one way on.
+     *
+     * Only called from the screen behind the privacy consent.
+     */
+    fun crossCheckKeyHistories() {
+        if (crossChecking) return
+        crossChecking = true
+        val config = clientConfig(_settings.value)
+        viewModelScope.launch {
+            try {
+                val found = withContext(Dispatchers.IO) { checkKeyHistories(config) }
+                for (check in found) Log.i(TAG, "key history of ${check.endpoint}: ${check.detail}")
+                val forked = found.filter { it.pairAgain }
+                if (forked.isNotEmpty()) {
+                    _cameraStatus.value =
+                        forked.joinToString("\n") {
+                            "Pair with ${cameraName(it.endpoint)} again: ${it.detail}"
+                        }
+                }
+            } finally {
+                crossChecking = false
+            }
+        }
+    }
+
+    /** A camera by the name it is listed under, or its Endpoint ID. */
+    private fun cameraName(endpoint: String): String =
+        _cameras.value?.firstOrNull { it.ownerEndpoint == endpoint }?.label?.takeIf { it.isNotBlank() }
+            ?: endpoint
 
     /** Ask the proxy which cameras this Endpoint may connect to. */
     fun refreshCameras() {

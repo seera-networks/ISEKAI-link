@@ -391,3 +391,26 @@ async fn which_peers_are_due() {
         .contains(&p.id));
     cleanup(&store);
 }
+
+/// Only a fork that was recorded asks for a pairing: one that was not
+/// recorded refuses nothing, and the rest are not forks.
+#[test]
+fn only_a_recorded_fork_needs_pairing_again() {
+    assert!(CrossCheck::Forked {
+        seq: 2,
+        recorded: true
+    }
+    .needs_pairing_again());
+    assert!(!CrossCheck::Forked {
+        seq: 2,
+        recorded: false
+    }
+    .needs_pairing_again());
+    assert!(!CrossCheck::MovedOn { from: 0, to: 1 }.needs_pairing_again());
+    assert!(!CrossCheck::Agrees {
+        kept: 1,
+        identity: 1
+    }
+    .needs_pairing_again());
+    assert!(!CrossCheck::Unusable { why: String::new() }.needs_pairing_again());
+}

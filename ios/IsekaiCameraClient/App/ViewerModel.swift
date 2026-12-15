@@ -254,6 +254,43 @@ final class ViewerModel: ObservableObject {
         if let stored = try? KeychainStore.string(for: KeychainStore.auth0TokenAccount) {
             auth0Token = stored
         }
+        crossCheckKeyHistories()
+    }
+
+    private var isCrossChecking = false
+
+    /// Cross-check the paired cameras' key histories with Identity (key
+    /// continuity P8b): the daily round `camera-client` keeps in a task that
+    /// runs all day, asked for here at launch and each time the app comes to
+    /// the front. The core asks only about cameras last checked a day or more
+    /// ago, so most calls send nothing.
+    ///
+    /// What it settles is kept by the core, and a fork makes the next connect
+    /// to that camera fail anyway -- this is what says so before anyone tries,
+    /// with the one way on.
+    ///
+    /// **Not before the privacy policy is agreed to**: launch runs this
+    /// whether or not the consent cover is up, and it reaches the service.
+    func crossCheckKeyHistories() {
+        guard !isCrossChecking, PrivacyConsentStore.hasAgreed() else { return }
+        isCrossChecking = true
+        let config = clientConfig()
+        Task {
+            let found = await Task.detached(priority: .utility) {
+                checkKeyHistories(config: config)
+            }.value
+            for check in found {
+                self.append(log: "key history of \(check.endpoint): \(check.detail)")
+            }
+            let forked = found.filter { $0.pairAgain }
+            if !forked.isEmpty {
+                self.cameraStatus = forked.map { check in
+                    let name = self.cameras?.first { $0.ownerEndpoint == check.endpoint }?.label
+                    return "Pair with \(name.flatMap { $0.isEmpty ? nil : $0 } ?? check.endpoint) again: \(check.detail)"
+                }.joined(separator: "\n")
+            }
+            self.isCrossChecking = false
+        }
     }
 
     func connect() {
@@ -473,6 +510,7 @@ final class ViewerModel: ObservableObject {
     /// itself. It stops there rather than reconnecting: coming back to a phone
     /// in a pocket should not open a camera and spend data on it.
     func willEnterForeground() {
+        crossCheckKeyHistories()
         guard let since = backgroundedAt else { return }
         backgroundedAt = nil
         let away = ContinuousClock.now - since
