@@ -395,6 +395,18 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // Shown, with a way out: nothing that uses the key works until it opens,
     // and a key kept before that cannot be read fails the same way each start.
     val openError = opened.exceptionOrNull()?.let { it.message ?: it.toString() }
+    fun openAgain() {
+        opened = runCatching { openThisEndpoint(keyFile) }
+    }
+    // A new Endpoint: the server has to be paired with again.
+    fun startAsNewEndpoint() {
+        opened = runCatching {
+            keyFile.delete()
+            forgetEndpoint()
+            openThisEndpoint(keyFile)
+        }
+        register = opened.getOrNull()?.made == true
+    }
 
     val authTokens by authStore.tokens.collectAsState()
     val authWorking by authStore.isWorking.collectAsState()
@@ -1234,23 +1246,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 }
                 Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
                 openError?.let { why ->
-                    Text(
-                        "This app's Endpoint key could not be opened: $why",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        Button(onClick = { opened = runCatching { openThisEndpoint(keyFile) } }) { Text("Try again") }
-                        // A new Endpoint: the server has to be paired with again.
-                        Button(onClick = {
-                            opened = runCatching {
-                                keyFile.delete()
-                                forgetEndpoint()
-                                openThisEndpoint(keyFile)
-                            }
-                            register = opened.getOrNull()?.made == true
-                        }) { Text("Start as a new Endpoint") }
-                    }
+                    EndpointOpenProblem(why, onTryAgain = ::openAgain, onStartNew = ::startAsNewEndpoint)
                 }
                 LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
                 Button(onClick = { pair() }, enabled = canPair) { Text("Pair") }
@@ -1280,6 +1276,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     var idDialog by remember { mutableStateOf(false) }
     var detailsDialog by remember { mutableStateOf(false) }
     var modelDialog by remember { mutableStateOf(false) }
+    var keyHistoryDialog by remember { mutableStateOf(false) }
 
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
@@ -1299,6 +1296,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         // "Connection details" in the menu.
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             val (dot, headline) = when {
+                // First: nothing below it works until the key opens (#530).
+                openError != null -> MaterialTheme.colorScheme.error to "Endpoint key could not be opened"
                 !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
                 !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
                 session != null -> IsekaiColors.Ok to "Connected"
@@ -1314,6 +1313,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     Box(Modifier.size(10.dp).background(dot, CircleShape))
                     Text(headline, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                     when {
+                        // The way out is offered just below the panel.
+                        openError != null -> {}
                         !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
                             Text(if (authWorking) "Signing in…" else "Sign in")
                         }
@@ -1364,12 +1365,21 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         text = { Text("This phone's Endpoint ID") },
                         onClick = { menuOpen = false; idDialog = true },
                     )
+                    DropdownMenuItem(
+                        text = { Text("Key history") },
+                        onClick = { menuOpen = false; keyHistoryDialog = true },
+                    )
                 }
             }
         }
 
         // Errors are not left in the menu: a failure the screen doesn't
         // mention reads as the app doing nothing.
+        // **The key first** (#530): with it unopened the ID was blank and Pair
+        // disabled, and nothing on screen said why or offered a way out.
+        openError?.let { why ->
+            EndpointOpenProblem(why, onTryAgain = ::openAgain, onStartNew = ::startAsNewEndpoint)
+        }
         if (statusIsError && status.isNotBlank()) {
             Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
@@ -1558,15 +1568,84 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         AlertDialog(
             onDismissRequest = { idDialog = false },
             title = { Text("This phone's Endpoint ID") },
-            text = { Text(endpointId, style = MaterialTheme.typography.bodySmall) },
+            text = {
+                Text(
+                    if (openError != null) "None: this app's Endpoint key could not be opened." else endpointId,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    context.getSystemService(ClipboardManager::class.java)
-                        ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
-                    idDialog = false
-                }) { Text("Copy") }
+                TextButton(
+                    onClick = {
+                        context.getSystemService(ClipboardManager::class.java)
+                            ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
+                        idDialog = false
+                    },
+                    enabled = endpointId.isNotEmpty(),
+                ) { Text("Copy") }
             },
             dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
+        )
+    }
+
+    // The same panel as Companion's (P8c covers both portal apps, #530), in a
+    // dialog: LocalLine's screen is the chat.
+    if (keyHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { keyHistoryDialog = false },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    KeyHistorySection(config, signedIn = authTokens != null) { currentAuth0Token() }
+                }
+            },
+            confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
+        )
+    }
+}
+
+/**
+ * This app's Endpoint key would not open: why, and the two ways on (#530).
+ * Shared by both portal apps, so neither is left with a blank Endpoint ID and
+ * a disabled Pair that nothing explains.
+ *
+ * **Starting over is asked first**, as the camera app's reset is (#522): it
+ * deletes the key file -- one that might still be restored from somewhere --
+ * and the key history beside it, and the server has to be paired with again.
+ */
+@Composable
+private fun EndpointOpenProblem(why: String, onTryAgain: () -> Unit, onStartNew: () -> Unit) {
+    var confirming by remember { mutableStateOf(false) }
+    Text(
+        "This app's Endpoint key could not be opened: $why",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = onTryAgain) { Text("Try again") }
+        OutlinedButton(onClick = { confirming = true }) { Text("Start as a new Endpoint") }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Start as a new Endpoint?") },
+            text = {
+                Text(
+                    "The key file that would not open is deleted, with its key history, and this " +
+                        "app makes a new key: a new Endpoint, with a new ID. Your server has to " +
+                        "be paired with again. If the key can be put back from somewhere, do " +
+                        "that and tap Try again instead.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = false
+                    onStartNew()
+                }) { Text("Start over", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } },
         )
     }
 }

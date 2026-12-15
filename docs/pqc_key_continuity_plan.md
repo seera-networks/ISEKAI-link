@@ -1050,7 +1050,12 @@ Proxy への受け渡し）→ P8c-2（回転とその状態の表示）。
   `isExcludedFromBackup` にする。Android は `data_extraction_rules.xml` で既に全部を除外している
   （レビューで追加）。
 - **portal で鍵を開けなかったら画面に出す**: 「Try again」と「Start as a new Endpoint」を出し、
-  開くまでペアリングさせない（レビューで追加）。
+  開くまでペアリングさせない（レビューで追加）。**両方の portal アプリで**（#530）: 最初は Companion
+  の画面にしか無く、LocalLine では ID が空のまま Pair が押せず、理由も抜け道も出なかった。今は
+  共通の部品で、LocalLine では接続パネルが「Endpoint key could not be opened」になり、その下に出る。
+  「Start as a new Endpoint」は鍵ファイルと履歴を消すので、先に確かめる（camera の Reset と同じ、#522）。
+- **鍵の履歴のパネルも両方の portal アプリに**（#530）: P8c は両方を対象にしている。Companion は画面に、
+  LocalLine は画面がチャットなので ⋮ メニューの「Key history」からダイアログで出す。
 - **`forget_endpoint()`**: 「Reset Endpoint key」。鍵・ID・履歴・封印ファイル・回転の記録を消す
   （`isekai_p2p::forget_endpoint`）。
 - **鍵の履歴の操作**（`isekai_p2p::key_continuity::app`。両 FFI が同じものを呼ぶ）:
