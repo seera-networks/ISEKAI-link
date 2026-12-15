@@ -134,19 +134,17 @@ fn endpoint_key_path() -> Result<std::path::PathBuf, PortalError> {
         .map_err(|e| PortalError::InvalidKey(format!("{e:#}")))
 }
 
-/// The Endpoint this app is, from its key file -- made on first use.
+/// The Endpoint this app is, from its key file -- **never made here**.
 ///
-/// **Through [`open_endpoint`] first**, which is what moves a key the app
-/// kept before into the file; reached here without it, an app that had one
-/// would come up as a new Endpoint.
+/// [`open_endpoint`] is the one place a key is made or moved in. Made
+/// anywhere else, a moment when the app could not read the key it kept
+/// before would make a new Endpoint -- one that pairing would not even
+/// register -- and the next start would find the file there and drop the
+/// old key.
 fn this_endpoint() -> Result<EndpointIdentity, PortalError> {
     let path = endpoint_key_path()?;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| PortalError::InvalidKey(format!("{}: {e}", dir.display())))?;
-    }
-    portal_core::endpoint_key::load_or_generate(&path, None)
-        .map_err(|e| PortalError::InvalidKey(format!("{e:#}")))
+    portal_core::endpoint_key::load_endpoint(&path)
+        .map_err(|e| PortalError::InvalidKey(format!("this app's Endpoint is not open: {e:#}")))
 }
 
 /// What [`open_endpoint`] found.
@@ -184,7 +182,15 @@ pub fn open_endpoint(legacy_pem: Option<String>) -> Result<OpenedEndpoint, Porta
     let endpoint = match legacy_pem.filter(|pem| !pem.trim().is_empty()) {
         Some(pem) => portal_core::endpoint_key::adopt_endpoint_key(&endpoint_key_path()?, &pem)
             .map_err(|e| PortalError::InvalidKey(format!("{e:#}")))?,
-        None => this_endpoint()?,
+        None => {
+            let path = endpoint_key_path()?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| PortalError::InvalidKey(format!("{}: {e}", dir.display())))?;
+            }
+            portal_core::endpoint_key::load_or_generate(&path, None)
+                .map_err(|e| PortalError::InvalidKey(format!("{e:#}")))?
+        }
     };
     Ok(OpenedEndpoint {
         endpoint_id: endpoint.endpoint_id().to_owned(),

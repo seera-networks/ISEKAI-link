@@ -73,6 +73,7 @@ import uniffi.portal_client_ffi.KeyHistoryView
 import uniffi.portal_client_ffi.OpenedEndpoint
 import uniffi.portal_client_ffi.checkKeyHistoryPassword
 import uniffi.portal_client_ffi.exportSealedNextKey
+import uniffi.portal_client_ffi.forgetEndpoint
 import uniffi.portal_client_ffi.issueKeyHistory
 import uniffi.portal_client_ffi.keyHistory
 import uniffi.portal_client_ffi.sendKeyHistoryAgain
@@ -388,9 +389,12 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // its ID and key history beside it (key continuity P8c) -- see
     // [openThisEndpoint]. `register` is true only for the launch that
     // actually makes a fresh key.
-    val opened = remember { runCatching { openThisEndpoint(keyFile) } }
+    var opened by remember { mutableStateOf(runCatching { openThisEndpoint(keyFile) }) }
     var register by remember { mutableStateOf(opened.getOrNull()?.made == true) }
     val endpointId = opened.getOrNull()?.endpointId.orEmpty()
+    // Shown, with a way out: nothing that uses the key works until it opens,
+    // and a key kept before that cannot be read fails the same way each start.
+    val openError = opened.exceptionOrNull()?.let { it.message ?: it.toString() }
 
     val authTokens by authStore.tokens.collectAsState()
     val authWorking by authStore.isWorking.collectAsState()
@@ -1140,7 +1144,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // When each action is allowed. These were on the buttons themselves; they
     // are here because LocalLine reaches them from a menu and a dialog too.
     val canPair = !busy && !connecting && canAuthenticate &&
-        pairingCode.isNotBlank() && session == null
+        pairingCode.isNotBlank() && session == null && openError == null
     // **`canAuthenticate` is new here, and it is not new in spirit.**
     // `paired` could previously only become true by way of a successful Pair,
     // which is gated on it -- so Connect was unreachable while signed out
@@ -1229,6 +1233,25 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     }
                 }
                 Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
+                openError?.let { why ->
+                    Text(
+                        "This app's Endpoint key could not be opened: $why",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(onClick = { opened = runCatching { openThisEndpoint(keyFile) } }) { Text("Try again") }
+                        // A new Endpoint: the server has to be paired with again.
+                        Button(onClick = {
+                            opened = runCatching {
+                                keyFile.delete()
+                                forgetEndpoint()
+                                openThisEndpoint(keyFile)
+                            }
+                            register = opened.getOrNull()?.made == true
+                        }) { Text("Start as a new Endpoint") }
+                    }
+                }
                 LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
                 Button(onClick = { pair() }, enabled = canPair) { Text("Pair") }
 
@@ -1792,7 +1815,8 @@ private fun KeyHistorySection(config: PortalConfig, signedIn: Boolean, token: su
             if (uri == null) return@rememberLauncherForActivityResult
             act {
                 withContext(Dispatchers.IO) {
-                    val staged = File.createTempFile("next-key", ".json", context.cacheDir)
+                    // A name not there yet: the export never writes over a file.
+                    val staged = File(context.cacheDir, "next-key-${System.nanoTime()}.json")
                     try {
                         exportSealedNextKey(staged.absolutePath)
                         context.contentResolver.openOutputStream(uri)?.use { out ->

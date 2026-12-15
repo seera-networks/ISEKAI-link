@@ -106,6 +106,11 @@ pub fn adopt_endpoint_key(path: &Path, pem: &str) -> anyhow::Result<EndpointIden
             std::fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
         }
+        // **Whatever is beside a missing key belongs to a key that is gone.**
+        // An ID left there would name the adopted key's Endpoint after the
+        // old one, and every later start would refuse the pair -- with the
+        // key now there, adopting would never be tried again.
+        remove_beside(path)?;
         // Another start may have made one meanwhile; then that one stays.
         crate::secret::create_secret(path, pem.as_bytes())?;
     }
@@ -120,23 +125,31 @@ pub fn adopt_endpoint_key(path: &Path, pem: &str) -> anyhow::Result<EndpointIden
 /// this device, and anything paired with it has to pair with the new one. A
 /// file that is not there is not an error.
 pub fn forget_endpoint(path: &Path) -> anyhow::Result<()> {
+    remove_beside(path)?;
+    remove_if_there(path)
+}
+
+/// Remove what is kept beside the key at `path` -- its ID, key history,
+/// sealed next key and rotation -- but not the key.
+fn remove_beside(path: &Path) -> anyhow::Result<()> {
     let kept = crate::key_continuity::KeyContinuity::beside(path);
     for file in [
         kept.log_path(),
         kept.next_key_path(),
         kept.rotation_path(),
         &endpoint_id_path(path),
-        path,
     ] {
-        match std::fs::remove_file(file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(e).with_context(|| format!("failed to remove {}", file.display()))
-            }
-        }
+        remove_if_there(file)?;
     }
     Ok(())
+}
+
+fn remove_if_there(file: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(file) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("failed to remove {}", file.display())),
+    }
 }
 
 /// Load the Endpoint whose key is at `path`, generating and persisting one

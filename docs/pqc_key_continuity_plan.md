@@ -1038,6 +1038,19 @@ Proxy への受け渡し）→ P8c-2（回転とその状態の表示）。
   Endpoint。portal の `register` はこれで決める）。**移した後、アプリは前の写しを消す**: 回転の後は
   退いた鍵で、もう一度移すと署名できない Endpoint が戻ってしまう。ファイルが既にあれば
   `legacy_pem` は無視するので、何度呼んでも安全。
+- **鍵を作るのは `open_endpoint` だけ**: 他の FFI 関数（接続、ペアリング、履歴）は鍵を読むだけで、
+  無ければ「開いていない」と断る（`load_endpoint`）。他でも作っていたら、前の鍵を一時的に
+  読めなかったとき（最初のロック解除前の Keychain など）に新しい Endpoint ができ、次の起動では
+  ファイルがあるので前の鍵が捨てられる（レビューで変更）。
+- **引き継ぐとき、無い鍵の隣に残ったもの（ID、履歴など）は先に消す**: 残った ID は別の鍵のもので、
+  引き継いだ鍵と組み合わせると毎回断られ、しかも鍵はもうあるので引き継ぎは二度と試されない
+  （レビューで追加）。
+- **iOS ではバックアップに載せない**: Keychain の項目は `ThisDeviceOnly` だったが、Application
+  Support は既定で iCloud とコンピュータのバックアップに入る。アプリはディレクトリごと
+  `isExcludedFromBackup` にする。Android は `data_extraction_rules.xml` で既に全部を除外している
+  （レビューで追加）。
+- **portal で鍵を開けなかったら画面に出す**: 「Try again」と「Start as a new Endpoint」を出し、
+  開くまでペアリングさせない（レビューで追加）。
 - **`forget_endpoint()`**: 「Reset Endpoint key」。鍵・ID・履歴・封印ファイル・回転の記録を消す
   （`isekai_p2p::forget_endpoint`）。
 - **鍵の履歴の操作**（`isekai_p2p::key_continuity::app`。両 FFI が同じものを呼ぶ）:

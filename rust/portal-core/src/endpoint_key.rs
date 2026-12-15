@@ -6,12 +6,12 @@ use std::path::Path;
 use isekai_p2p::agent::EndpointIdentity;
 use isekai_p2p::KeyAlg;
 
+/// This Endpoint's own key history, driven from an app's screen.
+pub use isekai_p2p::key_continuity::app as key_history;
 /// A key kept elsewhere moved into a key file, and a key file forgotten with
 /// everything beside it -- for the phone app, which kept its key elsewhere
 /// before key continuity P8c.
-pub use isekai_p2p::{adopt_endpoint_key, forget_endpoint};
-/// This Endpoint's own key history, driven from an app's screen.
-pub use isekai_p2p::key_continuity::app as key_history;
+pub use isekai_p2p::{adopt_endpoint_key, forget_endpoint, load_endpoint};
 
 /// What `--key-alg` says in `--help`, and what this file accepts.
 pub const KEY_ALGS: &str = "es256 or ml-dsa-65";

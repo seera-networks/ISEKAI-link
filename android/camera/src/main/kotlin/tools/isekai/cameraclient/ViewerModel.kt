@@ -317,7 +317,8 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
         keyHistoryAction {
             val app = getApplication<Application>()
             withContext(Dispatchers.IO) {
-                val staged = File.createTempFile("next-key", ".json", app.cacheDir)
+                // A name not there yet: the export never writes over a file.
+                val staged = File(app.cacheDir, "next-key-${System.nanoTime()}.json")
                 try {
                     ffiExportSealedNextKey(staged.absolutePath)
                     app.contentResolver.openOutputStream(dest)?.use { out ->

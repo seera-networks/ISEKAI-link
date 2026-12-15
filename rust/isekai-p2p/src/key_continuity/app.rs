@@ -193,6 +193,10 @@ mod tests {
         let key = scratch("adopt");
         let old = isekai_p2p_core::endpoint::EndpointKey::generate();
         let pem = old.to_pkcs8_pem().unwrap();
+        // Left by a key that is gone: not the adopted key's.
+        let gone = isekai_p2p_core::endpoint::EndpointKey::generate();
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(crate::endpoint_id_path(&key), gone.derive_endpoint_id()).unwrap();
         let adopted = crate::adopt_endpoint_key(&key, &pem).unwrap();
         assert_eq!(adopted.endpoint_id(), old.derive_endpoint_id());
         assert!(crate::endpoint_id_path(&key).exists());
