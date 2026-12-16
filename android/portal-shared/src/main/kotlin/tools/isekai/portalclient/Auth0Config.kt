@@ -9,10 +9,10 @@ import android.content.Context
  * are shared across every ISEKAI-link app (native OAuth client, no secret, so
  * this is an identifier not a credential).
  *
- * The redirect scheme is per app (2026-12, ISK-258): ISEKAI Companion uses
- * `tools.isekai.companion://callback`; ISEKAI LocalLine keeps the shared
- * `isekaiviewer://callback` (also the camera apps') until its own,
- * `tools.isekai.localline://callback`, is in Auth0's Allowed Callback URLs.
+ * The redirect scheme is per app (2026-12, ISK-258), the app's own
+ * applicationId: ISEKAI Companion uses `tools.isekai.companion://callback`
+ * and ISEKAI LocalLine `tools.isekai.localline://callback`. The camera apps
+ * keep the shared `isekaiviewer://callback`.
  *
  * This revisits Kozuka's "unified callback" decision (2026-08-24), which had
  * every ISEKAI-link app share `isekaiviewer://callback` so a new app needed

@@ -45,13 +45,13 @@ android {
         targetSdk = 36
         versionCode = shared.extra["portalVersionCode"] as Int
         versionName = shared.extra["portalVersionName"] as String
-        // Auth0 redirect: the shared ISEKAI callback for now (also the camera
-        // apps'). Moves to its own, `tools.isekai.localline`, once that is in
-        // the Auth0 application's Allowed Callback URLs.
+        // Auth0 redirect: its own scheme (the applicationId), so a sign-in
+        // started here can only come back here, even with Companion or a
+        // camera app installed.
         // Must be listed in the Auth0 application's Allowed Callback URLs as
         // "<scheme>://callback". One value feeds both the manifest's
         // intent-filter and the redirect_uri the app sends (Auth0Config.kt).
-        val authCallbackScheme = "isekaiviewer"
+        val authCallbackScheme = "tools.isekai.localline"
         manifestPlaceholders["authCallbackScheme"] = authCallbackScheme
         resValue("string", "auth_callback_scheme", authCallbackScheme)
         // Package native code only for the ABIs the Rust core and msquic are

@@ -6,6 +6,7 @@
          module is a library, and a library's BuildConfig is the same in both. -->
     <bool name="is_companion">false</bool>
     <!-- Auth0 redirect scheme. Each app sets its own with resValue, from the
-         same value as its manifest placeholder; see Auth0Config.kt. -->
+         same value as its manifest placeholder; see Auth0Config.kt. This
+         default is used by neither app. -->
     <string name="auth_callback_scheme" translatable="false">isekaiviewer</string>
 </resources>
