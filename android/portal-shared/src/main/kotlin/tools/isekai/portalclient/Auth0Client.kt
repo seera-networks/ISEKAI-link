@@ -134,7 +134,7 @@ class Auth0Client(private val context: Context) {
                 "client_id" to Auth0Config.CLIENT_ID,
                 "code" to code,
                 "code_verifier" to verifier,
-                "redirect_uri" to Auth0Config.REDIRECT_URI,
+                "redirect_uri" to Auth0Config.redirectUri(context),
             ),
         )
     }
@@ -160,7 +160,7 @@ class Auth0Client(private val context: Context) {
         Uri.parse("https://${Auth0Config.DOMAIN}/authorize").buildUpon()
             .appendQueryParameter("response_type", "code")
             .appendQueryParameter("client_id", Auth0Config.CLIENT_ID)
-            .appendQueryParameter("redirect_uri", Auth0Config.REDIRECT_URI)
+            .appendQueryParameter("redirect_uri", Auth0Config.redirectUri(context))
             .appendQueryParameter("scope", Auth0Config.SCOPE)
             .appendQueryParameter("audience", Auth0Config.AUDIENCE)
             .appendQueryParameter("state", state)

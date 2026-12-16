@@ -28,15 +28,15 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
 
-            <!-- Auth0 Authorization Code + PKCE redirect. Same scheme as the
-                 camera apps (Kozuka's unified callback decision), see
-                 Auth0Config.kt's CALLBACK_SCHEME comment for the tradeoff
-                 that implies when more than one ISEKAI app is installed. -->
+            <!-- Auth0 Authorization Code + PKCE redirect. The scheme is set
+                 per app (manifestPlaceholders authCallbackScheme in each app
+                 module's build.gradle.kts), so two ISEKAI apps on one phone
+                 don't both claim the same redirect. See Auth0Config.kt. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="isekaiviewer" android:host="callback" />
+                <data android:scheme="${authCallbackScheme}" android:host="callback" />
             </intent-filter>
         </activity>
         <service
