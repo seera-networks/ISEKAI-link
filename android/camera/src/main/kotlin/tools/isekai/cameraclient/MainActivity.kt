@@ -238,7 +238,7 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
         if (confirmReset && !connected) {
             // `null` until the history has been read: then it is not known
             // whether one was issued, and the warning says so.
-            val issued = keyHistory?.let { it.keyed && !it.unissued }
+            val issued = keyHistory?.held
             AlertDialog(
                 onDismissRequest = { confirmReset = false },
                 title = { Text("Reset the Endpoint key?") },
@@ -422,7 +422,7 @@ private fun KeyHistorySection(model: ViewerModel) {
             },
             enabled = !busy && password.isNotEmpty() && again.isNotEmpty(),
         ) { Text("Issue key history") }
-    } else if (current.keyed) {
+    } else if (current.held) {
         PasswordField("Password", password) { password = it }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(

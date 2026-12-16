@@ -2011,7 +2011,7 @@ private fun KeyHistorySection(
             },
             enabled = !busy && password.isNotEmpty() && again.isNotEmpty(),
         ) { Text("Issue key history") }
-    } else if (current.keyed) {
+    } else if (current.held) {
         PasswordField("Password", password) { password = it }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(

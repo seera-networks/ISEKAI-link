@@ -1057,6 +1057,11 @@ pub struct KeyHistoryView {
     /// **Not issued**: whoever holds the original key can still write this
     /// Endpoint's history. Offer to issue it, with a password.
     pub unissued: bool,
+    /// **This Endpoint's history is here**, readable. Offer checking the
+    /// password and saving the sealed next key only then: not for a key
+    /// rotated to whose history is elsewhere, nor for a history that is not
+    /// this Endpoint's (#533).
+    pub held: bool,
     /// A carrier refused the history for good. Offer to send it again.
     pub refused: bool,
     /// A rotation under way, in words.
@@ -1071,6 +1076,7 @@ impl From<camera_core::key_continuity::app::View> for KeyHistoryView {
             keyed: view.keyed,
             status: view.status,
             unissued: view.unissued,
+            held: view.held,
             refused: view.refused,
             rotation: view.rotation,
             said: view.said,
@@ -1093,6 +1099,7 @@ pub fn key_history(config: ClientConfig, auth0_token: Option<String>) -> KeyHist
                 keyed: false,
                 status: e.to_string(),
                 unissued: false,
+                held: false,
                 refused: false,
                 rotation: None,
                 said: Vec::new(),
@@ -1110,6 +1117,7 @@ pub fn key_history(config: ClientConfig, auth0_token: Option<String>) -> KeyHist
         keyed: false,
         status: e.to_string(),
         unissued: false,
+        held: false,
         refused: false,
         rotation: None,
         said: Vec::new(),

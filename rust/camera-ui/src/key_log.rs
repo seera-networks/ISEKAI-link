@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use camera_core::key_continuity::app::standing;
 use camera_core::key_continuity::{KdfParams, KeyContinuity, Status, SEAL_TARGET};
 use camera_core::P2pConfig;
 use zeroize::Zeroizing;
@@ -54,6 +55,9 @@ struct View {
     keyed: bool,
     /// Whether it is unissued, which is what decides the controls offered.
     unissued: bool,
+    /// Whether this Endpoint's history is here and readable, which is what
+    /// checking, rotating, exporting and sending again need (#533).
+    held: bool,
     /// Whether a carrier refused it for good, which offers sending again.
     refused: bool,
     /// The key rotation kept beside the key, in words, if there is one. One
@@ -173,12 +177,13 @@ impl KeyLogPanel {
 
     /// Draw the panel. Returns what was clicked, for [`Self::act`].
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let (status, keyed, unissued, refused, rotation, said, busy) = {
+        let (status, keyed, unissued, held, refused, rotation, said, busy) = {
             let v = self.view.lock().unwrap();
             (
                 v.status.clone(),
                 v.keyed,
                 v.unissued,
+                v.held,
                 v.refused,
                 v.rotation.clone(),
                 v.said.clone(),
@@ -219,7 +224,7 @@ impl KeyLogPanel {
                 let (password, again) = self.take_passwords(&ctx);
                 action = Some(Action::Issue { password, again });
             }
-        } else if keyed {
+        } else if held {
             if refused
                 && ui
                     .add_enabled(!busy, egui::Button::new("Send again"))
@@ -466,8 +471,8 @@ async fn refresh(
     key_path: String,
     hand_over: Option<P2pConfig>,
 ) {
-    let id = match camera_core::load_endpoint(Path::new(&key_path)) {
-        Ok(endpoint) => endpoint.endpoint_id().to_owned(),
+    let endpoint = match camera_core::load_endpoint(Path::new(&key_path)) {
+        Ok(endpoint) => endpoint,
         Err(_) => {
             // No key yet: nothing to keep a history of, nor a rotation --
             // nothing read about a key that was there before is left.
@@ -476,16 +481,18 @@ async fn refresh(
                 v.status = Some("no Endpoint key yet".to_owned());
                 v.keyed = false;
                 v.unissued = false;
+                v.held = false;
                 v.refused = false;
                 v.rotation = None;
             }
             return;
         }
     };
+    let id = endpoint.endpoint_id();
     let kept = KeyContinuity::beside(Path::new(&key_path));
     let mut said = Vec::new();
     if let Some(cfg) = &hand_over {
-        let waiting = matches!(kept.status(&id), Ok(Status::Issued { waiting_for, .. }) if !waiting_for.is_empty());
+        let waiting = matches!(kept.status(id), Ok(Status::Issued { waiting_for, .. }) if !waiting_for.is_empty());
         if waiting {
             match kept.hand_to_carriers(cfg).await {
                 Ok(handed) => {
@@ -500,12 +507,14 @@ async fn refresh(
             }
         }
     }
-    let status = kept.status(&id);
-    // Said at every start that hands over, which is each session's.
-    if hand_over.is_some() && matches!(status, Ok(Status::Unissued)) {
+    let standing = standing(&endpoint, kept.status(id));
+    // Said at every start that hands over, which is each session's -- and
+    // only when issuing is what is called for: a key rotated to has a
+    // history, just not here (#533).
+    if hand_over.is_some() && standing.unissued {
         tracing::warn!("{}", unissued(program));
     }
-    let rotation = kept.rotation(&id);
+    let rotation = kept.rotation(id);
     let mut v = view.lock().unwrap();
     // Read for a key the panel no longer shows: written nowhere.
     if !v.shows(&key_path) {
@@ -516,12 +525,10 @@ async fn refresh(
         Ok(rotation) => rotation.map(|rotation| format!("Key {rotation}")),
         Err(e) => Some(format!("Key rotation unreadable: {e}")),
     };
-    v.unissued = matches!(status, Ok(Status::Unissued));
-    v.refused = matches!(&status, Ok(Status::Issued { refused_by, .. }) if !refused_by.is_empty());
-    v.status = Some(match status {
-        Ok(status) => status.to_string(),
-        Err(e) => format!("unreadable: {e}"),
-    });
+    v.unissued = standing.unissued;
+    v.held = standing.held;
+    v.refused = standing.refused;
+    v.status = Some(standing.status);
     if !said.is_empty() {
         v.said = said;
     }

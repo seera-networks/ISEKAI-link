@@ -213,7 +213,7 @@ struct ContentView: View {
                             endpointID: model.endpointID,
                             // nil until the history has been read: then it is
                             // not known whether one was issued, and it says so.
-                            issued: model.ownKeyHistory.map { $0.keyed && !$0.unissued }
+                            issued: model.ownKeyHistory.map { $0.held }
                         ))
                     }
                 Text("An empty Capability connects on a standing grant, which is what pairing "
@@ -435,7 +435,7 @@ private struct KeyHistorySection: View {
                         again = ""
                     }
                     .disabled(model.isBusyWithKeyHistory || password.isEmpty || again.isEmpty)
-                } else if view.keyed {
+                } else if view.held {
                     SecureField("Password", text: $password)
                     Button("Check password") {
                         model.checkOwnKeyHistoryPassword(password)

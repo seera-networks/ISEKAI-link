@@ -10,8 +10,9 @@
 
 use std::path::Path;
 
-use super::{KdfParams, KeyContinuity, Status, SEAL_TARGET};
+use super::{ContinuityError, KdfParams, KeyContinuity, Status, SEAL_TARGET};
 use crate::P2pConfig;
+use isekai_p2p_core::endpoint::EndpointIdentity;
 
 /// Where this Endpoint's key history stands, for a screen.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -22,8 +23,14 @@ pub struct View {
     /// Where the history stands, in words.
     pub status: String,
     /// **No statement yet**: whoever holds the original key can still write
-    /// the history. What the screen offers to fix, with a password.
+    /// the history. What the screen offers to fix, with a password -- and
+    /// only when the key in use *is* the original one.
     pub unissued: bool,
+    /// **This Endpoint's history is here**, readable: what checking the
+    /// password, exporting, rotating and sending again all work on. Not for
+    /// a key rotated to whose history is not beside it, nor for a history
+    /// that is not this Endpoint's (#533).
+    pub held: bool,
     /// A carrier refused the head for good. Sending it again is offered.
     pub refused: bool,
     /// A rotation that is under way, in words.
@@ -37,8 +44,8 @@ pub struct View {
 /// yet. What an app calls when its screen for this is shown, and after a
 /// connect: it is how a history issued while offline reaches the Proxy.
 pub async fn view(key_path: &Path, hand_over: Option<&P2pConfig>) -> View {
-    let id = match crate::load_endpoint(key_path) {
-        Ok(endpoint) => endpoint.endpoint_id().to_owned(),
+    let endpoint = match crate::load_endpoint(key_path) {
+        Ok(endpoint) => endpoint,
         Err(_) => {
             return View {
                 status: "no Endpoint key yet".to_owned(),
@@ -46,11 +53,12 @@ pub async fn view(key_path: &Path, hand_over: Option<&P2pConfig>) -> View {
             }
         }
     };
+    let id = endpoint.endpoint_id();
     let kept = KeyContinuity::beside(key_path);
     let mut said = Vec::new();
     if let Some(cfg) = hand_over {
         let waiting = matches!(
-            kept.status(&id),
+            kept.status(id),
             Ok(Status::Issued { waiting_for, .. }) if !waiting_for.is_empty()
         );
         if waiting {
@@ -67,20 +75,74 @@ pub async fn view(key_path: &Path, hand_over: Option<&P2pConfig>) -> View {
             }
         }
     }
-    let status = kept.status(&id);
+    let standing = standing(&endpoint, kept.status(id));
     View {
         keyed: true,
-        unissued: matches!(status, Ok(Status::Unissued)),
-        refused: matches!(&status, Ok(Status::Issued { refused_by, .. }) if !refused_by.is_empty()),
-        rotation: match kept.rotation(&id) {
+        unissued: standing.unissued,
+        held: standing.held,
+        refused: standing.refused,
+        rotation: match kept.rotation(id) {
             Ok(rotation) => rotation.map(|rotation| format!("Key {rotation}")),
             Err(e) => Some(format!("Key rotation unreadable: {e}")),
         },
-        status: match status {
-            Ok(status) => status.to_string(),
-            Err(e) => format!("unreadable: {e}"),
-        },
+        status: standing.status,
         said,
+    }
+}
+
+/// What the history beside a key comes to, for a screen: its words, and what
+/// can be done about it. Shared with `camera-ui`'s panel, which reads the
+/// history itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Standing {
+    /// Where it stands, in words.
+    pub status: String,
+    /// Issuing is what is called for: see [`View::unissued`].
+    pub unissued: bool,
+    /// The history is here and this Endpoint's: see [`View::held`].
+    pub held: bool,
+    /// A carrier refused the head for good: see [`View::refused`].
+    pub refused: bool,
+}
+
+/// Read `status` -- what [`KeyContinuity::status`] said of the history beside
+/// `endpoint`'s key -- as a screen should show it.
+///
+/// **No history beside a key rotated to is not "not issued"** (#533). A key
+/// the Endpoint ID was not derived from got there by a rotation, so a
+/// history exists -- at the carriers, where a rotation by another tool left
+/// it -- and only this device lacks the file. Offering to issue would be
+/// refused (only the original key can start a history) with advice to pair
+/// again, for an Endpoint that works.
+pub fn standing(endpoint: &EndpointIdentity, status: Result<Status, ContinuityError>) -> Standing {
+    match status {
+        Ok(Status::Unissued) if !endpoint.is_first_key() => Standing {
+            status: format!(
+                "not held on this device: this key is one {} rotated to, so its key history was \
+                 issued and lives on at the proxy and Identity, but no copy of it is beside this \
+                 key. The Endpoint works without it; rotating again needs the history and its \
+                 sealed next key where the rotation was made",
+                endpoint.endpoint_id(),
+            ),
+            unissued: false,
+            held: false,
+            refused: false,
+        },
+        Ok(status) => Standing {
+            unissued: matches!(status, Status::Unissued),
+            held: matches!(status, Status::Issued { .. }),
+            refused: matches!(&status, Status::Issued { refused_by, .. } if !refused_by.is_empty()),
+            status: status.to_string(),
+        },
+        // Nothing to act on: a history that cannot be read -- another
+        // Endpoint's, left beside a key made since -- offers no password to
+        // check and nothing to rotate.
+        Err(e) => Standing {
+            status: format!("unreadable: {e}"),
+            unissued: false,
+            held: false,
+            refused: false,
+        },
     }
 }
 
@@ -165,7 +227,7 @@ mod tests {
 
         let endpoint = crate::load_or_generate_endpoint(&key).unwrap();
         let fresh = view(&key, None).await;
-        assert!(fresh.keyed && fresh.unissued, "{fresh:?}");
+        assert!(fresh.keyed && fresh.unissued && !fresh.held, "{fresh:?}");
 
         let password = b"correct horse battery staple";
         assert!(issue(&key, password, b"something else").is_err());
@@ -173,7 +235,10 @@ mod tests {
 
         issue(&key, password, password).unwrap();
         let issued = view(&key, None).await;
-        assert!(issued.keyed && !issued.unissued, "{issued:?}");
+        assert!(
+            issued.keyed && !issued.unissued && issued.held,
+            "{issued:?}"
+        );
         assert!(issue(&key, password, password).is_err(), "issued once");
 
         assert!(check(&key, password).starts_with("The password opens"));
@@ -184,6 +249,54 @@ mod tests {
         let exported = std::fs::read_to_string(&out).unwrap();
         assert!(exported.contains(endpoint.endpoint_id()), "{exported}");
         let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    /// **A key rotated to, with no history beside it, is not "not issued"**
+    /// (#533): its history is at the carriers, and issuing is not offered --
+    /// it would be refused, with advice to pair again. Nor is anything
+    /// offered on a history that is not this Endpoint's.
+    #[tokio::test]
+    async fn a_history_not_here_offers_nothing_to_do() {
+        let key = scratch("rotated");
+        let first = isekai_p2p_core::endpoint::EndpointKey::generate();
+        let id = first.derive_endpoint_id();
+        let rotated_to = isekai_p2p_core::endpoint::EndpointSigningKey::from(
+            isekai_p2p_core::ml_dsa::MlDsaKey::generate(),
+        );
+        std::fs::write(&key, rotated_to.to_key_file().unwrap().as_bytes()).unwrap();
+        std::fs::write(crate::endpoint_id_path(&key), &id).unwrap();
+        let rotated = view(&key, None).await;
+        assert!(rotated.keyed, "{rotated:?}");
+        assert!(!rotated.unissued && !rotated.held, "{rotated:?}");
+        assert!(
+            rotated.status.starts_with("not held on this device"),
+            "{rotated:?}"
+        );
+        assert!(rotated.status.contains(&id), "{rotated:?}");
+        assert!(issue(
+            &key,
+            b"correct horse battery staple",
+            b"correct horse battery staple"
+        )
+        .is_err());
+
+        // Another Endpoint's history, left beside a key made since.
+        let other = scratch("other");
+        crate::load_or_generate_endpoint(&other).unwrap();
+        let password = b"correct horse battery staple";
+        issue(&other, password, password).unwrap();
+        std::fs::remove_file(&other).unwrap();
+        std::fs::remove_file(crate::endpoint_id_path(&other)).unwrap();
+        crate::load_or_generate_endpoint(&other).unwrap();
+        let foreign = view(&other, None).await;
+        assert!(
+            foreign.keyed && !foreign.unissued && !foreign.held,
+            "{foreign:?}"
+        );
+        assert!(foreign.status.starts_with("unreadable"), "{foreign:?}");
+        for dir in [&key, &other] {
+            let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+        }
     }
 
     /// A key kept elsewhere is adopted where there is none, and ignored where

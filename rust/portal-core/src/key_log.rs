@@ -110,7 +110,13 @@ where
         KeyLogAction::Status => {
             println!("endpoint id : {id}");
             println!("key         : {}", endpoint.alg());
-            println!("key history : {}", kept.status(id)?);
+            // As the apps' panels say it: a key rotated to with no history
+            // beside it is not "not issued" (#533).
+            let status = kept.status(id)?;
+            println!(
+                "key history : {}",
+                isekai_p2p::key_continuity::app::standing(&endpoint, Ok(status)).status
+            );
             if let Some(rotation) = kept.rotation(id)? {
                 println!("key {rotation}");
             }
@@ -251,7 +257,13 @@ pub async fn keep_key_history(program: Program, cfg: P2pConfig, key: std::path::
         Err(e) => return tracing::warn!("key history: {e}"),
     };
     match &status {
-        Status::Unissued => tracing::warn!("{}", unissued(program)),
+        Status::Unissued if cfg.endpoint.is_first_key() => tracing::warn!("{}", unissued(program)),
+        // A key rotated to: the history exists, at the carriers; only this
+        // device lacks it. Nothing to warn about at every start (#533).
+        Status::Unissued => tracing::info!(
+            "key history: {}",
+            isekai_p2p::key_continuity::app::standing(&cfg.endpoint, Ok(status.clone())).status
+        ),
         // Nothing to send. A carrier that refused for good is said once a
         // start, as a fact rather than a fault.
         Status::Issued {
