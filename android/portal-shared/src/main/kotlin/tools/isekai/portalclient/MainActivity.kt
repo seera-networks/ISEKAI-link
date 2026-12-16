@@ -166,8 +166,16 @@ private sealed interface SessionNews {
  * enough to hit it. The raw text names neither way out and talks about
  * `--organization`, a flag this app does not have.
  */
+/**
+ * Identity's "could not verify", as `isekai-p2p` explains it: a bad signature,
+ * or an Endpoint it does not find in the tenant the token names. Pairing
+ * registers on it (#542); otherwise it is the sign-in hint below.
+ */
+private fun isIdentityCouldNotVerify(e: Throwable): Boolean =
+    e.message?.contains("Identity could not verify") == true
+
 private fun signInMismatchHint(e: Throwable): String? =
-    if (e.message?.contains("Identity could not verify") == true) {
+    if (isIdentityCouldNotVerify(e)) {
         // **Logged because this is where the original goes.** The status line
         // is the only place an error reaches a person, and the hint takes it
         // over -- so without this the Endpoint ID, and the other reading of
@@ -1092,20 +1100,32 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         scope.launch {
             try {
                 val token = currentAuth0Token()
+                val code = pairingCode.trim()
                 val updated = withContext(Dispatchers.IO) {
-                    pairWithCode(
-                        // **Every pairing registers** (#542). It used to
-                        // be only the launch that made the key, so a key
-                        // made and not paired before a restart was never
-                        // registered, and every pairing after it was
-                        // refused -- shown as a sign-in mismatch. The core
-                        // takes an Endpoint already registered as "already
-                        // registered; issuing instead", and skips a key
-                        // rotated to, so asking each time costs a round trip
-                        // at a pairing and nothing else.
-                        config = config.copy(auth0Token = token, register = true),
-                        code = pairingCode.trim(),
-                    )
+                    // **Registered when Identity does not know it** (#542).
+                    // Whether it needed registering used to live only in
+                    // the launch that made the key, so a key made and not
+                    // paired before a restart was never registered, and
+                    // every pairing after it was refused -- shown as a
+                    // sign-in mismatch.
+                    //
+                    // Not registering every time: an Endpoint Identity
+                    // knows would then go through registration's own
+                    // refusals (a rate limit, a tenant's limit) on the way
+                    // to a re-pairing that only needs a token. So issue
+                    // first, and register only on Identity's "could not
+                    // verify" -- its answer for an Endpoint it cannot find.
+                    // The code is not spent by then: the token is issued
+                    // before it is sent. For a key registered in another
+                    // tenant the second try answers the same, and the
+                    // sign-in hint is right.
+                    try {
+                        pairWithCode(config = config.copy(auth0Token = token, register = false), code = code)
+                    } catch (e: PortalException) {
+                        if (!isIdentityCouldNotVerify(e)) throw e
+                        Log.i(TAG, "Identity does not know this Endpoint; pairing again, registering it")
+                        pairWithCode(config = config.copy(auth0Token = token, register = true), code = code)
+                    }
                 }
                 config = updated
                 paired = true
