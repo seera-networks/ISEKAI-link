@@ -21,7 +21,7 @@ a version of its own precisely because this one does not.
 | --- | --- |
 | `listener` | `ListenerSession` — stand a Peer Listener up, mint capabilities and pairing codes, bind each peer's relay leg to a local address. **`listener::run` is the driver**: two poll rates, the reconcile a fresh event stream needs, the backoff, and the renewal that is the only thing keeping a served peer's lease from lapsing |
 | `initiator` | `InitiatorSession` — `peer_connect`, then open the relay connect leg, and hand back a local address the application dials |
-| `key_continuity` | `KeyContinuity` — an Endpoint's own key history, kept beside its key: issue seq 1 with the next key sealed, hand the statements as their bytes to the Proxy and to Identity until each says yes, export the sealed key |
+| `key_continuity` | `KeyContinuity` — an Endpoint's own key history, kept beside its key: issue seq 1 with the next key sealed, hand the statements as their bytes to the Proxy and to Identity until each says yes, export the sealed key; rotate to the sealed key (`start_rotation`), carried on by a start before its session stands up (`carry_rotation_on`, the Proxy and Identity as `LiveCarriers`), and the new key put in place once the old one may go |
 
 Both are configured by a `P2pConfig` and start from the same
 `issue_endpoint_token`, which `config` holds.
@@ -31,7 +31,8 @@ Both are configured by a `P2pConfig` and start from the same
 | | |
 | --- | --- |
 | `peer` | the peer QUIC connection: the dial, the certificate check, the pin (`check_peer`, held against what is kept about the peer, and `PinRefused` when it is refused), the teardown rules — and `drain_registration`, which a process that has carried traffic has to call before it exits |
-| `peer_store` | `PeerStore` — what this device keeps about its peers between runs: pairings, each peer's key history, and whether it has been pinned |
+| `peer_store` | `PeerStore` — what this device keeps about its peers between runs: pairings, each peer's key history, whether it has been pinned, a fork seen, and when it was last cross-checked |
+| `cross_check` | cross-checking a peer's key history with Identity's copy (`GET /v1/endpoints/{id}/key-log`, no credentials), off the connect path: keeps what the proxy withheld, records a signed fork of a paired peer until it is paired again. Once a day per paired or pinned peer (`check_due`); `check_now` after pairing, `keep_checking` as a long-running process's timer |
 | `transport` | an application's own QUIC, configured so the traffic can leave the relay later: `bind`, `connect`, and the one shared `registration` both halves need |
 | `direct_path` | the two halves of leaving the relay — the initiator offers a candidate, the listener advertises where its leg is bound. One half alone leaves the session relayed with nothing in either log to say why |
 | `path` | `keep_on_the_best_path` — watch a connection's paths and move the traffic onto the best one, reporting what it did |

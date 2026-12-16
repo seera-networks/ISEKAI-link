@@ -68,7 +68,7 @@ pub struct Attestation {
     /// current when it was made.
     pub expires_at: String,
     /// The key's signature over the canonical string, base64url: ES256, or
-    /// ML-DSA-65 once the Endpoint has rotated to it.
+    /// ML-DSA-65 / ML-DSA-87 once the Endpoint has rotated to it.
     pub signature: String,
 }
 
@@ -92,6 +92,11 @@ fn canonical_string(
 /// are the same until the key is replaced; after that the derived one names
 /// nobody, and a verifier that pins the Endpoint by its key history checks
 /// the statement against the name it paired with.
+///
+/// **By the attesting key** ([`EndpointIdentity::attesting_key`]): the head
+/// of the key history the Proxy serves, which during a rotation is ahead of
+/// the key PoP is signed with. An attestation by any other key is refused
+/// (`400 attestation-invalid`), and an initiator refuses it too.
 pub fn attest(
     endpoint: &EndpointIdentity,
     hostname: &str,
@@ -100,7 +105,7 @@ pub fn attest(
 ) -> Attestation {
     attest_with(
         endpoint.endpoint_id(),
-        endpoint.key(),
+        endpoint.attesting_key(),
         hostname,
         spki_sha256,
         expires_at,
@@ -389,6 +394,48 @@ mod tests {
         assert_eq!(
             verify(&forged, &history, HOST, SPKI, now()),
             Err(AttestationError::BadSignature),
+        );
+    }
+
+    /// An ML-DSA-87 head attests, and the ML-DSA-65 key before it no longer
+    /// can.
+    #[test]
+    fn an_ml_dsa_87_head_attests() {
+        use crate::endpoint::{EndpointKey, EndpointSigner};
+        use crate::key_log::Statement;
+        use crate::ml_dsa::{MlDsa87TestKey, MlDsaKey};
+        let origin = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let second = MlDsaKey::generate();
+        let third = MlDsa87TestKey::generate();
+        let fourth = MlDsa87TestKey::generate();
+        let print = |key: &dyn EndpointSigner| jwk_thumbprint(&key.public_jwk()).unwrap();
+        let history = KeyHistory::new(&id)
+            .apply(&[
+                Statement::sign(
+                    &id,
+                    1,
+                    &origin.jkt(),
+                    Some(&origin),
+                    &origin,
+                    &print(&second),
+                ),
+                Statement::sign(&id, 2, &origin.jkt(), None, &second, &print(&third)),
+                Statement::sign(&id, 3, &second.jkt(), None, &third, &print(&fourth)),
+            ])
+            .unwrap();
+        let a = attest_with(&id, &third, HOST, SPKI, EXPIRES);
+        assert_eq!(a.jwk["alg"], "ML-DSA-87");
+        assert_eq!(verify(&a, &history, HOST, SPKI, now()), Ok(()));
+        assert_eq!(
+            verify(
+                &attest_with(&id, &second, HOST, SPKI, EXPIRES),
+                &history,
+                HOST,
+                SPKI,
+                now()
+            ),
+            Err(AttestationError::NotTheHeadKey { head_seq: 3 }),
         );
     }
 

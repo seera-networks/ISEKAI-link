@@ -641,6 +641,15 @@ pub fn check_peer(
     };
     let store_err = |e: anyhow::Error| PinRefused::Store(format!("{e:#}"));
     let record = store.record(peer).map_err(store_err)?.unwrap_or_default();
+    // A fork seen before -- on an earlier connect, or by a cross-check with
+    // Identity -- stands until the peer is paired again: which branch is the
+    // peer's is not something a carrier can settle.
+    if let Some(seq) = record.forked_at {
+        return Err(PinRefused::Fork {
+            peer: peer.to_owned(),
+            seq,
+        });
+    }
     let kept = store.key_history(peer).map_err(store_err)?;
     let pin = AttestedPeer::from_connection(connection);
     let history = match connection.key_log().and_then(|log| kept.apply(&log)) {
@@ -659,10 +668,16 @@ pub fn check_peer(
             kept.clone()
         }
         Err(KeyLogError::Fork(seq)) => {
+            // Kept, so that a proxy that stops serving the other branch does
+            // not make the fork go away -- for a paired peer, which has a way
+            // back ([`PeerStore::mark_forked`]).
+            if let Err(e) = store.mark_forked(peer, seq, &kept) {
+                tracing::warn!(peer, "{e:#}; the fork is not recorded");
+            }
             return Err(PinRefused::Fork {
                 peer: peer.to_owned(),
                 seq,
-            })
+            });
         }
         Err(other) => {
             return Err(PinRefused::BadHistory {
@@ -673,7 +688,7 @@ pub fn check_peer(
     };
     if history.head().seq > kept.head().seq {
         tracing::info!(peer, seq = history.head().seq, "the peer's key moved on");
-        if let Err(e) = store.save_history(&history) {
+        if let Err(e) = store.save_history(&kept, &history) {
             // Not fatal: the next connect walks the steps again from the
             // older head, and checks them as it goes.
             tracing::warn!(
@@ -1800,6 +1815,7 @@ mod tests {
         fn a_different_statement_for_a_kept_step_is_a_fork() {
             let p = peer();
             let store = scratch("fork");
+            store.remember_pairing(&p.id).unwrap();
             check_peer(
                 &response(&p.id, serde_json::json!([p.s1]), None),
                 Some(&store),
@@ -1821,16 +1837,47 @@ mod tests {
             )
             .unwrap_err();
             assert_eq!(err, fork);
+            // **The fork is kept** for a paired peer: the next connect is
+            // refused before anything is applied, even with the original
+            // statement and its pin -- a proxy that stops serving the other
+            // branch does not undo it.
+            assert_eq!(store.record(&p.id).unwrap().unwrap().forked_at, Some(1));
+            let err = check_peer(
+                &response(&p.id, serde_json::json!([p.s1]), Some(&p.statement)),
+                Some(&store),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err, fork);
+
             // Without a statement it decides nothing, for a peer never pinned:
-            // said, and the connection goes on. Once pinned, it is refused.
+            // said, the connection goes on, and nothing is recorded. Once
+            // pinned, it is refused -- but not recorded, since a peer never
+            // paired with has no pairing to clear it (a capability handed
+            // over): refused while a carrier shows the fork.
+            let unpinned = scratch("fork-unpinned");
+            check_peer(
+                &response(&p.id, serde_json::json!([p.s1]), None),
+                Some(&unpinned),
+                None,
+            )
+            .unwrap();
             let s1b_log = serde_json::json!([s1b]);
             assert!(matches!(
-                check_peer(&response(&p.id, s1b_log.clone(), None), Some(&store), None),
+                check_peer(
+                    &response(&p.id, s1b_log.clone(), None),
+                    Some(&unpinned),
+                    None
+                ),
                 Ok(None)
             ));
-            store.mark_sticky(&p.id).unwrap();
-            let err = check_peer(&response(&p.id, s1b_log, None), Some(&store), None).unwrap_err();
+            assert_eq!(unpinned.record(&p.id).unwrap().unwrap().forked_at, None);
+            unpinned.mark_sticky(&p.id).unwrap();
+            let err =
+                check_peer(&response(&p.id, s1b_log, None), Some(&unpinned), None).unwrap_err();
             assert_eq!(err, fork);
+            assert_eq!(unpinned.record(&p.id).unwrap().unwrap().forked_at, None);
+            let _ = std::fs::remove_dir_all(unpinned.path().parent().unwrap());
 
             // Pairing again starts the peer over, which is the way out.
             store.remember_pairing(&p.id).unwrap();

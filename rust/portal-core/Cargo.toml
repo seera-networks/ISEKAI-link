@@ -36,6 +36,15 @@ regex = { workspace = true }
 # The datagram payloads UDP forwarding carries (`datagram`). Also what
 # msquic-async's datagram API takes and returns.
 bytes = { workspace = true }
+# `--key-log` (`key_log`): the password that seals the next key, read from the
+# terminal unechoed, and wiped when dropped. Behind the `key-log` feature, so
+# the mobile FFI build does not take a terminal password reader.
+rpassword = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[features]
+# `key_log`: this Endpoint's own key history, for the two desktop binaries.
+key-log = ["dep:rpassword", "dep:zeroize"]
 
 [dev-dependencies]
 tracing-subscriber = { workspace = true }

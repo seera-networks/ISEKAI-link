@@ -1,15 +1,16 @@
 package tools.isekai.cameraclient
 
 import android.app.Application
-import android.system.Os
 import android.util.Log
+import uniffi.isekai_client_ffi.useAppPaths
 import java.io.File
 
 private const val TAG = "IsekaiFFI"
 
 /**
- * Sets up `SSL_CERT_FILE` and `XDG_CONFIG_HOME` before anything else in the
- * process runs.
+ * Hands the core `SSL_CERT_FILE` and `XDG_CONFIG_HOME` before anything else in
+ * the process runs -- through `useAppPaths`, so that they reach it whatever
+ * ABI it runs as (#513).
  *
  * quictls was cross-compiled for Android (see the setup notes' task 2/4
  * write-ups) with an `--openssldir` baked in at compile time that points at
@@ -40,15 +41,20 @@ private const val TAG = "IsekaiFFI"
 class IsekaiApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        val caBundle =
+            try {
+                caBundleFile().absolutePath
+            } catch (e: Exception) {
+                Log.e(TAG, "failed to install CA bundle", e)
+                ""
+            }
+        // **Through the core, not `Os.setenv`** (#513): an arm64 core running
+        // under ARM translation on an x86_64 device has its own environment,
+        // which a variable set from here never reaches.
         try {
-            Os.setenv("SSL_CERT_FILE", caBundleFile().absolutePath, true)
-        } catch (e: Exception) {
-            Log.e(TAG, "failed to install CA bundle", e)
-        }
-        try {
-            Os.setenv("XDG_CONFIG_HOME", filesDir.absolutePath, true)
-        } catch (e: Exception) {
-            Log.e(TAG, "failed to set XDG_CONFIG_HOME", e)
+            useAppPaths(configHome = filesDir.absolutePath, caBundle = caBundle)
+        } catch (e: Throwable) {
+            Log.e(TAG, "failed to hand the core its paths", e)
         }
     }
 

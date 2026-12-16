@@ -66,7 +66,7 @@ fn deliver_frame(
     // Taken out of the lock before encoding, so the encode neither happens
     // under it nor happens at all while nobody is connected — which is most of
     // the time a camera is started, and was thirty discarded JPEGs a second.
-    let Some(sender) = mjpeg.lock().unwrap().clone() else {
+    let Some(sender) = open_sender(mjpeg) else {
         return Ok(std::ops::ControlFlow::Continue(()));
     };
 
@@ -84,10 +84,31 @@ fn deliver_frame(
             // Drop this frame under backpressure.
         }
         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            tracing::error!("mjpeg sender closed");
+            // Closed between the check above and now: the next frame lets go.
+            tracing::debug!("the stream's session ended while a frame was being encoded");
         }
     }
     Ok(std::ops::ControlFlow::Continue(()))
+}
+
+/// The stream's sender, while a session is taking frames.
+///
+/// **One whose session has ended is let go of here, and that is said once**
+/// (#519). The session ends without the window's Close -- an Open that fails
+/// at start-up, a refused attestation -- and its receiver goes with it. Kept,
+/// every frame after was encoded for nobody and logged at `error`, about
+/// thirty lines a second until the next Open.
+fn open_sender(
+    holder: &Mutex<Option<tokio::sync::mpsc::Sender<Bytes>>>,
+) -> Option<tokio::sync::mpsc::Sender<Bytes>> {
+    let mut held = holder.lock().unwrap();
+    let sender = held.as_ref()?;
+    if !sender.is_closed() {
+        return Some(sender.clone());
+    }
+    *held = None;
+    tracing::info!("the stream's session has ended; frames are not encoded until the next Open");
+    None
 }
 
 /// The name the privacy-policy agreement is recorded under — the window's
@@ -354,72 +375,13 @@ struct P2pShared {
     /// The running session's configuration, kept for handing the key history
     /// over: the same credential, and the same Endpoint.
     cfg: Option<P2pConfig>,
-    /// This Endpoint's key history, as far as the window knows.
-    key_log: KeyLogView,
 }
 
-/// The key history's password fields, by id.
-const KEY_LOG_PASSWORD: &str = "key-log-password";
-const KEY_LOG_AGAIN: &str = "key-log-again";
-
-/// What the window shows of the key history (key continuity, P4).
-#[derive(Default)]
-struct KeyLogView {
-    /// Where it stands, in words; `None` until read.
-    status: Option<String>,
-    /// Whether it is unissued, which is what decides the controls offered.
-    unissued: bool,
-    /// Whether a carrier refused it for good, which offers sending again.
-    refused: bool,
-    /// What the last action said, one line per carrier or result.
-    said: Vec<String>,
-    /// Whether one of the history's actions is running.
-    busy: bool,
-}
-
-/// Read where the key history stands into the window, and hand it to
-/// whatever carrier does not hold it yet.
-async fn refresh_key_log(shared: Arc<Mutex<P2pShared>>, cfg: P2pConfig, key_path: String) {
-    use camera_core::key_continuity::{KeyContinuity, Status};
-
-    let kept = KeyContinuity::beside(std::path::Path::new(&key_path));
-    let id = cfg.endpoint.endpoint_id().to_owned();
-    let status = kept.status(&id);
-    let waiting =
-        matches!(&status, Ok(Status::Issued { waiting_for, .. }) if !waiting_for.is_empty());
-    let mut said = Vec::new();
-    if waiting {
-        match kept.hand_to_carriers(&cfg).await {
-            Ok(handed) => {
-                for (carrier, handed) in handed {
-                    if handed.needs_attention() {
-                        tracing::error!("key history, {carrier}: {handed}");
-                    }
-                    said.push(format!("{carrier}: {handed}"));
-                }
-            }
-            Err(e) => said.push(e.to_string()),
-        }
-    }
-    let status = kept.status(&id);
-    if let Ok(Status::Unissued) = status {
-        tracing::warn!(
-            "this Endpoint's key history is not issued: whoever holds its original key can \
-             still write it. Issue it under \"Key history\" in the window"
-        );
-    }
-    let mut s = shared.lock().unwrap();
-    s.key_log.unissued = matches!(status, Ok(Status::Unissued));
-    s.key_log.refused =
-        matches!(&status, Ok(Status::Issued { refused_by, .. }) if !refused_by.is_empty());
-    s.key_log.status = Some(match status {
-        Ok(status) => status.to_string(),
-        Err(e) => format!("unreadable: {e}"),
-    });
-    if !said.is_empty() {
-        s.key_log.said = said;
-    }
-}
+/// What the key history's panel says about this app.
+const KEY_LOG_PROGRAM: camera_ui::key_log::Program = camera_ui::key_log::Program {
+    after_rotate: "Stop and start the server to hand it to the proxy and then Identity.",
+    issue_where: "Issue it under \"Key history\" in the window",
+};
 
 /// How many lines of binding activity the UI keeps.
 const ACTIVITY_LINES: usize = 20;
@@ -562,13 +524,9 @@ struct MyApp {
     key_path: String,
     protocol: String,
     register: bool,
-    /// The key history's password fields and export path. The passwords are
-    /// emptied, and the fields' undo history dropped, as soon as an action has
-    /// taken them. Best effort: what the text box copied while it was being
-    /// typed into is freed, not wiped.
-    key_log_password: String,
-    key_log_again: String,
-    key_log_export: String,
+    /// This Endpoint's key history: where it stands, and what can be done
+    /// with it.
+    key_log: camera_ui::key_log::KeyLogPanel,
     client_endpoint_id: String,
     client_connection_id: String,
 
@@ -661,9 +619,10 @@ impl MyApp {
             key_path: "camera-server-endpoint.pem".to_string(),
             protocol: camera_core::CAMERA_PROTOCOL.to_string(),
             register: true,
-            key_log_password: String::new(),
-            key_log_again: String::new(),
-            key_log_export: "camera-server-next-key.json".to_string(),
+            key_log: camera_ui::key_log::KeyLogPanel::new(
+                KEY_LOG_PROGRAM,
+                "camera-server-next-key.json",
+            ),
             client_endpoint_id: String::new(),
             client_connection_id: String::new(),
             open_task: None,
@@ -773,6 +732,11 @@ impl MyApp {
         let video_key_path = video_key_path_beside(&key_path);
         // To tell a session that ended on its own from one Close ended.
         let activity_shutdown = shutdown.clone();
+        // The key this Open is for is the one the panel shows: what a
+        // previous Open said or read about another key is gone, and any of
+        // its tasks still running writes nothing here (#520).
+        self.key_log.show(&key_path);
+        let key_log = self.key_log.refresher();
 
         let handle = tokio::spawn(async move {
             let endpoint =
@@ -796,6 +760,17 @@ impl MyApp {
                 token_ttl: None,
                 endpoint,
             };
+            // A key rotation goes on here, before the session stands up with
+            // the keys it leaves in use ("Rotate key" starts one). Never fatal.
+            let cfg = camera_core::key_continuity::carry_rotation_on(
+                cfg,
+                std::path::Path::new(&key_path),
+                Some(std::path::Path::new(&video_key_path)),
+            )
+            .await;
+            // The panel, read now that the rotation is carried on: whether
+            // the session goes on to stand up or not (#520).
+            key_log.clone().anew(key_path.clone()).await;
             // Automatic, since the proxy has already checked that a grant
             // authorizes the peer and this is what removes the operator from
             // the connection path. The UI shows who is connected.
@@ -825,11 +800,7 @@ impl MyApp {
                     }
                     // Where the key history stands, and handing it over: beside
                     // the session, never in its way.
-                    tokio::spawn(refresh_key_log(
-                        Arc::clone(&shared),
-                        kept_cfg,
-                        key_path.clone(),
-                    ));
+                    tokio::spawn(key_log.run(key_path.clone(), Some(kept_cfg)));
                     // Follow what the automatic binding does, so the operator
                     // can see who connected without having done anything.
                     let activity_shared = Arc::clone(&shared);
@@ -1260,221 +1231,15 @@ impl MyApp {
         });
     }
 
-    /// This Endpoint's key history: where it stands, issuing it, checking the
-    /// password, and exporting the sealed next key.
+    /// This Endpoint's key history, while the session runs: issuing it and
+    /// sending it again use the session's configuration.
     fn key_log_ui(&mut self, ui: &mut egui::Ui) {
-        let (cfg, status, unissued, refused, said, busy) = {
-            let s = self.p2p_shared.lock().unwrap();
-            (
-                s.cfg.clone(),
-                s.key_log.status.clone(),
-                s.key_log.unissued,
-                s.key_log.refused,
-                s.key_log.said.clone(),
-                s.key_log.busy,
-            )
-        };
-        let Some(cfg) = cfg else {
+        let Some(cfg) = self.p2p_shared.lock().unwrap().cfg.clone() else {
             return;
         };
-        ui.label("Key history:");
-        ui.label(status.as_deref().unwrap_or("reading…"));
-        for line in &said {
-            ui.label(line);
+        if let Some(action) = self.key_log.ui(ui) {
+            self.key_log.act(action, &self.key_path, Some(cfg));
         }
-        let password = |ui: &mut egui::Ui, label: &str, id: &str, value: &mut String| {
-            ui.horizontal(|ui| {
-                ui.label(label);
-                ui.add_enabled(
-                    !busy,
-                    egui::TextEdit::singleline(value)
-                        .password(true)
-                        // Named, so that its stored state can be dropped.
-                        .id(egui::Id::new(id)),
-                );
-            });
-        };
-        let ctx = ui.ctx().clone();
-        if unissued {
-            ui.label(
-                "Issuing seals a new next key under a password that is stored nowhere. Write it \
-                 down: without it the history cannot be continued, and continuing means pairing \
-                 again. At least 12 characters.",
-            );
-            password(
-                ui,
-                "Password:",
-                KEY_LOG_PASSWORD,
-                &mut self.key_log_password,
-            );
-            password(ui, "Again:", KEY_LOG_AGAIN, &mut self.key_log_again);
-            if ui
-                .add_enabled(!busy, egui::Button::new("Issue key history"))
-                .clicked()
-            {
-                self.issue_key_log(cfg.clone(), &ctx);
-            }
-        } else if status.is_some() {
-            if refused
-                && ui
-                    .add_enabled(!busy, egui::Button::new("Send again"))
-                    .on_hover_text("Hand the history to the carrier that refused it, once more")
-                    .clicked()
-            {
-                self.send_key_log_again(cfg.clone());
-            }
-            password(
-                ui,
-                "Password:",
-                KEY_LOG_PASSWORD,
-                &mut self.key_log_password,
-            );
-            if ui
-                .add_enabled(!busy, egui::Button::new("Check password"))
-                .clicked()
-            {
-                self.check_key_log(cfg.clone(), &ctx);
-            }
-            ui.horizontal(|ui| {
-                ui.label("Export sealed next key to:");
-                ui.add_enabled(!busy, egui::TextEdit::singleline(&mut self.key_log_export));
-                if ui.add_enabled(!busy, egui::Button::new("Export")).clicked() {
-                    self.export_key_log(&cfg);
-                }
-            });
-        }
-    }
-
-    /// Take the password fields: empty them, and drop what the text boxes
-    /// keep of their own -- their undo history holds the text too.
-    fn take_passwords(
-        &mut self,
-        ctx: &egui::Context,
-    ) -> (zeroize::Zeroizing<String>, zeroize::Zeroizing<String>) {
-        for id in [KEY_LOG_PASSWORD, KEY_LOG_AGAIN] {
-            egui::text_edit::TextEditState::default().store(ctx, egui::Id::new(id));
-        }
-        (
-            zeroize::Zeroizing::new(std::mem::take(&mut self.key_log_password)),
-            zeroize::Zeroizing::new(std::mem::take(&mut self.key_log_again)),
-        )
-    }
-
-    fn key_log_said(&self, said: Vec<String>) {
-        let mut s = self.p2p_shared.lock().unwrap();
-        s.key_log.said = said;
-        s.key_log.busy = false;
-    }
-
-    fn issue_key_log(&mut self, cfg: P2pConfig, ctx: &egui::Context) {
-        use camera_core::key_continuity::{KdfParams, KeyContinuity, SEAL_TARGET};
-
-        let (password, again) = self.take_passwords(ctx);
-        if *password != *again {
-            self.key_log_said(vec!["The two passwords differ; nothing was issued.".into()]);
-            return;
-        }
-        // Before the second of sealing, not after it.
-        if let Err(e) = camera_core::key_continuity::check_password(password.as_bytes()) {
-            self.key_log_said(vec![e.to_string()]);
-            return;
-        }
-        self.p2p_shared.lock().unwrap().key_log.busy = true;
-        let shared = Arc::clone(&self.p2p_shared);
-        let key_path = self.key_path.clone();
-        tokio::spawn(async move {
-            let kept = KeyContinuity::beside(std::path::Path::new(&key_path));
-            let endpoint = cfg.endpoint.clone();
-            // About a second of work on purpose: off the runtime's threads.
-            let issued = tokio::task::spawn_blocking({
-                let kept = kept.clone();
-                move || {
-                    kept.issue_first(
-                        &endpoint,
-                        password.as_bytes(),
-                        KdfParams::calibrate(SEAL_TARGET),
-                    )
-                }
-            })
-            .await;
-            let said = match issued {
-                Ok(Ok(_)) => Vec::new(),
-                Ok(Err(e)) => vec![e.to_string()],
-                Err(e) => vec![format!("issuing stopped: {e}")],
-            };
-            let failed = !said.is_empty();
-            {
-                let mut s = shared.lock().unwrap();
-                s.key_log.said = said;
-                s.key_log.busy = false;
-            }
-            if !failed {
-                refresh_key_log(shared, cfg, key_path).await;
-            }
-        });
-    }
-
-    fn check_key_log(&mut self, cfg: P2pConfig, ctx: &egui::Context) {
-        use camera_core::key_continuity::KeyContinuity;
-
-        let (password, _) = self.take_passwords(ctx);
-        self.p2p_shared.lock().unwrap().key_log.busy = true;
-        let shared = Arc::clone(&self.p2p_shared);
-        let kept = KeyContinuity::beside(std::path::Path::new(&self.key_path));
-        tokio::spawn(async move {
-            let id = cfg.endpoint.endpoint_id().to_owned();
-            let checked =
-                tokio::task::spawn_blocking(move || kept.check_next_key(&id, password.as_bytes()))
-                    .await;
-            let line = match checked {
-                Ok(Ok(checked)) => format!("The password opens the sealed next key: {checked}."),
-                Ok(Err(e)) => e.to_string(),
-                Err(e) => format!("checking stopped: {e}"),
-            };
-            let mut s = shared.lock().unwrap();
-            s.key_log.said = vec![line];
-            s.key_log.busy = false;
-        });
-    }
-
-    fn send_key_log_again(&self, cfg: P2pConfig) {
-        use camera_core::key_continuity::KeyContinuity;
-
-        self.p2p_shared.lock().unwrap().key_log.busy = true;
-        let shared = Arc::clone(&self.p2p_shared);
-        let key_path = self.key_path.clone();
-        tokio::spawn(async move {
-            let kept = KeyContinuity::beside(std::path::Path::new(&key_path));
-            let said = match kept.hand_again(&cfg).await {
-                Ok(handed) => handed
-                    .into_iter()
-                    .map(|(carrier, handed)| format!("{carrier}: {handed}"))
-                    .collect(),
-                Err(e) => vec![e.to_string()],
-            };
-            {
-                let mut s = shared.lock().unwrap();
-                s.key_log.said = said;
-                s.key_log.busy = false;
-            }
-            refresh_key_log(shared, cfg, key_path).await;
-        });
-    }
-
-    fn export_key_log(&self, cfg: &P2pConfig) {
-        use camera_core::key_continuity::KeyContinuity;
-
-        let kept = KeyContinuity::beside(std::path::Path::new(&self.key_path));
-        let out = std::path::PathBuf::from(&self.key_log_export);
-        let line = match kept.export_next_key(cfg.endpoint.endpoint_id(), &out) {
-            Ok(()) => format!(
-                "Wrote the sealed next key to {}. It opens only with the password; keep it off \
-                 this device.",
-                out.display()
-            ),
-            Err(e) => e.to_string(),
-        };
-        self.key_log_said(vec![line]);
     }
 
     fn p2p_status_ui(&mut self, ui: &mut egui::Ui) {

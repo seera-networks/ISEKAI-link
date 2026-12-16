@@ -27,9 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::endpoint::{
-    EndpointKey, EndpointSigner, endpoint_id_from_jwk, jwk_thumbprint, verify_b64url,
-};
+use crate::endpoint::{EndpointSigner, endpoint_id_from_jwk, jwk_thumbprint, verify_b64url};
 
 /// First line of the text a rotation statement signs.
 ///
@@ -129,14 +127,14 @@ impl Statement {
     /// `head_jkt` is the thumbprint of the key being replaced: the origin's at
     /// seq 1, the previous statement's `new_jwk` after that.
     ///
-    /// `new` is any [`EndpointSigner`]: the EC origin at seq 1, the ML-DSA
-    /// key a rotation opened after that. The origin stays EC, since every
-    /// Endpoint registered so far has an EC first key.
+    /// `origin` and `new` are any [`EndpointSigner`]: the origin is EC, or
+    /// ML-DSA for an Endpoint registered with it; `new` is the origin at
+    /// seq 1, and the ML-DSA key a rotation opened after that.
     pub fn sign(
         endpoint_id: &str,
         seq: u64,
         head_jkt: &str,
-        origin: Option<&EndpointKey>,
+        origin: Option<&dyn EndpointSigner>,
         new: &impl EndpointSigner,
         next: &[u8; 32],
     ) -> Self {
@@ -149,7 +147,7 @@ impl Statement {
         let text = signing_input(endpoint_id, seq, head_jkt, &new.jkt(), &next_digest);
         Self {
             seq,
-            prev_jwk: origin.map(EndpointKey::public_jwk),
+            prev_jwk: origin.map(|key| key.public_jwk()),
             new_jwk: new.public_jwk(),
             next_digest,
             prev_signature: origin.map(|key| key.sign_b64url(text.as_bytes())),
@@ -311,8 +309,10 @@ impl KeyHistory {
 
     /// Apply `statements` — a history from any carrier — to what is held.
     ///
-    /// - One at a `seq` already accepted must be the same statement; a
-    ///   different one is a [`KeyLogError::Fork`].
+    /// - One at a `seq` already accepted must be the same statement. A
+    ///   different one is a [`KeyLogError::Fork`] if it verifies as another
+    ///   branch — on the steps before it, which `statements` must carry — and
+    ///   [`KeyLogError::Invalid`] if not.
     /// - The rest must continue from the head, one `seq` at a time, and each
     ///   is verified (the rules on [`Statement`]). **One failure refuses the
     ///   whole history**, and nothing is applied.
@@ -332,7 +332,7 @@ impl KeyHistory {
             if s.seq <= next.head.seq {
                 let held = &next.digests[(s.seq - 1) as usize];
                 if Some(held) != s.digest().as_ref() {
-                    return Err(KeyLogError::Fork(s.seq));
+                    return Err(next.fork_or_invalid(statements, s));
                 }
                 continue;
             }
@@ -348,6 +348,48 @@ impl KeyHistory {
             next.extend(s)?;
         }
         Ok(next)
+    }
+
+    /// `s` differs from the statement held for its step: a
+    /// [`KeyLogError::Fork`] **only if `s` verifies as another branch** — on
+    /// the held steps before it, found among `statements`, from the origin.
+    ///
+    /// A fork is kept by callers until the peer is paired again, so one that
+    /// nobody signed must not count as one: anything at all can be sent for a
+    /// held step, and digests are compared before any signature is checked.
+    /// Only the peer's own keys can sign another branch. Without the steps
+    /// before it there is nothing to verify `s` on, and it is refused as
+    /// invalid.
+    fn fork_or_invalid(&self, statements: &[Statement], s: &Statement) -> KeyLogError {
+        let mut branch: Vec<Statement> = Vec::new();
+        for (i, held) in self.digests[..(s.seq - 1) as usize].iter().enumerate() {
+            let seq = i as u64 + 1;
+            match statements
+                .iter()
+                .find(|t| t.seq == seq && t.digest().as_ref() == Some(held))
+            {
+                Some(t) => branch.push(t.clone()),
+                None => {
+                    return invalid(
+                        s.seq,
+                        &format!(
+                            "differs from the statement held for this step, and the history \
+                             does not carry the held step {seq} to verify it on"
+                        ),
+                    );
+                }
+            }
+        }
+        branch.push(s.clone());
+        match KeyHistory::new(self.endpoint_id.as_str()).apply(&branch) {
+            Ok(_) => KeyLogError::Fork(s.seq),
+            Err(e) => invalid(
+                s.seq,
+                &format!(
+                    "differs from the statement held for this step, and does not verify ({e})"
+                ),
+            ),
+        }
     }
 
     /// Verify `s` as the statement after the head, and make it the head.
@@ -487,16 +529,16 @@ fn thumbprint_of(seq: u64, jwk: &Value) -> Result<[u8; 32], KeyLogError> {
 }
 
 /// Whether this build can check a signature by `jwk`: EC P-256, and AKP
-/// ML-DSA-65 (what a history rotates to). Said apart from a bad signature so
-/// that the failure names the cause.
+/// ML-DSA-65 or ML-DSA-87 (what a history rotates to). Said apart from a bad
+/// signature so that the failure names the cause.
 fn verifiable(seq: u64, jwk: &Value) -> Result<(), KeyLogError> {
     let field = |k: &str| jwk.get(k).and_then(Value::as_str);
     match (field("kty"), field("alg")) {
         (Some("EC"), _) => Ok(()),
-        (Some("AKP"), Some(crate::ml_dsa::ML_DSA_65)) => Ok(()),
+        (Some("AKP"), Some(alg)) if crate::ml_dsa::verifies(alg) => Ok(()),
         _ => Err(invalid(
             seq,
-            "a key type this build cannot verify (EC P-256 and ML-DSA-65 are supported)",
+            "a key type this build cannot verify (EC P-256, ML-DSA-65 and ML-DSA-87 are supported)",
         )),
     }
 }
@@ -504,6 +546,7 @@ fn verifiable(seq: u64, jwk: &Value) -> Result<(), KeyLogError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::endpoint::EndpointKey;
 
     fn thumbprint(key: &EndpointKey) -> [u8; 32] {
         jwk_thumbprint(&key.public_jwk()).unwrap()
@@ -690,6 +733,49 @@ mod tests {
         );
     }
 
+    /// A different statement for a held step is a fork **only if the peer's
+    /// keys signed it**: one nobody signed, or one with nothing to verify it
+    /// on, is invalid. A fork is kept until pairing again, so anything that
+    /// can be sent must not make one.
+    #[test]
+    fn only_a_signed_statement_makes_a_fork() {
+        let (keys, id, statements) = chain(2);
+        let held = KeyHistory::new(&id).apply(&statements).unwrap();
+
+        // Unsigned junk at a held step.
+        let mut junk = statements[0].clone();
+        junk.next_digest = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        assert!(why(held.apply(std::slice::from_ref(&junk))).contains("does not verify"));
+
+        // Step 2 signed by the key step 1 committed to, but a different one.
+        let other = Statement::sign(
+            &id,
+            2,
+            &keys[1].jkt(),
+            None,
+            &keys[2],
+            &thumbprint(&EndpointKey::generate()),
+        );
+        // Alone, there is no step 1 to verify it on.
+        assert!(why(held.apply(std::slice::from_ref(&other))).contains("does not carry"));
+        // With the held step 1, it is another branch.
+        assert_eq!(
+            held.apply(&[statements[0].clone(), other.clone()]),
+            Err(KeyLogError::Fork(2))
+        );
+
+        // Step 2 signed by a key nobody committed to.
+        let stranger = Statement::sign(
+            &id,
+            2,
+            &keys[1].jkt(),
+            None,
+            &EndpointKey::generate(),
+            &thumbprint(&EndpointKey::generate()),
+        );
+        assert!(why(held.apply(&[statements[0].clone(), stranger])).contains("does not verify"));
+    }
+
     /// A carrier handing over an old history is not an error: the head is the
     /// initiator's own.
     #[test]
@@ -778,7 +864,7 @@ mod tests {
             &origin,
             &thumbprint(&next),
         );
-        s1.new_jwk = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-87", "pub": "AAAA"});
+        s1.new_jwk = serde_json::json!({"kty": "AKP", "alg": "ML-DSA-44", "pub": "AAAA"});
         assert!(why(KeyHistory::new(&id).apply(&[s1])).contains("cannot verify"));
     }
 
@@ -817,6 +903,49 @@ mod tests {
         let mut swapped = s2.clone();
         swapped.new_signature = second.sign_b64url(b"something else");
         assert!(why(KeyHistory::new(&id).apply(&[s1, swapped])).contains("does not verify"));
+    }
+
+    /// **A head this build did not make**: EC → ML-DSA-65 → ML-DSA-87, the
+    /// shape the Proxy already takes (link-server 0.11.0-pre2). An initiator
+    /// must follow it, or the target it pinned is cut off when it moves to 87.
+    #[test]
+    fn a_history_rotates_on_from_ml_dsa_65_to_87() {
+        use crate::endpoint::EndpointSigner;
+        use crate::ml_dsa::{MlDsa87TestKey, MlDsaKey};
+        let origin = EndpointKey::generate();
+        let id = origin.derive_endpoint_id();
+        let second = MlDsaKey::generate();
+        let third = MlDsa87TestKey::generate();
+        let fourth = MlDsa87TestKey::generate();
+        let print = |key: &dyn EndpointSigner| jwk_thumbprint(&key.public_jwk()).unwrap();
+        let s1 = Statement::sign(
+            &id,
+            1,
+            &origin.jkt(),
+            Some(&origin),
+            &origin,
+            &print(&second),
+        );
+        let s2 = Statement::sign(&id, 2, &origin.jkt(), None, &second, &print(&third));
+        let s3 = Statement::sign(&id, 3, &second.jkt(), None, &third, &print(&fourth));
+        let history = KeyHistory::new(&id)
+            .apply(&[s1.clone(), s2.clone(), s3.clone()])
+            .unwrap();
+        assert_eq!(history.head().seq, 3);
+        assert_eq!(history.head().jwk.as_ref(), Some(&third.public_jwk()));
+        assert_eq!(history.head().jwk.as_ref().unwrap()["alg"], "ML-DSA-87");
+
+        // Signed by an 87 key it did not commit to, it is refused.
+        let impostor = MlDsa87TestKey::generate();
+        let forged = Statement::sign(&id, 3, &second.jkt(), None, &impostor, &print(&fourth));
+        assert!(
+            why(KeyHistory::new(&id).apply(&[s1.clone(), s2.clone(), forged]))
+                .contains("committed to")
+        );
+        // The committed key relabelled 65 is another key, and refused as one.
+        let mut relabelled = s3;
+        relabelled.new_jwk["alg"] = "ML-DSA-65".into();
+        assert!(KeyHistory::new(&id).apply(&[s1, s2, relabelled]).is_err());
     }
 
     /// The same statement from two carriers is the same statement, whatever

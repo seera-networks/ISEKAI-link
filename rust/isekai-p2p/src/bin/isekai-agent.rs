@@ -339,7 +339,7 @@ async fn dispatch(cli: Cli) -> anyhow::Result<()> {
 
 fn keygen(a: Keygen) -> anyhow::Result<()> {
     let key = EndpointIdentity::generate();
-    let pem = key.key().to_pkcs8_pem()?;
+    let pem = key.key().to_key_file()?;
     write_private(&a.out, &pem)?;
     // Beside the key, where `load_endpoint` reads it back.
     write_private(

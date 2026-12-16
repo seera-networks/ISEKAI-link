@@ -1587,6 +1587,52 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         .await
     }
 
+    /// §8.12.7 — an Endpoint's key history as Identity holds it: `GET
+    /// /v1/endpoints/{id}/key-log`, **with no credentials at all**.
+    ///
+    /// For an initiator to cross-check what the proxy hands it
+    /// (`docs/pqc_key_continuity_plan.md` P5): the proxy cannot forge a
+    /// statement, but it can withhold the newer ones. Not on the connect path,
+    /// so that a connection works without Identity and does not tell it when.
+    ///
+    /// **An empty list is an answer, not an error**: Identity says the same for
+    /// an Endpoint it does not know, one revoked, and one that has published
+    /// nothing, so that the route does not confirm which IDs exist. It may
+    /// also be behind the proxy, which a rotation publishes to first. The
+    /// statements come as Identity stored them; nothing here verifies them --
+    /// [`crate::key_log::KeyHistory::apply`] does.
+    pub async fn key_log(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Vec<crate::key_log::Statement>, IdentityError> {
+        // The ID goes into the path as it is, so only what an Endpoint ID is
+        // made of (`ep:` and hex) passes: a `/`, `?`, `#` or `%` would change
+        // which path is asked for, as would `.` and `..` once the URL is
+        // normalised, and whitespace would reach the request line.
+        let id_chars = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_');
+        if endpoint_id.is_empty() || !endpoint_id.chars().all(id_chars) {
+            return Err(IdentityError::Api {
+                status: 0,
+                body: format!("not an Endpoint ID to ask about: {endpoint_id:?}"),
+                retry_after: None,
+            });
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            statements: Vec<crate::key_log::Statement>,
+        }
+        let answer: Answer = self
+            .request_raw(
+                "GET",
+                &format!("/v1/endpoints/{endpoint_id}/key-log"),
+                None,
+                None,
+                Vec::new(),
+            )
+            .await?;
+        Ok(answer.statements)
+    }
+
     /// §8.1.4 — one Endpoint, and what else holds its key.
     pub async fn get_endpoint(
         &self,
@@ -2112,6 +2158,70 @@ mod tests {
                 ..Default::default()
             })
         }
+    }
+
+    /// The key log is asked for with no credentials, and read as statements;
+    /// an empty list is an answer, and an ID that would change the path is
+    /// not sent.
+    #[tokio::test]
+    async fn the_key_log_is_read_without_credentials() {
+        let origin = EndpointIdentity::generate();
+        let id = origin.endpoint_id().to_owned();
+        let next =
+            crate::endpoint::jwk_thumbprint(&EndpointIdentity::generate().public_jwk()).unwrap();
+        let s1 = crate::key_log::Statement::sign(
+            &id,
+            1,
+            &origin.key().jkt(),
+            Some(origin.key()),
+            origin.key(),
+            &next,
+        );
+        let body = format!(
+            r#"{{"statements":[{}]}}"#,
+            serde_json::to_string(&s1).unwrap()
+        );
+        let transport = Canned {
+            status: 200,
+            body: Box::leak(body.into_boxed_str()),
+            sent: Default::default(),
+        };
+        let client = IdentityClient::new(transport);
+        let got = client.key_log(&id).await.unwrap();
+        assert_eq!(got, vec![s1]);
+        {
+            let sent = client.transport.sent.lock().unwrap();
+            assert_eq!(sent[0].0, format!("/v1/endpoints/{id}/key-log"));
+            assert!(
+                !sent[0].1.iter().any(|(name, _)| name == "authorization"
+                    || name.starts_with("x-pop-")
+                    || name == "x-endpoint-id"),
+                "no credentials: {:?}",
+                sent[0].1
+            );
+        }
+
+        let empty = IdentityClient::new(Canned {
+            status: 200,
+            body: r#"{"statements":[]}"#,
+            sent: Default::default(),
+        });
+        assert!(empty.key_log(&id).await.unwrap().is_empty());
+
+        for bad in [
+            "",
+            "ep:a/../b",
+            "ep:a?x=1",
+            "ep:a#f",
+            "ep:%2F",
+            "..",
+            ".",
+            "ep:a b",
+            "ep:a\r\nX: y",
+        ] {
+            assert!(client.key_log(bad).await.is_err(), "{bad}");
+        }
+        assert_eq!(client.transport.sent.lock().unwrap().len(), 1);
     }
 
     /// The rotation that keeps the key (seq 1): the statement goes out as

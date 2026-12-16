@@ -108,6 +108,39 @@ mod tests {
     use p256::ecdsa::Signature;
     use p256::ecdsa::signature::Verifier;
 
+    /// **An Endpoint whose key was rotated to ML-DSA-65 signs PoP with it**,
+    /// under the stored ID, and the signature verifies by its AKP JWK. The
+    /// header it travels in is about 4.4 KB -- under the 32 KiB Identity and
+    /// the Proxy take on every transport.
+    #[test]
+    fn an_ml_dsa_key_signs_pop_under_the_stored_name() {
+        let origin = EndpointIdentity::generate();
+        let key = crate::ml_dsa::MlDsaKey::generate();
+        let rotated = EndpointIdentity::new(origin.endpoint_id(), key.clone()).unwrap();
+        let pop = sign_request(&rotated, "POST", "/v1/peer/connect", b"{}");
+        assert_eq!(pop.endpoint_id, origin.endpoint_id());
+        let canonical = canonical_pop_string(
+            "POST",
+            "/v1/peer/connect",
+            &pop.endpoint_id,
+            &pop.timestamp,
+            &pop.nonce,
+            b"{}",
+        );
+        assert!(crate::endpoint::verify_b64url(
+            &key.public_jwk(),
+            canonical.as_bytes(),
+            &pop.signature
+        ));
+        assert!(!crate::endpoint::verify_b64url(
+            &origin.public_jwk(),
+            canonical.as_bytes(),
+            &pop.signature
+        ));
+        let headers: usize = pop.as_pairs().iter().map(|(n, v)| n.len() + v.len()).sum();
+        assert!((4_000..32 * 1024).contains(&headers), "{headers}");
+    }
+
     #[test]
     fn canonical_string_shape() {
         let s = canonical_pop_string("POST", "/v1/peer/connect", "ep:a", "t", "n", b"{}");

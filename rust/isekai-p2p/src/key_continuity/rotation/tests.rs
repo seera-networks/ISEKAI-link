@@ -132,7 +132,7 @@ impl RotationCarriers for Played {
             .expect("Identity was asked more often than the test expected")
     }
 
-    async fn current_key(&self) -> CurrentKey {
+    async fn current_key(&self, _new_key: NextKey) -> CurrentKey {
         self.history_says
             .lock()
             .unwrap()
@@ -296,6 +296,10 @@ async fn between_the_carriers_the_new_key_attests() {
     let (dir, kept, endpoint) = issued("between");
     let id = endpoint.endpoint_id();
     kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    // Signed, not served: the loaded key signs everything.
+    let loaded = kept.with_active_keys(endpoint.clone()).unwrap();
+    assert_eq!(loaded.attesting_key().jkt(), endpoint.jkt());
+    let new_jkt = EndpointSigningKey::from(kept.rotated_key(id).unwrap().unwrap()).jkt();
 
     let carriers = Played::new(id).identity([
         RotateAnswer::NotRotated("410 challenge-expired".into()),
@@ -315,6 +319,24 @@ async fn between_the_carriers_the_new_key_attests() {
             attest: KeyInUse::Rotated
         }
     );
+    // **What a start uses**: PoP by the loaded key, the attestation -- and
+    // so a certificate's -- by the head the Proxy serves.
+    let loaded = kept.with_active_keys(endpoint.clone()).unwrap();
+    assert_eq!(loaded.jkt(), endpoint.jkt());
+    assert_eq!(loaded.attesting_key().jkt(), new_jkt);
+    let attestation = isekai_p2p_core::attestation::attest(&loaded, "h", "s", "e");
+    assert_eq!(attestation.jwk["alg"], "ML-DSA-65");
+    // And so does whatever loads the key from its file.
+    let key_path = dir.join("endpoint.pem");
+    std::fs::write(&key_path, endpoint.key().to_key_file().unwrap().as_bytes()).unwrap();
+    std::fs::write(crate::endpoint_id_path(&key_path), id).unwrap();
+    for loaded in [
+        crate::load_endpoint(&key_path).unwrap(),
+        crate::load_or_generate_endpoint(&key_path).unwrap(),
+    ] {
+        assert_eq!(loaded.jkt(), endpoint.jkt());
+        assert_eq!(loaded.attesting_key().jkt(), new_jkt);
+    }
     assert_eq!(
         kept.status(id).unwrap(),
         Status::Issued {
@@ -335,6 +357,178 @@ async fn between_the_carriers_the_new_key_attests() {
         .unwrap();
     assert!(advanced.proxy.is_none());
     assert!(matches!(advanced.rotation.phase, Phase::Rotated { .. }));
+    // Identity has switched: everything by the new key, under the same name.
+    let loaded = kept.with_active_keys(endpoint.clone()).unwrap();
+    assert_eq!(loaded.endpoint_id(), id);
+    assert_eq!(loaded.jkt(), new_jkt);
+    assert_eq!(loaded.attesting_key().jkt(), new_jkt);
+    // A key file that already holds the new key is used as it is.
+    let swapped = EndpointIdentity::new(
+        id,
+        EndpointSigningKey::from(kept.rotated_key(id).unwrap().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(kept.with_active_keys(swapped).unwrap().jkt(), new_jkt);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// **An answer lost by an Endpoint that cannot read the key history is
+/// settled by its owner**, from the key history alone: switched becomes
+/// `Rotated`, not switched goes back to be asked again, and a reading that
+/// fails changes nothing.
+#[tokio::test]
+async fn an_unconfirmed_rotation_is_settled_by_reading_alone() {
+    for (name, current, expected) in [
+        ("settle-switched", "new", "rotated"),
+        ("settle-not", "old", "published"),
+        ("settle-unread", "unread", "unconfirmed"),
+    ] {
+        let (dir, kept, endpoint) = issued(name);
+        let id = endpoint.endpoint_id();
+        kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+        let carriers = Played::new(id)
+            .identity([RotateAnswer::Lost("reset".into())])
+            .history([CurrentKey::CannotLook("an Enrollment Key".into())]);
+        let advanced = kept
+            .advance_rotation(id, &carriers, now())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(advanced.rotation.phase, Phase::Unconfirmed);
+
+        let current = match current {
+            "new" => CurrentKey::Thumbprint(kept.rotated_key(id).unwrap().unwrap().jkt()),
+            "old" => CurrentKey::Thumbprint(endpoint.jkt()),
+            _ => CurrentKey::Failed("unreachable".into()),
+        };
+        let settled = kept.settle_with(id, current, now()).unwrap();
+        let phase = kept.rotation(id).unwrap().unwrap().phase;
+        assert_eq!(settled.rotation.phase, phase);
+        match expected {
+            "rotated" => {
+                assert!(matches!(phase, Phase::Rotated { .. }), "{name}: {phase:?}");
+                // Identity holds it, as recorded.
+                assert!(matches!(
+                    kept.status(id).unwrap(),
+                    Status::Issued { waiting_for, .. } if waiting_for.is_empty()
+                ));
+            }
+            "published" => assert_eq!(phase, Phase::Published, "{name}"),
+            _ => {
+                assert_eq!(phase, Phase::Unconfirmed, "{name}");
+                assert!(settled.identity.is_some());
+            }
+        }
+        // Nothing was sent to Identity again.
+        assert_eq!(carriers.times_identity_asked(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A rotation taken to `Rotated` (the old key may go at 10:15), with the
+/// old key in its key file and no ID file beside it yet: an Endpoint from
+/// before IDs were stored.
+async fn rotated_through(name: &str) -> (PathBuf, KeyContinuity, EndpointIdentity, PathBuf) {
+    let (dir, kept, endpoint) = issued(name);
+    let key_path = dir.join("endpoint.pem");
+    std::fs::write(&key_path, endpoint.key().to_key_file().unwrap().as_bytes()).unwrap();
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let carriers = Played::new(id).identity([rotated("2026-12-12T10:15:00Z")]);
+    kept.advance_rotation(id, &carriers, now()).await.unwrap();
+    (dir, kept, endpoint, key_path)
+}
+
+/// **The end of a rotation.** Once the old key may go, the new one is
+/// written over it, the ID it cannot be read without is stored, the
+/// rotation file goes, and the next rotation can start.
+#[tokio::test]
+async fn a_finished_rotation_puts_the_new_key_in_place() {
+    let (dir, kept, endpoint, key_path) = rotated_through("in-place").await;
+    let id = endpoint.endpoint_id();
+    let new = kept.rotated_key(id).unwrap().unwrap().jkt();
+    let filed = || std::fs::read_to_string(&key_path).unwrap();
+    let old = filed();
+    let later = OffsetDateTime::parse("2026-12-12T10:15:00Z", &Rfc3339).unwrap();
+
+    // Not while a token bound to the old key may be in use.
+    assert!(!kept.put_rotated_key_in_place(&key_path, id, now()).unwrap());
+    assert_eq!(filed(), old);
+
+    // A key file that holds some third key is not written over.
+    let third = EndpointIdentity::generate().key().to_key_file().unwrap();
+    std::fs::write(&key_path, third.as_bytes()).unwrap();
+    assert!(kept.put_rotated_key_in_place(&key_path, id, later).is_err());
+    assert_eq!(filed(), *third);
+    assert!(kept.rotation_path().exists());
+    std::fs::write(&key_path, old.as_bytes()).unwrap();
+
+    assert!(kept.put_rotated_key_in_place(&key_path, id, later).unwrap());
+    assert!(!kept.rotation_path().exists());
+    let loaded = crate::load_endpoint(&key_path).unwrap();
+    assert_eq!(loaded.endpoint_id(), id);
+    assert_eq!(loaded.jkt(), new);
+    assert_eq!(loaded.attesting_key().jkt(), new);
+    assert_eq!(
+        std::fs::read_to_string(crate::config::endpoint_id_path(&key_path))
+            .unwrap()
+            .trim(),
+        id
+    );
+    // Done: nothing more to do, and the next rotation can start.
+    assert!(!kept.put_rotated_key_in_place(&key_path, id, later).unwrap());
+    assert_eq!(kept.start_rotation(id, PASSWORD, CHEAP).unwrap().seq, 3);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A crash after the new key was written and before the rotation file went:
+/// the next call finds the key in place and finishes.
+#[tokio::test]
+async fn a_key_already_in_place_finishes_the_rotation() {
+    let (dir, kept, endpoint, key_path) = rotated_through("crashed").await;
+    let id = endpoint.endpoint_id();
+    let new = EndpointSigningKey::from(kept.rotated_key(id).unwrap().unwrap());
+    std::fs::write(&key_path, new.to_key_file().unwrap().as_bytes()).unwrap();
+    let later = OffsetDateTime::parse("2026-12-12T10:15:00Z", &Rfc3339).unwrap();
+    assert!(kept.put_rotated_key_in_place(&key_path, id, later).unwrap());
+    assert!(!kept.rotation_path().exists());
+    assert_eq!(crate::load_endpoint(&key_path).unwrap().jkt(), new.jkt());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What a start runs is a future a task can hold: `camera-server` spawns it.
+/// Checked by the compiler; there is nothing to run. Not an `async fn`,
+/// whose future would not be required to be `Send`.
+#[allow(dead_code, clippy::manual_async_fn)]
+fn carrying_a_rotation_on_can_be_spawned(
+    cfg: crate::P2pConfig,
+) -> impl Future<Output = crate::P2pConfig> + Send + 'static {
+    async move {
+        let path = std::path::PathBuf::from("k");
+        carry_rotation_on(cfg, &path, Some(&path)).await
+    }
+}
+
+/// A rotation file that cannot be used does not stop the key from loading:
+/// one left by a key deleted since, beside a new key, and one cut short. The
+/// key filed signs, and the file is left for its owner.
+#[test]
+fn an_unusable_rotation_file_does_not_stop_a_start() {
+    let (dir, kept, endpoint) = issued("unusable");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let key_path = dir.join("endpoint.pem");
+
+    // The key deleted: a new Endpoint, and the old rotation left alone.
+    let fresh = crate::load_or_generate_endpoint(&key_path).unwrap();
+    assert_ne!(fresh.endpoint_id(), id);
+    assert_eq!(crate::load_endpoint(&key_path).unwrap().jkt(), fresh.jkt());
+    assert!(kept.rotation_path().exists());
+
+    // Cut short.
+    std::fs::write(kept.rotation_path(), b"{\"v\":").unwrap();
+    let loaded = crate::load_endpoint(&key_path).unwrap();
+    assert_eq!(loaded.attesting_key().jkt(), fresh.jkt());
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -379,15 +573,28 @@ async fn a_lost_answer_that_did_not_switch() {
             RotateAnswer::Lost("timed out".into()),
             rotated("2026-12-12T10:15:00Z"),
         ])
-        .history([CurrentKey::Thumbprint(endpoint.key().jkt())]);
+        .history([
+            CurrentKey::Thumbprint(endpoint.key().jkt()),
+            CurrentKey::Thumbprint(endpoint.key().jkt()),
+        ]);
+    // **Not believed in the call that lost the answer**: the request may
+    // still be going through, and one asked again with the old key's PoP
+    // after a switch lands is refused for good.
     let advanced = kept
         .advance_rotation(id, &carriers, now())
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(advanced.rotation.phase, Phase::Published);
+    assert_eq!(advanced.rotation.phase, Phase::Unconfirmed);
+    assert!(
+        advanced.identity.as_deref().unwrap().contains("next start"),
+        "{:?}",
+        advanced.identity
+    );
     assert_eq!(carriers.times_identity_asked(), 1);
+    assert_eq!(phase_on_disk(&kept, id), Phase::Unconfirmed);
 
+    // The next call reads it again, and asks again.
     let advanced = kept
         .advance_rotation(id, &carriers, now())
         .await
@@ -544,7 +751,7 @@ fn what_cannot_rotate_is_refused_up_front() {
 fn an_ec_commitment_cannot_rotate() {
     let (dir, kept, endpoint) = issued("ec");
     let id = endpoint.endpoint_id();
-    let origin = endpoint.key();
+    let origin = endpoint.key().as_ec().unwrap();
     let next = NextKey::Es256(EndpointKey::generate());
     std::fs::write(
         kept.next_key_path(),

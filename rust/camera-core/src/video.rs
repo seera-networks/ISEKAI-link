@@ -31,6 +31,32 @@ pub use isekai_p2p::peer::{
 
 use crate::tls::{dev_cert, VideoCert};
 
+/// What to tell the person when receiving the video failed because the
+/// camera's certificate was refused -- `None` for any other failure (#517).
+///
+/// **A refusal is final.** The camera presented a certificate that is not
+/// for the key it signed for, or not for its name, and it will present the
+/// same one next time: a viewer that tries again only repeats it. Found
+/// after the connect has returned, in the handshake the receive makes, so
+/// it is told apart here rather than where the connect's own refusals are.
+///
+/// `pinned` -- whether the camera's key history was held against the
+/// certificate. Then the way on is to pair again, which starts the camera's
+/// record over, and the answer says so. Without a pin only the name was
+/// checked, and pairing again would not change the certificate.
+pub fn refused_for_good(error: &anyhow::Error, pinned: bool) -> Option<String> {
+    match PinRefused::find(error)? {
+        PinRefused::Certificate(_) if pinned => Some(format!(
+            "{error:#}. Connecting again gets the same answer: pair with the camera again \
+             if it is the one you mean."
+        )),
+        PinRefused::Certificate(_) => {
+            Some(format!("{error:#}. Connecting again gets the same answer."))
+        }
+        _ => None,
+    }
+}
+
 /// ALPN for the camera video protocol.
 ///
 /// **Both halves have to move together.** This is the only value either side
@@ -771,6 +797,25 @@ async fn wait_for_observed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A refused certificate is final and, with a pin, says to pair again;
+    /// any other failure is not told apart (#517).
+    #[test]
+    fn only_a_refused_certificate_is_final() {
+        let refused = anyhow::Error::from(PinRefused::Certificate(
+            "signed by a key that is not the head of the peer's key history (seq 2)".into(),
+        ))
+        .context("receiving the video");
+        let said = refused_for_good(&refused, true).expect("final");
+        assert!(said.contains("not the head"), "{said}");
+        assert!(said.contains("pair with the camera again"), "{said}");
+        let unpinned = refused_for_good(&refused, false).expect("final");
+        assert!(!unpinned.contains("pair"), "{unpinned}");
+
+        assert!(refused_for_good(&anyhow::anyhow!("timed out"), true).is_none());
+        let other = anyhow::Error::from(PinRefused::Store("unreadable".into()));
+        assert!(refused_for_good(&other, true).is_none());
+    }
 
     /// Frames published while a send is in flight are superseded, not queued:
     /// the next send takes the newest and skips the rest. Without this a slow

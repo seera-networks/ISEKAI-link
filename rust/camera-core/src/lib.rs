@@ -45,23 +45,29 @@ pub use isekai_p2p::{AcceptPolicy, PeerDirectory, SignalingEvent, MAX_CONCURRENT
 pub use server::{spawn_p2p_server, ServerCommand, ServerHandle, ServerInfo};
 pub use shutdown::{drain_registration, shutdown_and_exit};
 pub use video::{
-    bind_video_listener, check_peer, receive_frames, receive_frames_with,
+    bind_video_listener, check_peer, receive_frames, receive_frames_with, refused_for_good,
     require_something_to_check, serve_frames, serve_frames_with, AttestedPeer, PathEvent,
     PinRefused, RelayLegs, ServeOptions, VideoRecvOptions, VIDEO_ALPN, VIDEO_IDLE_TIMEOUT,
 };
 
 /// Re-exports of the P2P types the camera apps build on.
-pub use isekai_p2p::agent::{EndpointToken, ObservedAddressWatch, RelayOptions};
+pub use isekai_p2p::agent::{EndpointIdentity, EndpointToken, ObservedAddressWatch, RelayOptions};
+pub use isekai_p2p::{
+    adopt_endpoint_key, forget_endpoint, issue_endpoint_token, load_endpoint,
+    load_or_generate_endpoint, InitiatorSession, P2pConfig,
+};
 /// Signing in to Auth0 and staying signed in — what keeps a camera's Endpoint
 /// Token renewable for longer than one access token's lifetime.
 pub use isekai_p2p::{auth0, AssertionSource, Auth0TokenSource, Credential, StaticAuth0Token};
-pub use isekai_p2p::{
-    issue_endpoint_token, load_endpoint, load_or_generate_endpoint, InitiatorSession, P2pConfig,
-};
 // Named by `P2pConfig`'s own field, so an app that fills it in needs the type.
 /// This Endpoint's own key history (key continuity, P4).
 pub use isekai_p2p::key_continuity;
 pub use isekai_p2p::Narrowing;
+
+/// Cross-checking a peer's key history with Identity's copy (key continuity,
+/// P5), and how Identity is reached for it.
+pub use isekai_p2p::cross_check;
+pub use isekai_p2p::enrollment::Identity;
 
 /// Open the msquic registration an application should run everything on.
 ///

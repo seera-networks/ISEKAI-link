@@ -1,10 +1,12 @@
 //! The Endpoint keypair and the Endpoint's name: JWK (`cnf`), signing, and
 //! the stored Endpoint ID.
 //!
-//! An Endpoint holds an ECDSA P-256 keypair. The private key signs
-//! Proof-of-Possession (and registration challenges); the public key is
-//! published to the Identity API and embedded in the Endpoint Token as the
-//! RFC 7800 `cnf.jwk`.
+//! An Endpoint's first key is ECDSA P-256, or ML-DSA-65 for one registered
+//! with it (Identity spec §4.5, stage 1); a rotation replaces either with an
+//! ML-DSA-65 key (#470), and [`EndpointSigningKey`] is either. The private
+//! key signs Proof-of-Possession (and registration challenges); the public
+//! key is published to the Identity API and bound into the Endpoint Token
+//! (RFC 7800 `cnf`).
 //!
 //! **The Endpoint ID is derived once, from the first key, and kept** (Identity
 //! spec §4.2). [`EndpointKey::derive_endpoint_id`] matches the server-side
@@ -39,8 +41,8 @@ pub enum EndpointError {
 /// The signature algorithm of an Endpoint key, as JOSE names it (`alg`).
 ///
 /// So that what depends on the algorithm asks the key, rather than assuming
-/// P-256. ML-DSA-87 is not here: nothing makes one (`docs/pqc_key_continuity_plan.md`,
-/// P6).
+/// P-256. Nothing outside tests makes an ML-DSA-87 key yet
+/// (`docs/pqc_key_continuity_plan.md`, P6); its signatures are verified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum KeyAlg {
@@ -49,14 +51,33 @@ pub enum KeyAlg {
     /// ML-DSA-65 (FIPS 204; RFC 9964's AKP JWK). What a key history rotates
     /// to (#470).
     MlDsa65,
+    /// ML-DSA-87. Verified as a head another Endpoint rotated to; not made
+    /// here before P6.
+    MlDsa87,
 }
 
 impl KeyAlg {
-    /// The JOSE `alg` value: `ES256` or `ML-DSA-65`.
+    /// The JOSE `alg` value: `ES256`, `ML-DSA-65` or `ML-DSA-87`.
     pub fn as_str(self) -> &'static str {
         match self {
             KeyAlg::Es256 => "ES256",
             KeyAlg::MlDsa65 => crate::ml_dsa::ML_DSA_65,
+            KeyAlg::MlDsa87 => crate::ml_dsa::ML_DSA_87,
+        }
+    }
+}
+
+/// `ES256` or `ML-DSA-65` / `ML-DSA-87`, as JOSE names them, in either case.
+impl std::str::FromStr for KeyAlg {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_uppercase().as_str() {
+            "ES256" => Ok(KeyAlg::Es256),
+            "ML-DSA-65" => Ok(KeyAlg::MlDsa65),
+            "ML-DSA-87" => Ok(KeyAlg::MlDsa87),
+            _ => Err(format!(
+                "`{s}` is not a key algorithm: ES256, ML-DSA-65 or ML-DSA-87"
+            )),
         }
     }
 }
@@ -69,10 +90,10 @@ impl std::fmt::Display for KeyAlg {
 
 /// What signs on an Endpoint's behalf, whichever algorithm it is.
 ///
-/// **For what has to sign with a key that may not be the EC one**: the
-/// statement a rotation makes, the declaration Identity takes from the new
-/// key (§8.12.2), and an attestation by a head key that rotated to ML-DSA.
-/// PoP and tokens stay with [`EndpointIdentity`], whose key is EC until P6.
+/// The statement a rotation makes, the declaration Identity takes from the
+/// new key (§8.12.2), an attestation, and -- through [`EndpointIdentity`],
+/// whose key is EC or ML-DSA ([`EndpointSigningKey`]) -- PoP and token
+/// requests.
 ///
 /// Every signature is base64url without padding, and every one verifies with
 /// [`verify_b64url`] against [`public_jwk`](Self::public_jwk).
@@ -262,6 +283,150 @@ fn endpoint_id_of_thumbprint(thumbprint: &[u8; 32]) -> String {
     format!("{ENDPOINT_ID_PREFIX}{}", hex_encode(&digest))
 }
 
+/// The key an Endpoint signs with: its first key, which is EC P-256, or the
+/// ML-DSA-65 key a rotation replaced it with (#470,
+/// `docs/pqc_key_continuity_plan.md` P6).
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum EndpointSigningKey {
+    /// ECDSA P-256: the first key of an Endpoint registered with it.
+    Ec(EndpointKey),
+    /// ML-DSA-65: a key rotated to, or the first key of an Endpoint
+    /// registered with it.
+    MlDsa(crate::ml_dsa::MlDsaKey),
+}
+
+impl From<EndpointKey> for EndpointSigningKey {
+    fn from(key: EndpointKey) -> Self {
+        Self::Ec(key)
+    }
+}
+
+impl From<crate::ml_dsa::MlDsaKey> for EndpointSigningKey {
+    fn from(key: crate::ml_dsa::MlDsaKey) -> Self {
+        Self::MlDsa(key)
+    }
+}
+
+impl From<crate::seal::NextKey> for EndpointSigningKey {
+    fn from(key: crate::seal::NextKey) -> Self {
+        match key {
+            crate::seal::NextKey::MlDsa65(key) => Self::MlDsa(key),
+            crate::seal::NextKey::Es256(key) => Self::Ec(key),
+        }
+    }
+}
+
+impl EndpointSigningKey {
+    /// A new key of the algorithm `alg`: ES256 or ML-DSA-65. **ML-DSA-87 is
+    /// refused**: it is verified, and nothing here makes one yet.
+    pub fn generate(alg: KeyAlg) -> Result<Self, EndpointError> {
+        match alg {
+            KeyAlg::Es256 => Ok(Self::Ec(EndpointKey::generate())),
+            KeyAlg::MlDsa65 => Ok(Self::MlDsa(crate::ml_dsa::MlDsaKey::generate())),
+            other => Err(EndpointError::Key(format!(
+                "an Endpoint key is made as ES256 or ML-DSA-65, not {other}"
+            ))),
+        }
+    }
+
+    /// The Endpoint ID this key names **as a first key** (Identity spec
+    /// §4.2): what it is registered under. A key rotated to does not name
+    /// the Endpoint it signs for.
+    pub fn derive_endpoint_id(&self) -> String {
+        endpoint_id_from_jwk(&self.public_jwk()).expect("our own JWK has every member it needs")
+    }
+
+    /// The EC key, if this is one.
+    pub fn as_ec(&self) -> Option<&EndpointKey> {
+        match self {
+            Self::Ec(key) => Some(key),
+            Self::MlDsa(_) => None,
+        }
+    }
+
+    /// The key's signature algorithm.
+    pub fn alg(&self) -> KeyAlg {
+        match self {
+            Self::Ec(key) => key.alg(),
+            Self::MlDsa(_) => KeyAlg::MlDsa65,
+        }
+    }
+
+    /// The public key as a JWK, with no private part.
+    pub fn public_jwk(&self) -> Value {
+        match self {
+            Self::Ec(key) => key.public_jwk(),
+            Self::MlDsa(key) => key.public_jwk(),
+        }
+    }
+
+    /// The RFC 7638 thumbprint of the public JWK, base64url.
+    pub fn jkt(&self) -> String {
+        match self {
+            Self::Ec(key) => key.jkt(),
+            Self::MlDsa(key) => EndpointSigner::jkt(key),
+        }
+    }
+
+    /// Sign `message`: DER ECDSA, or pure ML-DSA with an empty context.
+    pub fn sign_b64url(&self, message: &[u8]) -> String {
+        match self {
+            Self::Ec(key) => key.sign_b64url(message),
+            Self::MlDsa(key) => key.sign_b64url(message),
+        }
+    }
+
+    /// The text of the key's file: PKCS#8 PEM for an EC key, and
+    /// `{"alg":"ML-DSA-65","seed":"<base64url>"}` for an ML-DSA one. **A
+    /// secret**, wiped when dropped.
+    pub fn to_key_file(&self) -> Result<zeroize::Zeroizing<String>, EndpointError> {
+        match self {
+            Self::Ec(key) => key.to_pkcs8_pem().map(zeroize::Zeroizing::new),
+            Self::MlDsa(key) => Ok(key.to_key_file()),
+        }
+    }
+
+    /// The key a key file holds ([`EndpointSigningKey::to_key_file`]),
+    /// told apart by its first line.
+    pub fn from_key_file(text: &str) -> Result<Self, EndpointError> {
+        if text.trim_start().starts_with("-----BEGIN") {
+            EndpointKey::from_pkcs8_pem(text).map(Self::Ec)
+        } else if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
+            // **Neither kind, so neither named** (#532). Read as an ML-DSA
+            // file, a damaged key -- an EC one included -- was reported as
+            // "not an ML-DSA-65 seed", which sends its reader after the wrong
+            // algorithm. `IgnoredAny`, not `Value`: a `Value` would copy the
+            // seed of every good ML-DSA file into strings nothing zeroizes.
+            Err(EndpointError::Key(
+                "the key file is neither a PEM key nor an ML-DSA-65 key file".to_owned(),
+            ))
+        } else {
+            crate::ml_dsa::MlDsaKey::from_key_file(text)
+                .map(Self::MlDsa)
+                .map_err(|e| EndpointError::Key(e.to_string()))
+        }
+    }
+}
+
+impl EndpointSigner for EndpointSigningKey {
+    fn alg(&self) -> KeyAlg {
+        EndpointSigningKey::alg(self)
+    }
+
+    fn public_jwk(&self) -> Value {
+        EndpointSigningKey::public_jwk(self)
+    }
+
+    fn jkt(&self) -> String {
+        EndpointSigningKey::jkt(self)
+    }
+
+    fn sign_b64url(&self, message: &[u8]) -> String {
+        EndpointSigningKey::sign_b64url(self, message)
+    }
+}
+
 /// An Endpoint: the name it stored, and the key that currently signs for it.
 ///
 /// **The name is not recomputed from the key.** It was derived once, from the
@@ -269,10 +434,16 @@ fn endpoint_id_of_thumbprint(thumbprint: &[u8; 32]) -> String {
 /// replaced since (#470) derives to something else. So everything that names
 /// the Endpoint while signing for it — PoP's `X-Endpoint-Id`, a token request,
 /// an attestation — takes this rather than an [`EndpointKey`].
+///
+/// **Two keys during a rotation.** Once the Proxy serves the statement that
+/// makes a new key the head, and until Identity has switched to it, PoP and
+/// tokens are still by the key Identity holds, but an attestation has to be
+/// by the head an initiator pins ([`EndpointIdentity::with_attesting_key`]).
 #[derive(Clone)]
 pub struct EndpointIdentity {
     endpoint_id: String,
-    key: EndpointKey,
+    key: EndpointSigningKey,
+    attesting: Option<EndpointSigningKey>,
 }
 
 impl std::fmt::Debug for EndpointIdentity {
@@ -280,26 +451,35 @@ impl std::fmt::Debug for EndpointIdentity {
         f.debug_struct("EndpointIdentity")
             .field("endpoint_id", &self.endpoint_id)
             .field("key", &self.key)
+            .field("attesting", &self.attesting)
             .finish()
     }
 }
 
 impl EndpointIdentity {
-    /// A new Endpoint, named by its first key (seq 0).
+    /// A new Endpoint, named by its first key (seq 0), EC or ML-DSA.
     ///
     /// **Only for a key that has never been replaced.** This is the one place
     /// a name comes from a key; an Endpoint that already has a name reads it
     /// back with [`EndpointIdentity::new`].
-    pub fn first(key: EndpointKey) -> Self {
+    pub fn first(key: impl Into<EndpointSigningKey>) -> Self {
+        let key = key.into();
         Self {
             endpoint_id: key.derive_endpoint_id(),
             key,
+            attesting: None,
         }
     }
 
-    /// A new Endpoint with a freshly generated key.
+    /// A new Endpoint with a freshly generated EC P-256 key.
     pub fn generate() -> Self {
         Self::first(EndpointKey::generate())
+    }
+
+    /// A new Endpoint with a freshly generated key of the algorithm `alg`
+    /// ([`EndpointSigningKey::generate`]).
+    pub fn generate_with(alg: KeyAlg) -> Result<Self, EndpointError> {
+        EndpointSigningKey::generate(alg).map(Self::first)
     }
 
     /// An Endpoint whose name was stored: `endpoint_id`, signed for by `key`.
@@ -307,12 +487,34 @@ impl EndpointIdentity {
     /// The name must be one in full. **Whether `key` may sign for it is not
     /// checked here**: a key that is not the first one is tied to the name by
     /// the key history, which this type does not hold.
-    pub fn new(endpoint_id: impl Into<String>, key: EndpointKey) -> Result<Self, EndpointError> {
+    pub fn new(
+        endpoint_id: impl Into<String>,
+        key: impl Into<EndpointSigningKey>,
+    ) -> Result<Self, EndpointError> {
         let endpoint_id = endpoint_id.into();
         if !is_full_endpoint_id(&endpoint_id) {
             return Err(EndpointError::NotAnEndpointId(endpoint_id));
         }
-        Ok(Self { endpoint_id, key })
+        Ok(Self {
+            endpoint_id,
+            key: key.into(),
+            attesting: None,
+        })
+    }
+
+    /// The same Endpoint, with attestations signed by `key` rather than by
+    /// the key that signs PoP: the head of the key history the Proxy serves,
+    /// while Identity still holds the key before it (a rotation's steps 4 to
+    /// 5, `docs/pqc_key_continuity_plan.md` P6).
+    pub fn with_attesting_key(mut self, key: impl Into<EndpointSigningKey>) -> Self {
+        self.attesting = Some(key.into());
+        self
+    }
+
+    /// The key attestations are signed with: the one set by
+    /// [`EndpointIdentity::with_attesting_key`], or else the current key.
+    pub fn attesting_key(&self) -> &EndpointSigningKey {
+        self.attesting.as_ref().unwrap_or(&self.key)
     }
 
     /// The Endpoint's ID, as stored.
@@ -320,24 +522,55 @@ impl EndpointIdentity {
         &self.endpoint_id
     }
 
-    /// The key that currently signs for the Endpoint.
-    pub fn key(&self) -> &EndpointKey {
+    /// The key that currently signs for the Endpoint: PoP and tokens.
+    pub fn key(&self) -> &EndpointSigningKey {
         &self.key
     }
 
-    /// Whether the key is the one the name was derived from (seq 0).
+    /// The current key's algorithm.
+    pub fn alg(&self) -> KeyAlg {
+        self.key.alg()
+    }
+
+    /// The current key's RFC 7638 thumbprint, base64url.
+    pub fn jkt(&self) -> String {
+        self.key.jkt()
+    }
+
+    /// Whether the key is the one the name was derived from (seq 0): EC, or
+    /// ML-DSA for an Endpoint registered with it. A key rotated to never is.
     pub fn is_first_key(&self) -> bool {
         self.key.derive_endpoint_id() == self.endpoint_id
     }
 
-    /// The current key's public JWK. See [`EndpointKey::public_jwk`].
+    /// The current key's public JWK. See [`EndpointSigningKey::public_jwk`].
     pub fn public_jwk(&self) -> Value {
         self.key.public_jwk()
     }
 
-    /// Sign `message` with the current key. See [`EndpointKey::sign_b64url`].
+    /// Sign `message` with the current key. See
+    /// [`EndpointSigningKey::sign_b64url`].
     pub fn sign_b64url(&self, message: &[u8]) -> String {
         self.key.sign_b64url(message)
+    }
+}
+
+/// The current key: what PoP and token requests are signed with.
+impl EndpointSigner for EndpointIdentity {
+    fn alg(&self) -> KeyAlg {
+        EndpointIdentity::alg(self)
+    }
+
+    fn public_jwk(&self) -> Value {
+        EndpointIdentity::public_jwk(self)
+    }
+
+    fn jkt(&self) -> String {
+        EndpointIdentity::jkt(self)
+    }
+
+    fn sign_b64url(&self, message: &[u8]) -> String {
+        EndpointIdentity::sign_b64url(self, message)
     }
 }
 
@@ -367,8 +600,8 @@ pub fn is_full_endpoint_id(id: &str) -> bool {
 ///
 /// - `EC`: base64url of an ASN.1 DER ECDSA P-256 signature
 ///   ([`EndpointKey::sign_b64url`]).
-/// - `AKP` with `alg` `ML-DSA-65`: base64url of a pure ML-DSA-65 signature
-///   with an empty context (Identity spec §4.4.3; [`crate::ml_dsa`]).
+/// - `AKP` with `alg` `ML-DSA-65` or `ML-DSA-87`: base64url of a pure ML-DSA
+///   signature with an empty context (Identity spec §4.4.3; [`crate::ml_dsa`]).
 ///
 /// Anything it cannot parse is `false` — a signature that cannot be read is
 /// not one that verified — and so is any other key type.
@@ -489,6 +722,47 @@ fn hex_encode(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use p256::ecdsa::signature::Verifier;
+
+    /// Both kinds of key file read back as the key written, told apart by
+    /// their text; anything else is refused rather than guessed at.
+    #[test]
+    fn a_key_file_reads_back_whichever_its_kind() {
+        for key in [
+            EndpointSigningKey::from(EndpointKey::generate()),
+            EndpointSigningKey::from(crate::ml_dsa::MlDsaKey::generate()),
+        ] {
+            let text = key.to_key_file().unwrap();
+            let back = EndpointSigningKey::from_key_file(&text).unwrap();
+            assert_eq!((back.alg(), back.jkt()), (key.alg(), key.jkt()));
+            assert!(verify_b64url(
+                &key.public_jwk(),
+                b"m",
+                &back.sign_b64url(b"m")
+            ));
+        }
+        assert!(EndpointSigningKey::from_key_file(r#"{"alg":"ML-DSA-44","seed":"AAAA"}"#).is_err());
+        let neither = EndpointSigningKey::from_key_file("broken-key")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            neither.contains("neither a PEM key nor an ML-DSA-65 key file"),
+            "{neither}"
+        );
+        assert!(!neither.contains("seed"), "{neither}");
+    }
+
+    /// An attesting key set apart signs attestations only; PoP stays with
+    /// the key Identity holds. Without one, both are the same key.
+    #[test]
+    fn the_attesting_key_is_apart_from_the_pop_key() {
+        let endpoint = EndpointIdentity::generate();
+        assert_eq!(endpoint.attesting_key().jkt(), endpoint.jkt());
+        let head = crate::ml_dsa::MlDsaKey::generate();
+        let rotating = endpoint.clone().with_attesting_key(head.clone());
+        assert_eq!(rotating.jkt(), endpoint.jkt());
+        assert_eq!(rotating.attesting_key().jkt(), EndpointSigner::jkt(&head));
+        assert!(rotating.is_first_key(), "the PoP key is still the first");
+    }
 
     #[test]
     fn endpoint_id_is_prefixed_hex_and_stable() {
@@ -661,6 +935,48 @@ mod tests {
         assert_eq!(key.alg().as_str(), "ES256");
         let jkt = URL_SAFE_NO_PAD.decode(key.jkt()).unwrap();
         assert_eq!(jkt, jwk_thumbprint(&key.public_jwk()).unwrap());
+    }
+
+    /// An Endpoint can be made with an ML-DSA-65 first key (Identity spec
+    /// §4.5, stage 1): it is named by that key's AKP thumbprint, and it is
+    /// the first key. The same key under another Endpoint's name is a key
+    /// rotated to. ML-DSA-87 is verified, and not made.
+    #[test]
+    fn an_ml_dsa_key_can_be_the_first() {
+        let made = EndpointIdentity::generate_with(KeyAlg::MlDsa65).unwrap();
+        assert_eq!(made.alg(), KeyAlg::MlDsa65);
+        assert_eq!(
+            made.endpoint_id(),
+            endpoint_id_from_jwk(&made.public_jwk()).unwrap()
+        );
+        assert_eq!(made.endpoint_id(), made.key().derive_endpoint_id());
+        assert!(made.is_first_key());
+
+        let other = EndpointKey::generate().derive_endpoint_id();
+        let rotated = EndpointIdentity::new(other, made.key().clone()).unwrap();
+        assert!(!rotated.is_first_key());
+
+        assert_eq!(
+            EndpointIdentity::generate_with(KeyAlg::Es256)
+                .unwrap()
+                .alg(),
+            KeyAlg::Es256
+        );
+        assert!(EndpointIdentity::generate_with(KeyAlg::MlDsa87).is_err());
+    }
+
+    /// `--key-alg` and the like name an algorithm as JOSE does, in either
+    /// case.
+    #[test]
+    fn key_algorithms_parse_by_their_jose_names() {
+        assert_eq!("ES256".parse(), Ok(KeyAlg::Es256));
+        assert_eq!("es256".parse(), Ok(KeyAlg::Es256));
+        assert_eq!("ml-dsa-65".parse(), Ok(KeyAlg::MlDsa65));
+        assert_eq!("ML-DSA-87".parse(), Ok(KeyAlg::MlDsa87));
+        assert!("Ed25519".parse::<KeyAlg>().is_err());
+        for alg in [KeyAlg::Es256, KeyAlg::MlDsa65, KeyAlg::MlDsa87] {
+            assert_eq!(alg.as_str().parse(), Ok(alg));
+        }
     }
 
     /// The first key names the Endpoint; a stored name is taken as given, so

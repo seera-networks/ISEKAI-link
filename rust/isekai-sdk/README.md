@@ -78,12 +78,18 @@ It prints a URL. Open it in a browser:
 - **Welcome** → sign in, or **Sign up** if this is your first time. Accounts are
   Auth0: an email address and password, a Google account or a GitHub account.
 
+On a machine with no browser of its own — a Jetson or a server you reach over
+SSH — add `--device-code`: it prints a short code and a URL instead, which you
+open on any other device, your phone included, to confirm the code.
+
 `--accept-privacy-policy` is recorded, so it is asked once rather than on every
 run (and again if the policy changes); `--show-privacy-policy` prints it.
 
-That leaves two files beside each other: the key, and
-`portal-client-auth0.json` — **the token store this crate reads**.
-`portal-client --key … --whoami` prints the Endpoint ID it belongs to.
+That leaves `portal-client-auth0.json` in that directory — **the token store
+this crate reads**. `--login` writes only the token store. The `--key` file is
+made the first time `portal-client` runs with it for anything else, which is
+usually the next command: `portal-client --key … --whoami` makes the key if it
+is not there yet, and prints the Endpoint ID that key belongs to.
 
 ### 2. Echo something
 
@@ -91,8 +97,8 @@ The example pair lives in this repository, so this step is the one that wants a
 clone:
 
 ```sh
-git clone https://github.com/seera-networks/ISEKAI-link.git
-cd ISEKAI-link
+git clone --recurse-submodules https://github.com/seera-networks/ISEKAI-link.git
+cd ISEKAI-link/rust
 
 # One terminal: serve an echo, and print a pairing code.
 cargo run -p isekai-examples --bin echo-server -- \
@@ -105,8 +111,15 @@ cargo run -p isekai-examples --bin echo-client -- \
     --key client.pem --register --pair <the code the server printed>
 ```
 
-No submodule checkout is needed: everything the Rust build wants comes from
-crates.io, and `submodules/` is there for working on the forks.
+The Cargo workspace is `rust/`, not the top of the repository, hence the `cd`.
+**The submodules are needed**: the workspace builds some forks (`msquic-async-rs`,
+`tonic-h3`) from `submodules/`, and Cargo reads their manifests
+before it builds anything. A clone made without
+`--recurse-submodules` catches up with `git submodule update --init --recursive`.
+
+**These examples follow `main`, which can be ahead of the `isekai-sdk` on
+crates.io.** To copy them into a project of your own that depends on the
+published crate, take them from the commit the release was made from.
 
 Both ends default to the public deployment —
 `https://identity.isekai.tools:9443` and `https://link.isekai.tools:6443` — so

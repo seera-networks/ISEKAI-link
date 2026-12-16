@@ -1,4 +1,4 @@
-// ISEKAI LMChat, the chat app: a thin app around `:portal-shared`, which holds all the code and
+// ISEKAI LocalLine, the chat app: a thin app around `:portal-shared`, which holds all the code and
 // the Rust core. This file only says which app it is: applicationId, name
 // (src/main/res/values), signing. `:companion` is the other app; keep the two
 // files in step.
@@ -18,7 +18,7 @@ val shared = project(":portal-shared")
  *
  * `PORTAL_SIGNING_KEYSTORE` is the path of a keystore file; the release
  * workflow writes it from a secret just before building. With it unset a
- * release build still assembles, unsigned (`lmchat-release-unsigned.apk`),
+ * release build still assembles, unsigned (`localline-release-unsigned.apk`),
  * which is what a contributor without the key gets -- and the workflow
  * refuses to publish such an APK rather than attaching something that will
  * not install. Both apps are signed with the same key.
@@ -28,17 +28,19 @@ val portalSigningKeystore: String? = System.getenv("PORTAL_SIGNING_KEYSTORE")?.i
 android {
     // Must differ from the library's (`tools.isekai.portalclient`); it only
     // names this module's own R and BuildConfig, which nothing uses.
-    namespace = "tools.isekai.lmchat"
+    namespace = "tools.isekai.localline"
     compileSdk = 36
     // The app is what strips the native libraries when packaging, so it needs
     // the NDK too (see the comment on ndkVersion in :portal-shared).
     ndkVersion = shared.extensions.getByType<com.android.build.api.dsl.LibraryExtension>().ndkVersion
 
     defaultConfig {
-        // New with the LMChat name (#428). Releases up to v0.10.6 were
-        // `tools.isekai.portalclient` ("Portal Client"), so Android sees this
-        // as a new app: install it, sign in and pair once, uninstall the old.
-        applicationId = "tools.isekai.lmchat"
+        // New with the LocalLine name (#491). Up to v0.10.9 this app was
+        // `tools.isekai.lmchat` ("ISEKAI LMChat", never on Google Play) and up
+        // to v0.10.6 `tools.isekai.portalclient` ("Portal Client"), so Android
+        // sees this as a new app: install it, sign in and pair once, uninstall
+        // the old.
+        applicationId = "tools.isekai.localline"
         minSdk = 29
         targetSdk = 36
         versionCode = shared.extra["portalVersionCode"] as Int

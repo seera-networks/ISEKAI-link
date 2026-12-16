@@ -1129,7 +1129,6 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]
@@ -1138,7 +1137,9 @@ version = "0.10.9"
 dependencies = [
  "camera-core",
  "egui",
+ "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -2648,7 +2649,7 @@ dependencies = [
 
 [[package]]
 name = "h3-msquic-async"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "bytes",
  "futures",
@@ -2656,7 +2657,6 @@ dependencies = [
  "seera-h3",
  "seera-h3-datagram",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -3059,6 +3059,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uniffi",
+ "zeroize",
 ]
 
 [[package]]
@@ -4499,6 +4500,7 @@ dependencies = [
  "isekai-privacy",
  "msquic-async",
  "regex",
+ "rpassword",
  "serde",
  "serde_json",
  "time",
@@ -4507,6 +4509,7 @@ dependencies = [
  "toml 1.2.3+spec-1.1.0",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -4518,13 +4521,11 @@ dependencies = [
  "isekai-link-utils",
  "isekai-p2p",
  "portal-core",
- "rpassword",
  "time",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
- "zeroize",
 ]
 
 [[package]]
@@ -5415,7 +5416,7 @@ dependencies = [
 
 [[package]]
 name = "seera-h3-util"
-version = "0.0.7-p1"
+version = "0.0.7-p2"
 dependencies = [
  "bytes",
  "futures",

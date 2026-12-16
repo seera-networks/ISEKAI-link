@@ -19,7 +19,7 @@ use camera_core::{
     new_registration, receive_frames_with, InitiatorSession, Narrowing, P2pConfig, PathEvent,
     RelayOptions, VideoRecvOptions,
 };
-use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
+use isekai_p2p_core::endpoint::EndpointIdentity;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -27,7 +27,13 @@ use tokio_util::sync::CancellationToken;
 uniffi::setup_scaffolding!();
 
 /// Errors surfaced across the FFI boundary.
+///
+/// **Flat** (`flat_error`): each variant reaches Kotlin and Swift as its
+/// message, the `Display` below. With a field instead, uniffi builds the
+/// Kotlin exception's `message` from the field's name, and the apps showed
+/// `v1=connect failed: ...` (#518).
 #[derive(Debug, thiserror::Error, uniffi::Error)]
+#[uniffi(flat_error)]
 pub enum ClientError {
     #[error("invalid endpoint key: {0}")]
     InvalidKey(String),
@@ -35,15 +41,24 @@ pub enum ClientError {
     InvalidArgument(String),
     #[error("connect failed: {0}")]
     Connect(String),
-    /// The camera answered as an Endpoint other than the one it was paired as.
+    /// The camera answered as an Endpoint other than the one it was paired
+    /// as, **or as one whose key this device cannot hold it to**: its key
+    /// history forked or does not verify, or a camera pinned before came
+    /// without a statement about its key (`isekai_p2p::PinRefused`, except
+    /// a record that cannot be read, which is a [`Self::Connect`]).
     ///
     /// Apart from [`Self::Connect`] because it is not a transient failure and
-    /// retrying it is wrong: it says the introduction changed, and it will say
-    /// so again every time until the pairing is redone.
+    /// retrying it is wrong: it will say so again every time until the
+    /// pairing is redone, which starts the camera's record over.
     #[error("{0}")]
     WrongPeer(String),
     #[error("runtime error: {0}")]
     Runtime(String),
+    /// This device's own key history refused what was asked (two passwords
+    /// that differ, one too short, a file already there). Said as it is: the
+    /// message is written for the person.
+    #[error("{0}")]
+    KeyHistory(String),
 }
 
 /// Lifecycle of the viewer connection, reported to the Swift `FrameSink`.
@@ -59,6 +74,13 @@ pub enum ConnectionState {
     Closed,
     /// The session failed (see the accompanying detail string).
     Failed,
+    /// **Final**: the camera was refused as not the one it claims to be --
+    /// its certificate is not for the key it signed for, or not for its name
+    /// (#517). Like [`ClientError::WrongPeer`], but found after [`connect`]
+    /// returned, in the video handshake. The detail says what, and whether
+    /// pairing again is the way on. **Do not reconnect**: it is refused the
+    /// same way every time.
+    WrongPeer,
 }
 
 /// Connection settings (mirrors the desktop GUI's P2P fields).
@@ -683,11 +705,7 @@ fn check_narrowing(config: &ClientConfig) -> Result<(), ClientError> {
 /// assigned into the config after building it, which the credential enum no
 /// longer allows — and that is the point of the enum: a config always says
 /// which credential it carries, with no window in which it says the wrong one.
-fn directory_config(
-    config: &ClientConfig,
-    endpoint_key_pem: &str,
-    auth0_token: String,
-) -> Result<P2pConfig, ClientError> {
+fn directory_config(config: &ClientConfig, auth0_token: String) -> Result<P2pConfig, ClientError> {
     apply_insecure_skip_verify(config.insecure_skip_verify);
     check_narrowing(config)?;
     Ok(P2pConfig {
@@ -698,7 +716,7 @@ fn directory_config(
         protocol: config.protocol.clone(),
         device_name: device_name_of(config),
         token_ttl: None,
-        endpoint: endpoint_of_pem(endpoint_key_pem)?,
+        endpoint: this_endpoint()?,
         narrowing: narrowing_of(config),
     })
 }
@@ -724,12 +742,8 @@ fn on_a_runtime<T>(
 /// normal answer: it means nothing has been paired with yet, not that anything
 /// failed.
 #[uniffi::export]
-pub fn list_cameras(
-    config: ClientConfig,
-    endpoint_key_pem: String,
-    auth0_token: String,
-) -> Result<Vec<Camera>, ClientError> {
-    let cfg = directory_config(&config, &endpoint_key_pem, auth0_token)?;
+pub fn list_cameras(config: ClientConfig, auth0_token: String) -> Result<Vec<Camera>, ClientError> {
+    let cfg = directory_config(&config, auth0_token)?;
     on_a_runtime(async move {
         let directory = camera_core::PeerDirectory::open(&cfg)
             .await
@@ -761,12 +775,11 @@ pub fn list_cameras(
 #[uniffi::export]
 pub fn pair_with_code(
     config: ClientConfig,
-    endpoint_key_pem: String,
     auth0_token: String,
     code: String,
     label: String,
 ) -> Result<Paired, ClientError> {
-    let cfg = directory_config(&config, &endpoint_key_pem, auth0_token)?;
+    let cfg = directory_config(&config, auth0_token)?;
     // Passed on as it is: a scanned URI names the camera's Endpoint, and
     // `PeerDirectory::pair` holds the pairing to it.
     let read = camera_core::PairingInput::parse(&code)
@@ -803,10 +816,21 @@ pub fn pair_with_code(
         // The grant names the Endpoint, not a listener, so the camera to offer
         // comes from reading the list back — which is also where its name is,
         // and which the caller wants anyway.
-        let found = directory
-            .reachable()
-            .await
-            .map_err(|e| ClientError::Connect(format!("{e:#}")))?;
+        //
+        // **Beside it, the camera's key history from Identity** (what
+        // `camera-client` does after a pairing): pairing has just started the
+        // camera's record over, and this is the history the first connect is
+        // then held to. Alongside the listing rather than after it, so the
+        // pairing waits for whichever is slower and not both; not fatal, since
+        // the connect learns the history from the proxy anyway. Only when the
+        // pairing was remembered: otherwise there is no record to check into.
+        let cross_check = async {
+            if not_remembered.is_none() {
+                camera_core::paired::cross_check(&cfg, &grant.owner_endpoint).await;
+            }
+        };
+        let (found, ()) = tokio::join!(directory.reachable(), cross_check);
+        let found = found.map_err(|e| ClientError::Connect(format!("{e:#}")))?;
         let cameras: Vec<Camera> = camera_core::one_per_camera(found)
             .into_iter()
             .map(Camera::from)
@@ -823,6 +847,72 @@ pub fn pair_with_code(
     })
 }
 
+/// What cross-checking one camera's key history with Identity found
+/// ([`check_key_histories`]).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KeyHistoryCheck {
+    /// The camera's Endpoint.
+    pub endpoint: String,
+    /// **Connections to it are refused until it is paired again**: Identity
+    /// holds another signed statement for a step of its key history this
+    /// device kept, and that was recorded. What the app has to say, since
+    /// nothing else will fix it.
+    pub pair_again: bool,
+    /// What was found, or why Identity could not be asked, in words.
+    pub detail: String,
+}
+
+/// Cross-check the key history of every camera due for it with Identity's
+/// copy, and say what was found (key continuity P8b).
+///
+/// **The daily round, for an app**: `camera-client` keeps it in a task that
+/// runs all day, which a phone app has no place for. So the app calls this
+/// when it comes to the foreground, and it asks Identity only about cameras
+/// last checked a day or more ago -- **mostly nothing at all**, and cheap to
+/// call often -- and gives up on the rest after a minute. What it settles is
+/// kept: a history that moved on, and a fork, which the next connect to that
+/// camera then refuses. **Every camera whose fork is on record is reported on
+/// every call**, not only when it is found: a fork is found once, and an app
+/// that lost that answer would otherwise never hear of it again.
+///
+/// Blocking; call it off the main thread. Asks nothing, and answers empty,
+/// when this device keeps no record of its cameras. **Only after the privacy
+/// policy has been agreed to**, like everything else that reaches the
+/// service.
+#[uniffi::export]
+pub fn check_key_histories(config: ClientConfig) -> Vec<KeyHistoryCheck> {
+    let store = match camera_core::paired::store() {
+        Ok(store) => store,
+        Err(e) => {
+            tracing::warn!("{e:#}; the cameras' key histories are not cross-checked");
+            return Vec::new();
+        }
+    };
+    let identity = camera_core::Identity::new(config.identity_url.clone(), false);
+    let checked = on_a_runtime(async move {
+        camera_core::cross_check::round_for_an_app(&identity, &store)
+            .await
+            .map_err(|e| ClientError::Connect(format!("{e:#}")))
+    });
+    match checked {
+        Ok(outcomes) => outcomes
+            .into_iter()
+            .map(|found| {
+                tracing::info!(endpoint = %found.peer, "key history: {}", found.detail);
+                KeyHistoryCheck {
+                    endpoint: found.peer,
+                    pair_again: found.pair_again,
+                    detail: found.detail,
+                }
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("{e}; the cameras' key histories are cross-checked next time");
+            Vec::new()
+        }
+    }
+}
+
 /// The pairing code in a scanned QR, or `None` when it is not one of ours.
 ///
 /// A camera pointed at the world reads posters, wifi codes and links. Handing
@@ -835,7 +925,7 @@ pub fn pair_with_code(
 /// [`pair_with_code`], not this function's answer. The camera's QR names its
 /// Endpoint beside the code (`&ep=`), and `pair_with_code` holds the pairing
 /// to it (Proxy spec §8.6.6); the code alone throws that away and trusts the
-/// proxy about which camera it belongs to. The apps still pass the code (P8).
+/// proxy about which camera it belongs to.
 ///
 /// A code someone read off the screen and typed goes straight to
 /// [`pair_with_code`], which takes bare codes as well.
@@ -844,42 +934,246 @@ pub fn pairing_code_in_scan(scanned: String) -> Option<String> {
     camera_core::pairing_code_in_uri(&scanned).map(str::to_owned)
 }
 
-/// Generate a fresh Endpoint key, returned as a PKCS#8 PEM string.
-///
-/// The caller (Swift) must persist this securely — the iOS Keychain, device-only
-/// and non-synchronizing. It is long-lived key material that must never leave the
-/// device.
-#[uniffi::export]
-pub fn generate_endpoint_key_pem() -> Result<String, ClientError> {
-    EndpointKey::generate()
-        .to_pkcs8_pem()
-        .map_err(|e| ClientError::InvalidKey(e.to_string()))
+/// Where this app keeps its Endpoint key: a file in its own directory (key
+/// continuity P8c), beside its record of the cameras, with the key's ID,
+/// history, sealed next key and rotation next to it
+/// (`camera_core::key_continuity::KeyContinuity::beside`) -- the files
+/// `camera-client` keeps beside its key. Before P8c the key was in the app's
+/// keychain, which those files cannot be kept beside.
+fn endpoint_key_path() -> Result<std::path::PathBuf, ClientError> {
+    camera_core::privacy::config_dir()
+        .map(|dir| dir.join("viewer-endpoint.pem"))
+        .map_err(|e| ClientError::InvalidKey(format!("{e:#}")))
 }
 
-/// Derive the Endpoint ID (`ep:...`) from a PKCS#8 PEM key — the value the
-/// camera server authorizes when issuing a capability.
+/// The Endpoint this app is, from its key file -- **never made here**.
 ///
-/// **The ID of an Endpoint whose first key this is** (seq 0). That is every
-/// key this app holds today, because nothing replaces one yet; once something
-/// does (`docs/pqc_key_continuity_plan.md`), the ID is the one stored the first
-/// time and this is only how that first value is made.
-#[uniffi::export]
-pub fn endpoint_id_of(pem: String) -> Result<String, ClientError> {
-    EndpointKey::from_pkcs8_pem(&pem)
-        .map(|k| k.derive_endpoint_id())
-        .map_err(|e| ClientError::InvalidKey(e.to_string()))
+/// [`open_endpoint`] is the one place a key is made or moved in. Made
+/// anywhere else, a moment when the app could not read the key it kept
+/// before (a Keychain read before first unlock) would make a new Endpoint,
+/// and the next start would find the file there and drop the old key.
+fn this_endpoint() -> Result<EndpointIdentity, ClientError> {
+    let path = endpoint_key_path()?;
+    camera_core::load_endpoint(&path)
+        .map_err(|e| ClientError::InvalidKey(format!("this app's Endpoint is not open: {e:#}")))
 }
 
-/// The Endpoint a PEM key from the app's store names.
+/// Tell the core where this app keeps its settings and which CA bundle to
+/// trust. **Call it first, before anything else here** -- on Android, in
+/// `Application.onCreate`.
 ///
-/// **As its first key**, which is what [`endpoint_id_of`] assumes too: the app
-/// does not store the ID beside the key yet. It has to before a key can be
-/// replaced, and the follow-up to P1 in `docs/pqc_key_continuity_plan.md` is
-/// where that is done.
-fn endpoint_of_pem(pem: &str) -> Result<EndpointIdentity, ClientError> {
-    EndpointKey::from_pkcs8_pem(pem)
-        .map(EndpointIdentity::first)
-        .map_err(|e| ClientError::InvalidKey(e.to_string()))
+/// - `config_home` becomes `XDG_CONFIG_HOME`: Android sets neither it nor
+///   `HOME`, so without it `config_dir()` has nowhere to keep the Endpoint
+///   key, its history or the record of paired peers.
+/// - `ca_bundle` becomes `SSL_CERT_FILE`: quictls was built with a CA path
+///   that does not exist on a phone, and this is the bundle the transport
+///   hands msquic instead. Empty leaves it as it is.
+///
+/// **Set here, by the core, rather than with `Os.setenv` in Kotlin** (#513).
+/// An arm64 library running under ARM translation on an x86_64 device
+/// (`libndk_translation`: the x86_64 emulator images, some Chromebooks) has
+/// its own libc and its own environment, and a variable the x86_64 process
+/// set does not reach it. Setting it from here puts it in the environment
+/// this code reads, whatever ABI it runs as. Idempotent.
+#[uniffi::export]
+pub fn use_app_paths(config_home: String, ca_bundle: String) {
+    if !config_home.is_empty() {
+        std::env::set_var("XDG_CONFIG_HOME", &config_home);
+    }
+    if !ca_bundle.is_empty() {
+        std::env::set_var("SSL_CERT_FILE", &ca_bundle);
+    }
+}
+
+/// What [`open_endpoint`] found.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct OpenedEndpoint {
+    /// This app's Endpoint ID (`ep:...`), as stored beside its key.
+    pub endpoint_id: String,
+    /// **The key was made by this call**: a new Endpoint, which has to be
+    /// registered with Identity before it can be issued a token.
+    pub made: bool,
+}
+
+/// Open this app's Endpoint, and answer with its ID (`ep:...`) -- what a
+/// camera server authorizes when issuing a capability. **Call it at start,
+/// before anything else here.**
+///
+/// The key is a file in the app's own directory (key continuity P8c). Where
+/// there is none yet:
+///
+/// - `legacy_pem` -- the key the app kept in its keychain before -- is moved
+///   into it, so the app stays the Endpoint it was. **Remove the keychain
+///   copy once this has answered**: after a rotation it is a retired key, and
+///   adopting it again would bring back an Endpoint that cannot sign.
+/// - with none, a new key is made (ES256): a new Endpoint.
+///
+/// A key already in the file is the Endpoint, whatever `legacy_pem` says.
+#[uniffi::export]
+pub fn open_endpoint(legacy_pem: Option<String>) -> Result<OpenedEndpoint, ClientError> {
+    // Neither moved in nor there before: this call made the key, and with it
+    // a new Endpoint that has yet to be registered.
+    let was_there = endpoint_key_path()?.exists();
+    let adopting = legacy_pem
+        .as_deref()
+        .is_some_and(|pem| !pem.trim().is_empty());
+    let made = !was_there && !adopting;
+    let path = endpoint_key_path()?;
+    let endpoint = match legacy_pem.filter(|pem| !pem.trim().is_empty()) {
+        Some(pem) => camera_core::adopt_endpoint_key(&path, &pem)
+            .map_err(|e| ClientError::InvalidKey(format!("{e:#}")))?,
+        None => {
+            let path = endpoint_key_path()?;
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)
+                    .map_err(|e| ClientError::InvalidKey(format!("{}: {e}", dir.display())))?;
+            }
+            camera_core::load_or_generate_endpoint(&path)
+                .map_err(|e| ClientError::InvalidKey(format!("{e:#}")))?
+        }
+    };
+    Ok(OpenedEndpoint {
+        endpoint_id: endpoint.endpoint_id().to_owned(),
+        made,
+    })
+}
+
+/// Forget this app's Endpoint -- its key, ID, key history and sealed next
+/// key -- so the next [`open_endpoint`] makes a new one. **Not undoable**:
+/// every camera paired with the old Endpoint has to be paired again.
+#[uniffi::export]
+pub fn forget_endpoint() -> Result<(), ClientError> {
+    camera_core::forget_endpoint(&endpoint_key_path()?)
+        .map_err(|e| ClientError::InvalidKey(format!("{e:#}")))
+}
+
+/// Where this app's own key history stands ([`key_history`]).
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct KeyHistoryView {
+    /// There is a key. Without one, nothing else here applies.
+    pub keyed: bool,
+    /// Where the history stands, in words.
+    pub status: String,
+    /// **Not issued**: whoever holds the original key can still write this
+    /// Endpoint's history. Offer to issue it, with a password.
+    pub unissued: bool,
+    /// **This Endpoint's history is here**, readable. Offer checking the
+    /// password and saving the sealed next key only then: not for a key
+    /// rotated to whose history is elsewhere, nor for a history that is not
+    /// this Endpoint's (#533).
+    pub held: bool,
+    /// A carrier refused the history for good. Offer to send it again.
+    pub refused: bool,
+    /// A rotation under way, in words.
+    pub rotation: Option<String>,
+    /// What handing the history over just now said, a line per carrier.
+    pub said: Vec<String>,
+}
+
+impl From<camera_core::key_continuity::app::View> for KeyHistoryView {
+    fn from(view: camera_core::key_continuity::app::View) -> Self {
+        Self {
+            keyed: view.keyed,
+            status: view.status,
+            unissued: view.unissued,
+            held: view.held,
+            refused: view.refused,
+            rotation: view.rotation,
+            said: view.said,
+        }
+    }
+}
+
+/// Where this app's own key history stands (key continuity P8c) -- **handing
+/// it over first** to the Proxy when `auth0_token` is given and a carrier has
+/// not taken it yet. Call it when the screen for it is shown, after issuing,
+/// and after a connect: it is how a history issued offline gets sent.
+///
+/// Blocking; call it off the main thread.
+#[uniffi::export]
+pub fn key_history(config: ClientConfig, auth0_token: Option<String>) -> KeyHistoryView {
+    let path = match endpoint_key_path() {
+        Ok(path) => path,
+        Err(e) => {
+            return KeyHistoryView {
+                keyed: false,
+                status: e.to_string(),
+                unissued: false,
+                held: false,
+                refused: false,
+                rotation: None,
+                said: Vec::new(),
+            }
+        }
+    };
+    let cfg = auth0_token
+        .filter(|token| !token.is_empty())
+        .and_then(|token| directory_config(&config, token).ok());
+    on_a_runtime(
+        async move { Ok(camera_core::key_continuity::app::view(&path, cfg.as_ref()).await) },
+    )
+    .map(KeyHistoryView::from)
+    .unwrap_or_else(|e| KeyHistoryView {
+        keyed: false,
+        status: e.to_string(),
+        unissued: false,
+        held: false,
+        refused: false,
+        rotation: None,
+        said: Vec::new(),
+    })
+}
+
+/// Issue this app's key history (seq 1), sealing its next key with
+/// `password`, typed twice as `again`. **About a second of work on purpose**:
+/// call it off the main thread. Nothing is sent; [`key_history`] with a token
+/// hands it over.
+#[uniffi::export]
+pub fn issue_key_history(password: String, again: String) -> Result<(), ClientError> {
+    let password = zeroize::Zeroizing::new(password);
+    let again = zeroize::Zeroizing::new(again);
+    camera_core::key_continuity::app::issue(
+        &endpoint_key_path()?,
+        password.as_bytes(),
+        again.as_bytes(),
+    )
+    .map_err(ClientError::KeyHistory)
+}
+
+/// Whether `password` opens this app's sealed next key, in words -- worth
+/// checking before the day it is needed. About a second; off the main thread.
+#[uniffi::export]
+pub fn check_key_history_password(password: String) -> String {
+    let password = zeroize::Zeroizing::new(password);
+    match endpoint_key_path() {
+        Ok(path) => camera_core::key_continuity::app::check(&path, password.as_bytes()),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Copy this app's sealed next key to `dest` -- a file the app then hands to
+/// the person to keep **off this device** (a share sheet, Files). It opens
+/// only with the password, and is what lets the history go on if this device
+/// is lost.
+#[uniffi::export]
+pub fn export_sealed_next_key(dest: String) -> Result<(), ClientError> {
+    camera_core::key_continuity::app::export(&endpoint_key_path()?, std::path::Path::new(&dest))
+        .map_err(ClientError::KeyHistory)
+}
+
+/// Hand this app's key history to its carriers again, those that refused it
+/// included -- for after fixing what a refusal was about. A line per carrier.
+/// Blocking; off the main thread.
+#[uniffi::export]
+pub fn send_key_history_again(config: ClientConfig, auth0_token: String) -> Vec<String> {
+    let (path, cfg) = match endpoint_key_path()
+        .and_then(|path| Ok((path, directory_config(&config, auth0_token)?)))
+    {
+        Ok(found) => found,
+        Err(e) => return vec![e.to_string()],
+    };
+    on_a_runtime(async move { Ok(camera_core::key_continuity::app::send_again(&path, &cfg).await) })
+        .unwrap_or_else(|e| vec![e.to_string()])
 }
 
 /// Connect over the P2P relay and start streaming.
@@ -889,7 +1183,7 @@ fn endpoint_of_pem(pem: &str) -> Result<EndpointIdentity, ClientError> {
 /// hold for the duration and its `connection_id`.
 ///
 /// `auth0_token` is the user's Auth0 access token (obtained via the app's
-/// login); `endpoint_key_pem` is the PKCS#8 PEM from the Keychain.
+/// login). The Endpoint key is the app's key file ([`open_endpoint`]).
 ///
 /// `auth0_provider` is what keeps the session alive past that token's few hours —
 /// see [`Auth0TokenProvider`]. Passing `None` keeps the old behaviour, where the
@@ -897,7 +1191,6 @@ fn endpoint_of_pem(pem: &str) -> Result<EndpointIdentity, ClientError> {
 #[uniffi::export]
 pub fn connect(
     config: ClientConfig,
-    endpoint_key_pem: String,
     auth0_token: String,
     auth0_provider: Option<Box<dyn Auth0TokenProvider>>,
     sink: Box<dyn FrameSink>,
@@ -909,7 +1202,7 @@ pub fn connect(
     // layer. Production leaves it unset so real certificates are validated.
     apply_insecure_skip_verify(config.insecure_skip_verify);
 
-    let endpoint = endpoint_of_pem(&endpoint_key_pem)?;
+    let endpoint = this_endpoint()?;
     check_narrowing(&config)?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -1025,19 +1318,39 @@ pub fn connect(
     let video_port = session.local_addr().port();
     // Dial the per-endpoint relay FQDN with validation when the proxy issued a
     // relay certificate; otherwise fall back to 127.0.0.1 unvalidated (dev).
-    // Said either way. "Pinned" and "nothing to pin" look identical from
-    // outside, and only one of them is protected.
-    let pin = match camera_core::AttestedPeer::from_connection(&session.connection()) {
-        Ok(pin) => {
-            tracing::info!(
-                peer = %pin.peer_endpoint,
-                "the peer signed for its video key; the handshake has to present it",
-            );
-            Some(pin)
-        }
-        Err(why) => {
-            tracing::info!("{why}");
+    // What the camera signed about its own key, if it has said anything,
+    // held against what this device keeps about it: its key history and
+    // whether it has been pinned before (§8.6.5, §8.6.6) -- what
+    // `camera-client` does, in the directory the app's settings are in
+    // (`XDG_CONFIG_HOME` on Android, `Library/Application Support` on iOS).
+    // Before key continuity P8 this kept nothing, so a camera pinned on one
+    // connection could come back on the next without any statement at all.
+    let store = match camera_core::paired::store() {
+        Ok(store) => Some(store),
+        Err(e) => {
+            // No configuration directory: nothing is kept, as before, and
+            // said so.
+            tracing::warn!("{e:#}; no record of pinned cameras is kept");
             None
+        }
+    };
+    let pin = match camera_core::check_peer(&session.connection(), store.as_ref(), None) {
+        Ok(pin) => pin,
+        Err(e) => {
+            // Closed before returning, for the same reason as a wrong peer
+            // above.
+            runtime.block_on(session.close());
+            return Err(match e {
+                // **The record could not be read**: nothing about the camera,
+                // and pairing again does not mend a file that cannot be read
+                // -- so `Connect`, which the app may try again, and not a
+                // refusal that sends someone on a capability to a pairing
+                // they cannot do.
+                camera_core::PinRefused::Store(_) => ClientError::Connect(e.to_string()),
+                // The rest are not cured by trying again, and pairing again
+                // is the way on: it starts the camera's record over.
+                _ => ClientError::WrongPeer(e.to_string()),
+            });
         }
     };
     let (hostname, verify) = match session.peer_hostname() {
@@ -1061,6 +1374,7 @@ pub fn connect(
     let (migrate_tx, migrate_rx) = mpsc::channel::<(SocketAddr, SocketAddr)>(4);
     let paths = Arc::new(Mutex::new(Paths::default()));
     let observed = config.enable_migration.then(|| session.observed_address());
+    let pinned = pin.is_some();
 
     // Receiver: dials the video QUIC over the relay and delivers frames.
     let recv_shutdown = shutdown.clone();
@@ -1089,8 +1403,17 @@ pub fn connect(
                     rtt: Some(rtt_tx),
                 },
             ) => {
-                if let Err(e) = received {
-                    recv_sink.on_state(ConnectionState::Failed, format!("{e:#}"));
+                if let Some((state, detail)) =
+                    receive_ended(received, recv_shutdown_on_end.is_cancelled(), pinned)
+                {
+                    recv_sink.on_state(state, detail);
+                    // **And let go of the session**, as when the proxy ends
+                    // it below. Nothing else would: the apps drop their
+                    // reference on a failure without disconnecting, and the
+                    // camera would go on holding its relay leg for a viewer
+                    // that is gone -- or has just refused it. The `Closed`
+                    // that follows comes after the report above.
+                    recv_shutdown_on_end.cancel();
                 }
             }
             () = ended.cancelled() => {
@@ -1164,9 +1487,57 @@ pub fn connect(
     }))
 }
 
+/// What the receive's end means to the app, or `None` when it means nothing.
+///
+/// **An end without an error is reported too** (#529). The receive returns
+/// `Ok` when the video connection's events stop: the camera closed it --
+/// restarted, say -- or it went quiet past the idle timeout. Only an `Err` used
+/// to be reported, so that end left the app at "Streaming" over a frozen frame,
+/// with nothing to reconnect on and the session held open for good. The desktop
+/// client noticed because its task ended; the apps are only ever told.
+///
+/// `shut_down` is whether the app asked for the end (its own disconnect):
+/// that returns `Ok` as well, and is answered by `Closed`, not by a failure.
+fn receive_ended(
+    received: anyhow::Result<()>,
+    shut_down: bool,
+    pinned: bool,
+) -> Option<(ConnectionState, String)> {
+    match received {
+        Err(e) => Some(match camera_core::refused_for_good(&e, pinned) {
+            Some(said) => (ConnectionState::WrongPeer, said),
+            None => (ConnectionState::Failed, format!("{e:#}")),
+        }),
+        Ok(()) if shut_down => None,
+        Ok(()) => Some((
+            ConnectionState::Failed,
+            "the video connection to the camera ended: the camera closed it (it may have \
+             restarted) or it went quiet"
+                .to_owned(),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A video connection that ends without an error is a failure to the
+    /// app** (#529), so it leaves "Streaming" and reconnects -- unless the app
+    /// asked for the end itself, which `Closed` answers.
+    #[test]
+    fn a_receive_that_ends_on_its_own_is_reported() {
+        let (state, detail) = receive_ended(Ok(()), false, true).expect("reported");
+        assert!(matches!(state, ConnectionState::Failed), "{state:?}");
+        assert!(detail.contains("ended"), "{detail}");
+        assert!(receive_ended(Ok(()), true, true).is_none());
+        // An error is reported however the end came about: it is what the
+        // receive saw, and the app's own disconnect returns `Ok`.
+        let (state, detail) = receive_ended(Err(anyhow::anyhow!("handshake failed")), false, false)
+            .expect("reported");
+        assert!(matches!(state, ConnectionState::Failed), "{state:?}");
+        assert!(detail.contains("handshake failed"), "{detail}");
+    }
 
     fn addr(port: u16) -> SocketAddr {
         SocketAddr::from(([192, 168, 1, 10], port))

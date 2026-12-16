@@ -36,8 +36,9 @@
 //!   §8.12.5). Until it is known, nothing is sent again: a rotation that did
 //!   happen would answer a resend with a refusal that reads like one that did
 //!   not. An Endpoint that cannot read it (one authorized by an Enrollment
-//!   Key; §8.1.4 is Auth0 only) stays [`Phase::Unconfirmed`] and keeps both
-//!   keys, for its owner to settle.
+//!   Key; §8.12.5 is Auth0 only) asks the keys instead: Identity renews a
+//!   token only for the key it holds (#500). Until one of the two says, the
+//!   rotation stays [`Phase::Unconfirmed`] and keeps both keys.
 //! - **Identity refused for good** ([`RotateAnswer::Refused`]):
 //!   [`Phase::Stuck`]. The statement is out and cannot be taken back, so
 //!   initiators pin the new key while Identity still holds the old one. In
@@ -54,20 +55,27 @@
 //! gets [`ContinuityError::RotationBusy`]. The lock goes with the process, so
 //! a crash leaves nothing to clear by hand.
 //!
-//! # What this does not do yet
+//! # The key file
 //!
-//! Nothing here touches the key file itself. Putting the new key where the
-//! Endpoint loads its key from, and deleting the old one once
-//! [`KeyContinuity::old_key_discardable`] says so, need the apps to load an
-//! ML-DSA key, which is P6; so do real carriers, since today's Proxy cannot
-//! verify one. Until then a completed rotation stays in its file, and another
-//! one cannot start.
+//! Untouched until the end. Until then an Endpoint loads the key filed and
+//! [`KeyContinuity::with_active_keys`] puts the rotated key where the phase
+//! says. Once [`KeyContinuity::old_key_discardable`] says so,
+//! [`KeyContinuity::put_rotated_key_in_place`] writes the new key over the old
+//! one and removes the rotation file, and the next rotation can start.
+//!
+//! # The carriers
+//!
+//! [`RotationCarriers`] is a trait so that this can be tried without a
+//! network; [`LiveCarriers`] is the real pair, and
+//! [`carry_rotation_on`] is what a start runs.
 
 use std::future::Future;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
-use isekai_p2p_core::endpoint::{jwk_thumbprint, EndpointSigner, KeyAlg};
+use isekai_p2p_core::endpoint::{
+    jwk_thumbprint, EndpointIdentity, EndpointSigner, EndpointSigningKey, KeyAlg,
+};
 use isekai_p2p_core::identity::EndpointToken;
 use isekai_p2p_core::key_log::{next_digest, KeyHistory, Statement};
 use isekai_p2p_core::ml_dsa::{MlDsaKey, ML_DSA_65};
@@ -226,7 +234,7 @@ pub enum RotateAnswer {
 pub enum CurrentKey {
     /// The thumbprint of the key it holds as current.
     Thumbprint(String),
-    /// This Endpoint cannot read it: §8.1.4 takes only the owner's sign-in.
+    /// This sign-in cannot read it: §8.12.5 takes only the owner's.
     CannotLook(String),
     /// Reading failed; try again later.
     Failed(String),
@@ -234,9 +242,8 @@ pub enum CurrentKey {
 
 /// The two carriers, as a rotation uses them.
 ///
-/// **A trait so that the state machine can be tried without a network**, and
-/// because the real ones are P6's: the Proxy cannot verify an ML-DSA key yet,
-/// and its attestation needs the certificate parameters the apps hold.
+/// **A trait so that the state machine can be tried without a network**;
+/// [`LiveCarriers`] is the real pair.
 pub trait RotationCarriers {
     /// Step 4: `POST /v1/peer/key-log` with the whole history and an
     /// attestation by `new_key`. [`Handed::Accepted`] with the new head is the
@@ -248,8 +255,10 @@ pub trait RotationCarriers {
     fn rotate(&self, statement: &RawValue, new_key: &NextKey)
         -> impl Future<Output = RotateAnswer>;
 
-    /// §8.12.5: the key Identity holds as current.
-    fn current_key(&self) -> impl Future<Output = CurrentKey>;
+    /// The key Identity holds as current: its key history (§8.12.5), or,
+    /// for an Endpoint that cannot read it, which of the old key and
+    /// `new_key` it renews a token for.
+    fn current_key(&self, new_key: NextKey) -> impl Future<Output = CurrentKey>;
 }
 
 /// The rotation file.
@@ -341,6 +350,43 @@ impl KeyContinuity {
             Some(Phase::Rotated { .. }) => (KeyInUse::Rotated, KeyInUse::Rotated),
         };
         Ok(ActiveKeys { pop, attest })
+    }
+
+    /// `endpoint`, as its key file loaded it, **with the keys its rotation
+    /// says sign what** ([`Self::active_keys`]): what every start of an
+    /// Endpoint that may have rotated is to use.
+    ///
+    /// - No rotation, or one not yet served by the Proxy: `endpoint` as it is.
+    /// - The Proxy serves the new head, Identity holds the old key
+    ///   (`Published`, `Unconfirmed`, `Stuck`): PoP and tokens by the loaded
+    ///   key, **attestations by the new one** -- an initiator pins the head,
+    ///   and the Proxy refuses an attestation by any other key (`400
+    ///   attestation-invalid`).
+    /// - Identity has switched (`Rotated`): both by the new key.
+    ///
+    /// A key file that already holds the new key (it has been put in place)
+    /// is used as it is.
+    pub fn with_active_keys(
+        &self,
+        endpoint: EndpointIdentity,
+    ) -> Result<EndpointIdentity, ContinuityError> {
+        let id = endpoint.endpoint_id().to_owned();
+        let active = self.active_keys(&id)?;
+        if active.attest == KeyInUse::Current && active.pop == KeyInUse::Current {
+            return Ok(endpoint);
+        }
+        let Some(rotated) = self.rotated_key(&id)? else {
+            return Ok(endpoint);
+        };
+        let rotated = EndpointSigningKey::from(rotated);
+        if rotated.jkt() == endpoint.jkt() {
+            return Ok(endpoint);
+        }
+        Ok(match active.pop {
+            KeyInUse::Rotated => EndpointIdentity::new(id, rotated)
+                .map_err(|e| self.unreadable_rotation(e.to_string()))?,
+            KeyInUse::Current => endpoint.with_attesting_key(rotated),
+        })
     }
 
     /// Whether the key being rotated away from may be deleted: only once
@@ -576,29 +622,226 @@ impl KeyContinuity {
                         RotateAnswer::Lost(why) => advanced.identity = Some(why),
                     }
                 }
-                Phase::Unconfirmed => match carriers.current_key().await {
-                    CurrentKey::Thumbprint(current) if current == new_jkt => {
-                        self.set_phase(
-                            endpoint_id,
-                            Phase::Rotated {
-                                discard_old_after: rfc3339(now + OLD_KEY_GRACE),
-                            },
-                            &mut advanced,
-                        )?;
-                        self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
+                Phase::Unconfirmed => {
+                    match carriers
+                        .current_key(
+                            file.new_key
+                                .key()
+                                .map_err(|why| self.unreadable_rotation(why))?,
+                        )
+                        .await
+                    {
+                        CurrentKey::Thumbprint(current) if current == new_jkt => {
+                            self.set_phase(
+                                endpoint_id,
+                                Phase::Rotated {
+                                    discard_old_after: rfc3339(now + OLD_KEY_GRACE),
+                                },
+                                &mut advanced,
+                            )?;
+                            self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
+                        }
+                        // **Still the old key, straight after a request whose
+                        // answer this call lost, is not yet a no.** A request
+                        // that timed out may still be going through at Identity,
+                        // and one read as not switched is asked again -- with PoP
+                        // by the old key, which a switch that lands meanwhile has
+                        // retired, so it is refused for good. A later call reads
+                        // again. A yes needs no such wait: a key Identity holds as
+                        // current is not taken back.
+                        CurrentKey::Thumbprint(_) if asked_identity => {
+                            advanced.identity =
+                                Some(format!(
+                            "{}; Identity still holds the old key straight after it, which \
+                             may be the request still going through: checked again at the \
+                             next start",
+                            advanced.identity.as_deref().unwrap_or("its answer was lost")
+                        ));
+                            return Ok(Some(advanced));
+                        }
+                        // Not switched: the rotation can be asked for again, with
+                        // a new Challenge.
+                        CurrentKey::Thumbprint(_) => {
+                            self.set_phase(endpoint_id, Phase::Published, &mut advanced)?;
+                        }
+                        CurrentKey::CannotLook(why) | CurrentKey::Failed(why) => {
+                            advanced.identity = Some(why);
+                            return Ok(Some(advanced));
+                        }
                     }
-                    // Not switched: the rotation can be asked for again, with
-                    // a new Challenge -- next call, if this one already asked.
-                    CurrentKey::Thumbprint(_) => {
-                        self.set_phase(endpoint_id, Phase::Published, &mut advanced)?;
-                    }
-                    CurrentKey::CannotLook(why) | CurrentKey::Failed(why) => {
-                        advanced.identity = Some(why);
-                        return Ok(Some(advanced));
-                    }
-                },
+                }
                 Phase::Rotated { .. } | Phase::Stuck { .. } => return Ok(Some(advanced)),
             }
+        }
+    }
+
+    /// **Settle a rotation whose answer was lost**, by reading the key
+    /// Identity holds as current with `cfg`'s sign-in, and nothing else: no
+    /// rotation is sent. For the owner, when the Endpoint's own starts have
+    /// not settled it: with an Enrollment Key a start can find out only by
+    /// renewing a token, which needs Identity in reach (#500).
+    ///
+    /// `Ok(None)` when there is no rotation; a rotation in any other phase is
+    /// returned as it is.
+    pub async fn settle_unconfirmed(
+        &self,
+        cfg: &crate::P2pConfig,
+    ) -> Result<Option<Advanced>, ContinuityError> {
+        let id = cfg.endpoint.endpoint_id();
+        match self.rotation(id)? {
+            Some(Rotation {
+                phase: Phase::Unconfirmed,
+                ..
+            }) => {}
+            Some(rotation) => {
+                return Ok(Some(Advanced {
+                    rotation,
+                    proxy: None,
+                    identity: None,
+                    token: None,
+                }))
+            }
+            None => return Ok(None),
+        }
+        let Some(new) = self.rotated_key(id)? else {
+            return Ok(None);
+        };
+        let current = crate::config::current_endpoint_key(cfg, new).await;
+        self.settle_with(id, current, OffsetDateTime::now_utc())
+            .map(Some)
+    }
+
+    /// [`Self::settle_unconfirmed`], once Identity has said.
+    fn settle_with(
+        &self,
+        endpoint_id: &str,
+        current: CurrentKey,
+        now: OffsetDateTime,
+    ) -> Result<Advanced, ContinuityError> {
+        let _one_at_a_time = self.hold()?;
+        let file = self
+            .rotation_file(endpoint_id)?
+            .ok_or_else(|| self.unreadable_rotation("it went away".into()))?;
+        let mut advanced = Advanced {
+            rotation: Rotation {
+                seq: file.seq,
+                phase: file.phase.clone(),
+            },
+            proxy: None,
+            identity: None,
+            token: None,
+        };
+        if file.phase != Phase::Unconfirmed {
+            return Ok(advanced);
+        }
+        let new_jkt = file
+            .new_key
+            .key()
+            .map_err(|why| self.unreadable_rotation(why))?
+            .jkt();
+        match current {
+            CurrentKey::Thumbprint(current) if current == new_jkt => {
+                self.set_phase(
+                    endpoint_id,
+                    Phase::Rotated {
+                        discard_old_after: rfc3339(now + OLD_KEY_GRACE),
+                    },
+                    &mut advanced,
+                )?;
+                self.mark_delivered(endpoint_id, Carrier::Identity, file.seq)?;
+            }
+            // Not switched: the next start asks again, with a new Challenge.
+            CurrentKey::Thumbprint(_) => {
+                self.set_phase(endpoint_id, Phase::Published, &mut advanced)?
+            }
+            CurrentKey::CannotLook(why) | CurrentKey::Failed(why) => advanced.identity = Some(why),
+        }
+        Ok(advanced)
+    }
+
+    /// **The last step: the key rotated to becomes the key file at
+    /// `key_path`**, and the rotation file goes. Only once
+    /// [`Self::old_key_discardable`] says so -- before that, a session may hold
+    /// a token bound to the old key -- and the old key is gone after it,
+    /// written over. `Ok(true)` when it was done now.
+    ///
+    /// **The ID file first**: an ML-DSA key is not read without it, because
+    /// its name cannot be derived from it. Then the key, atomically, unless it
+    /// is already there (a crash after it, before the rotation file went).
+    /// Refused, and nothing changed, when the ID file names another Endpoint
+    /// or the key file holds neither key the rotation is between.
+    pub fn put_rotated_key_in_place(
+        &self,
+        key_path: &std::path::Path,
+        endpoint_id: &str,
+        now: OffsetDateTime,
+    ) -> Result<bool, ContinuityError> {
+        let _one_at_a_time = self.hold()?;
+        if !self.old_key_discardable(endpoint_id, now)? {
+            return Ok(false);
+        }
+        let Some(file) = self.rotation_file(endpoint_id)? else {
+            return Ok(false);
+        };
+        let new = EndpointSigningKey::from(
+            file.new_key
+                .key()
+                .map_err(|why| self.unreadable_rotation(why))?,
+        );
+        // The key rotated from is the one the statement before names: from
+        // seq 2 on, a statement does not carry it.
+        let old_jkt = self.read(endpoint_id)?.and_then(|read| {
+            read.statements
+                .iter()
+                .find(|statement| statement.seq + 1 == file.seq)
+                .and_then(|statement| jkt_of(&statement.new_jwk))
+        });
+        let refused = |path: &std::path::Path, why: String| ContinuityError::Unreadable {
+            path: path.to_path_buf(),
+            why,
+        };
+
+        let filed = std::fs::read_to_string(key_path)
+            .map(Zeroizing::new)
+            .map_err(|e| refused(key_path, e.to_string()))?;
+        let filed = EndpointSigningKey::from_key_file(&filed)
+            .map_err(|e| refused(key_path, format!("{e:#}")))?
+            .jkt();
+        let in_place = filed == new.jkt();
+        if !in_place && Some(&filed) != old_jkt.as_ref() {
+            return Err(refused(
+                key_path,
+                "it holds neither the key rotated from nor the one rotated to, so it is left \
+                 as it is"
+                    .to_owned(),
+            ));
+        }
+
+        let id_path = crate::config::endpoint_id_path(key_path);
+        match crate::config::read_endpoint_id(&id_path)
+            .map_err(|e| refused(&id_path, format!("{e:#}")))?
+        {
+            Some(stored) if stored == endpoint_id => {}
+            Some(stored) => {
+                return Err(refused(
+                    &id_path,
+                    format!("it names {stored}, and the rotation is of {endpoint_id}"),
+                ))
+            }
+            None => crate::config::write_endpoint_id(&id_path, endpoint_id)
+                .map_err(|e| refused(&id_path, format!("{e:#}")))?,
+        }
+        if !in_place {
+            let text = new
+                .to_key_file()
+                .map_err(|e| refused(key_path, format!("{e:#}")))?;
+            write_secret(key_path, text.as_bytes()).map_err(ContinuityError::Write)?;
+        }
+        let _held = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+        match std::fs::remove_file(&self.rotation) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+            Err(e) => Err(ContinuityError::Write(e.into())),
         }
     }
 
@@ -781,6 +1024,9 @@ fn serialize(file: &RotationFile) -> Zeroizing<Vec<u8>> {
 fn rfc3339(at: OffsetDateTime) -> String {
     at.format(&Rfc3339).expect("a time formats as RFC 3339")
 }
+
+mod live;
+pub use live::{carry_rotation_on, LiveCarriers};
 
 #[cfg(test)]
 mod tests;

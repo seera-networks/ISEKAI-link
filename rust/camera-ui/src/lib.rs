@@ -1,6 +1,8 @@
 //! Screens both desktop apps show.
 
 mod fonts;
+/// This Endpoint's own key history, as both apps show it.
+pub mod key_log;
 
 pub use fonts::install_japanese;
 

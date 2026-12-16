@@ -14,7 +14,13 @@
 //! and signing and verifying for the rotation (P4c-2): the statement, the
 //! declaration Identity takes from the new key, and an attestation by the new
 //! head. Signatures are **pure ML-DSA with an empty context** (Identity spec
-//! §4.4.3). PoP with it, and ML-DSA-87, are P6.
+//! §4.4.3). PoP with it is P6.
+//!
+//! **ML-DSA-87 is verified, not made.** The Proxy already takes it as a head
+//! (link-server 0.11.0-pre2), and an initiator that cannot read a head is cut
+//! off from a peer it has pinned. So verification ships before anything
+//! rotates to 87: a build that makes 87 keys (P6) then reaches initiators that
+//! can already check them.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,6 +33,30 @@ use crate::endpoint::{EndpointSigner, KeyAlg};
 
 /// The JOSE `alg` of the only parameter set made here.
 pub const ML_DSA_65: &str = "ML-DSA-65";
+
+/// The JOSE `alg` of ML-DSA-87: verified here, not made (P6).
+pub const ML_DSA_87: &str = "ML-DSA-87";
+
+/// What a parameter set named by `alg` is verified with, and the length of
+/// its public key (FIPS 204 Table 2). `None` for any other `alg`: ML-DSA-44
+/// is not taken (the Proxy refuses it too).
+fn parameter_set(
+    alg: &str,
+) -> Option<(
+    &'static dyn aws_lc_rs::signature::VerificationAlgorithm,
+    usize,
+)> {
+    match alg {
+        ML_DSA_65 => Some((&aws_lc_rs::signature::ML_DSA_65, 1952)),
+        ML_DSA_87 => Some((&aws_lc_rs::signature::ML_DSA_87, 2592)),
+        _ => None,
+    }
+}
+
+/// Whether this build verifies an AKP key of `alg`.
+pub(crate) fn verifies(alg: &str) -> bool {
+    parameter_set(alg).is_some()
+}
 
 /// The length of a seed, the same for every ML-DSA parameter set.
 pub const SEED_LEN: usize = 32;
@@ -42,6 +72,7 @@ pub struct MlDsaError(String);
 /// when this is dropped, and never printed. **It lives on the heap**, so that
 /// moving the key -- into a `NextKey`, out of a function -- copies a pointer
 /// and leaves no copy of the seed behind that is not wiped.
+#[derive(Clone)]
 pub struct MlDsaKey {
     seed: Box<Zeroizing<[u8; SEED_LEN]>>,
     public: Vec<u8>,
@@ -104,8 +135,8 @@ impl MlDsaKey {
     ///
     /// The key is expanded from the seed for each signature rather than kept
     /// expanded, so that the seed stays the only copy of the private key.
-    /// Signing is rare -- a rotation, an attestation -- and expansion is
-    /// cheap next to the network call either goes out on.
+    /// Expansion is cheap next to the network call every signature goes out
+    /// on -- a PoP, once an Endpoint's key is this one, included.
     pub fn sign_b64url(&self, message: &[u8]) -> String {
         let pair = PqdsaKeyPair::from_seed(&ML_DSA_65_SIGNING, &self.seed[..])
             .expect("the seed made this key once");
@@ -114,6 +145,50 @@ impl MlDsaKey {
             .sign(message, &mut signature)
             .expect("the buffer is the signature's length");
         URL_SAFE_NO_PAD.encode(&signature[..n])
+    }
+}
+
+/// The key file of an Endpoint whose key is ML-DSA:
+/// `{"alg":"ML-DSA-65","seed":"<base64url>"}`, the same plaintext a sealed
+/// next key opens to.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct KeyFile {
+    alg: String,
+    seed: String,
+}
+
+impl Drop for KeyFile {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.seed.zeroize();
+    }
+}
+
+impl MlDsaKey {
+    /// The key as the text of an Endpoint's key file:
+    /// `{"alg":"ML-DSA-65","seed":"<base64url>"}`. **The seed is the private
+    /// key**, so this is a secret; it is wiped when dropped.
+    pub fn to_key_file(&self) -> Zeroizing<String> {
+        let file = KeyFile {
+            alg: ML_DSA_65.to_owned(),
+            seed: URL_SAFE_NO_PAD.encode(&self.seed[..]),
+        };
+        Zeroizing::new(serde_json::to_string(&file).expect("the key file serializes"))
+    }
+
+    /// The key a key file holds ([`MlDsaKey::to_key_file`]).
+    pub fn from_key_file(text: &str) -> Result<Self, MlDsaError> {
+        let file: KeyFile = serde_json::from_str(text)
+            .map_err(|e| MlDsaError(format!("the key file does not parse: {e}")))?;
+        if file.alg != ML_DSA_65 {
+            return Err(MlDsaError(format!("a key of {}", file.alg)));
+        }
+        let seed = Zeroizing::new(
+            URL_SAFE_NO_PAD
+                .decode(&file.seed)
+                .map_err(|e| MlDsaError(format!("the seed is not base64url: {e}")))?,
+        );
+        Self::from_seed(&seed)
     }
 }
 
@@ -131,15 +206,21 @@ impl EndpointSigner for MlDsaKey {
     }
 }
 
-/// Whether `signature_b64` is the ML-DSA-65 signature of the AKP `jwk` over
+/// Whether `signature_b64` is the ML-DSA signature of the AKP `jwk` over
 /// `message`. For [`crate::endpoint::verify_b64url`], which dispatches here.
 ///
-/// **`alg` decides the parameter set, and only ML-DSA-65 is known.** An AKP
-/// key of any other `alg` is `false`, as is a public key of the wrong length.
+/// **`alg` decides the parameter set: ML-DSA-65 or ML-DSA-87.** An AKP key of
+/// any other `alg` is `false`, as is a public key of the wrong length for its
+/// `alg` -- checked here rather than left to the library, so that a 65 key
+/// relabelled 87 (or the reverse) is refused by name of its size.
 pub(crate) fn verify_b64url(jwk: &Value, message: &[u8], signature_b64: &str) -> bool {
-    if jwk.get("alg").and_then(Value::as_str) != Some(ML_DSA_65) {
+    let Some((algorithm, public_len)) = jwk
+        .get("alg")
+        .and_then(Value::as_str)
+        .and_then(parameter_set)
+    else {
         return false;
-    }
+    };
     let Some(Ok(public)) = jwk
         .get("pub")
         .and_then(Value::as_str)
@@ -147,12 +228,48 @@ pub(crate) fn verify_b64url(jwk: &Value, message: &[u8], signature_b64: &str) ->
     else {
         return false;
     };
+    if public.len() != public_len {
+        return false;
+    }
     let Ok(signature) = URL_SAFE_NO_PAD.decode(signature_b64) else {
         return false;
     };
-    UnparsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_65, public)
+    UnparsedPublicKey::new(algorithm, public)
         .verify(message, &signature)
         .is_ok()
+}
+
+/// An ML-DSA-87 key, for tests only: nothing here makes one before P6, but
+/// histories that rotate to one must verify.
+#[cfg(test)]
+pub(crate) struct MlDsa87TestKey(PqdsaKeyPair);
+
+#[cfg(test)]
+impl MlDsa87TestKey {
+    pub(crate) fn generate() -> Self {
+        Self(PqdsaKeyPair::generate(&aws_lc_rs::signature::ML_DSA_87_SIGNING).unwrap())
+    }
+}
+
+#[cfg(test)]
+impl EndpointSigner for MlDsa87TestKey {
+    fn alg(&self) -> KeyAlg {
+        KeyAlg::MlDsa87
+    }
+
+    fn public_jwk(&self) -> Value {
+        json!({
+            "kty": "AKP",
+            "alg": ML_DSA_87,
+            "pub": URL_SAFE_NO_PAD.encode(self.0.public_key().as_ref()),
+        })
+    }
+
+    fn sign_b64url(&self, message: &[u8]) -> String {
+        let mut signature = vec![0u8; aws_lc_rs::signature::ML_DSA_87_SIGNING.signature_len()];
+        let n = self.0.sign(message, &mut signature).unwrap();
+        URL_SAFE_NO_PAD.encode(&signature[..n])
+    }
 }
 
 #[cfg(test)]
@@ -231,7 +348,8 @@ mod tests {
             b"message",
             &signature
         ));
-        // The parameter set is the JWK's `alg`, and only 65 is known.
+        // The parameter set is the JWK's `alg`: a 65 key labelled 87 is
+        // refused, by its length before its signature.
         let mut other = jwk.clone();
         other["alg"] = "ML-DSA-87".into();
         assert!(!crate::endpoint::verify_b64url(
@@ -247,6 +365,41 @@ mod tests {
             b"message",
             "not base64!"
         ));
+    }
+
+    /// An ML-DSA-87 key's signature verifies by its JWK, and a key relabelled
+    /// with the other parameter set, or with one not taken, does not.
+    #[test]
+    fn an_ml_dsa_87_signature_verifies_by_the_jwk() {
+        let key = MlDsa87TestKey::generate();
+        let jwk = key.public_jwk();
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(jwk["pub"].as_str().unwrap())
+                .unwrap()
+                .len(),
+            2592
+        );
+        let signature = key.sign_b64url(b"message");
+        assert!(crate::endpoint::verify_b64url(&jwk, b"message", &signature));
+        assert!(!crate::endpoint::verify_b64url(
+            &jwk, b"messagf", &signature
+        ));
+        assert!(!crate::endpoint::verify_b64url(
+            &MlDsa87TestKey::generate().public_jwk(),
+            b"message",
+            &signature
+        ));
+        for alg in ["ML-DSA-65", "ML-DSA-44", "ML-DSA-87 "] {
+            let mut other = jwk.clone();
+            other["alg"] = alg.into();
+            assert!(
+                !crate::endpoint::verify_b64url(&other, b"message", &signature),
+                "{alg}"
+            );
+        }
+        assert!(verifies("ML-DSA-87") && verifies("ML-DSA-65"));
+        assert!(!verifies("ML-DSA-44"));
     }
 
     #[test]

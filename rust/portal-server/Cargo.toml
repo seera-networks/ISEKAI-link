@@ -10,12 +10,10 @@ edition = "2021"
 # phase 2 adds.
 [dependencies]
 isekai-link-utils = { workspace = true }
-portal-core = { workspace = true }
+portal-core = { workspace = true, features = ["key-log"] }
 isekai-p2p = { workspace = true }
 anyhow = { workspace = true }
 argh = { workspace = true }
-rpassword = { workspace = true }
-zeroize = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

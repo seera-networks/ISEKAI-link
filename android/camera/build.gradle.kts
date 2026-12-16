@@ -44,6 +44,43 @@ val generateUniFfiBindings by tasks.registering(Exec::class) {
     )
 }
 
+/** cargo's target triple for each Android ABI name. */
+val rustTargetOf = mapOf(
+    "arm64-v8a" to "aarch64-linux-android",
+    "x86_64" to "x86_64-linux-android",
+    "armeabi-v7a" to "armv7-linux-androideabi",
+    "x86" to "i686-linux-android",
+)
+
+/**
+ * Which ABIs to cross-compile for: `arm64-v8a` unless `-PcameraAbis` says
+ * otherwise, as `-PportalAbis` does for the portal apps.
+ *
+ * A phone needs `arm64-v8a` alone. An x86_64 emulator image runs an arm64
+ * build only through ARM translation, which is slow and not how a tester's
+ * x86_64 device would run a native build; for one, build its own ABI too:
+ *
+ *     ./gradlew -PcameraAbis=arm64-v8a,x86_64 :camera:assembleDebug
+ *
+ * A property rather than a second fixed entry: each ABI is a full native
+ * build of msquic and quictls.
+ */
+val cameraAbis: List<String> = run {
+    // A bare `-PcameraAbis=` or a trailing comma leaves empty entries.
+    val asked = (findProperty("cameraAbis") as String? ?: "")
+        .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+    val abis = asked.ifEmpty { listOf("arm64-v8a") }
+    // Checked now: cargo-ndk would take a triple too, and fail minutes later.
+    val unknown = abis.filter { it !in rustTargetOf }
+    if (unknown.isNotEmpty()) {
+        throw GradleException(
+            "unknown ABI(s) ${unknown.joinToString(", ")} in -PcameraAbis. " +
+                "Known: ${rustTargetOf.keys.joinToString(", ")}"
+        )
+    }
+    abis
+}
+
 /// Cross-compile the FFI crate for the ABIs the app ships, into `jniLibs`.
 ///
 /// Separate from the bindings on purpose: this one needs the NDK and
@@ -52,21 +89,35 @@ val generateJniLibs by tasks.registering(Exec::class) {
     group = "build"
     description = "Cross-compile isekai-client-ffi into camera/src/main/jniLibs"
     workingDir = rustDir
+    doFirst {
+        // **Sweep the ABIs not being built.** `src/main/jniLibs` is a source
+        // directory nothing cleans, so a library from an earlier build with
+        // another `-PcameraAbis` would be packaged -- and on an x86_64
+        // emulator the loader prefers that stale x86_64 one.
+        file("src/main/jniLibs").listFiles()
+            ?.filter { it.isDirectory && it.name !in cameraAbis }
+            ?.forEach {
+                logger.lifecycle("generateJniLibs: removing stale ${it.name} libraries")
+                it.deleteRecursively()
+            }
+    }
     commandLine(
-        "cargo", "ndk",
-        "-t", "arm64-v8a",
-        // The same API level as `minSdk` above, and as the `ANDROID_PLATFORM`
-        // seera-msquic's build script passes to CMake. cargo-ndk defaults to
-        // 21, which puts `--target=aarch64-linux-android21` in the CFLAGS
-        // CMake inherits — and msquic's selfsign_openssl.c calls `glob()`,
-        // which bionic only declares from 28. The two halves of the same
-        // native build have to agree on this number.
-        //
-        // Spelled out: `-p` is cargo's `--package`, and cargo-ndk passes it
-        // straight through ("unknown package: 29").
-        "--platform", "29",
-        "-o", file("src/main/jniLibs").absolutePath,
-        "build", "-p", "isekai-client-ffi",
+        listOf("cargo", "ndk") +
+            cameraAbis.flatMap { listOf("-t", it) } +
+            listOf(
+                // The same API level as `minSdk` above, and as the `ANDROID_PLATFORM`
+                // seera-msquic's build script passes to CMake. cargo-ndk defaults to
+                // 21, which puts `--target=aarch64-linux-android21` in the CFLAGS
+                // CMake inherits — and msquic's selfsign_openssl.c calls `glob()`,
+                // which bionic only declares from 28. The two halves of the same
+                // native build have to agree on this number.
+                //
+                // Spelled out: `-p` is cargo's `--package`, and cargo-ndk passes it
+                // straight through ("unknown package: 29").
+                "--platform", "29",
+                "-o", file("src/main/jniLibs").absolutePath,
+                "build", "-p", "isekai-client-ffi",
+            ),
     )
     doLast {
         // cargo-ndk only copies isekai-client-ffi's own cdylib. seera-msquic's
@@ -77,15 +128,20 @@ val generateJniLibs by tasks.registering(Exec::class) {
         // launch. Same fix as android/portal-shared/build.gradle.kts's
         // generateJniLibs task; mirrored here since this workspace-level
         // build shares rustDir's target/ directly rather than a per-crate one.
-        val libmsquic = fileTree("$rustDir/target/aarch64-linux-android/debug/build") {
-            include("**/out/lib/libmsquic.so")
-        }.files.maxByOrNull { it.lastModified() }
-            ?: throw GradleException(
-                "libmsquic.so not found under target/aarch64-linux-android's build output"
-            )
-        copy {
-            from(libmsquic)
-            into(file("src/main/jniLibs/arm64-v8a"))
+        //
+        // Per ABI: each builds its own msquic.
+        for (abi in cameraAbis) {
+            val triple = rustTargetOf.getValue(abi)
+            val libmsquic = fileTree("$rustDir/target/$triple/debug/build") {
+                include("**/out/lib/libmsquic.so")
+            }.files.maxByOrNull { it.lastModified() }
+                ?: throw GradleException(
+                    "libmsquic.so not found under target/$triple's build output"
+                )
+            copy {
+                from(libmsquic)
+                into(file("src/main/jniLibs/$abi"))
+            }
         }
     }
 }
@@ -106,6 +162,12 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "0.1"
+        // **Only the ABIs the core was built for**, as `:localline` does with
+        // `portalAbis`. JNA's AAR carries `libjnidispatch.so` for every ABI;
+        // left in, a device whose ABI has JNA but no core picks that directory
+        // and the first native call fails -- an x86_64 emulator given an
+        // arm64-only APK, or a phone given an x86_64-only one.
+        ndk { abiFilters += cameraAbis }
     }
 
     compileOptions {

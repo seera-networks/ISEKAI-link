@@ -36,6 +36,11 @@ import uniffi.isekai_client_ffi.pairingCodeInScan
  * code. What counts is decided by the core (`pairingCodeInScan`), so the app
  * does not carry its own idea of the format -- same design as iOS's
  * `QRScannerView.swift`.
+ *
+ * **`onCode` gets what was scanned, not the code in it.** The camera's QR
+ * names its Endpoint beside the code (`&ep=`), and `pairWithCode` holds the
+ * pairing to it (Proxy spec §8.6.6); the code alone would throw that away and
+ * trust the proxy about which camera it belongs to.
  */
 @Composable
 fun QrScanScreen(
@@ -77,9 +82,9 @@ fun QrScanScreen(
                             .addOnSuccessListener { barcodes ->
                                 for (barcode in barcodes) {
                                     val raw = barcode.rawValue ?: continue
-                                    val code = pairingCodeInScan(raw) ?: continue
+                                    if (pairingCodeInScan(raw) == null) continue
                                     if (handled.compareAndSet(false, true)) {
-                                        onCode(code)
+                                        onCode(raw)
                                     }
                                     break
                                 }

@@ -221,6 +221,14 @@ which is Identity hiding the truth from a stranger and, incidentally, from its
 owner: it answers the same thing for a bad signature and for an Endpoint it
 cannot find. The signature was fine.
 
+**Check the rotation first when the key is one the Endpoint rotated to.**
+Then the same `401` more likely means Identity has not switched to that key
+yet, and the error leads with that ("Identity did not accept the ML-DSA-65 key
+ep:… signed with …"). `--key-log status` shows where the rotation stands; the
+next start carries on one this program started, and one another tool made has
+to be finished by that tool. Only if Identity holds the key and the sign-in has
+changed since is it the case above -- and a new key, a new Endpoint, the way on.
+
 Moving means a **new key, registered under the organization**:
 
 ```sh
@@ -357,6 +365,27 @@ path below needs it by hand.
 `portal-server.pem`: a new key is a new Endpoint ID, and every grant made
 against the old one stops applying.
 
+**A new key is ES256 unless `--key-alg ml-dsa-65` says otherwise** (the same
+option on `portal-client`, where it covers `--agent`'s key too). It chooses
+only what a key not made yet is: a key that is there is used as it is, and one
+of the other kind is refused rather than replaced -- moving a key to ML-DSA-65
+is [a rotation](#rotate-its-key), which keeps the Endpoint. **Nothing moves a
+key back to ES256**: a rotation only goes to ML-DSA-65, so an ES256 key for an
+Endpoint made with ML-DSA-65 is a new Endpoint, registered and paired again. An ML-DSA-65 key
+needs two things that ES256 does not:
+
+- **an Identity that registers it.** One that takes only ES256 refuses with
+  `key-algorithm-not-allowed`, naming what it takes; delete the new key and its
+  `.id` file, and start again without `--key-alg`.
+- **its ID file.** An ML-DSA key cannot be told from one rotated to once a
+  key history is beside it, so `portal-server.pem.id` is written with the key,
+  and the key is not kept if the ID cannot be. Without the ID file the key
+  still loads until its history is issued; after that it does not, and the
+  error says what the ID is if the key is the first.
+
+Clients before 0.11.0 cannot check an ML-DSA key, so they cannot connect to a
+server made with one.
+
 ### Issue its key history, once
 
 A client that has connected to this server pins it to its key. **The key
@@ -411,6 +440,66 @@ If a start ever logs that a carrier holds *"a different statement"* or holds
 the history *"past the head kept here"*, somebody other than this server has
 signed with authority over it. That does not go away by restarting: revoke the
 Endpoint and pair the clients again under a new one.
+
+### Rotate its key
+
+Once the history is issued, the server's key can be replaced by the sealed
+next key -- an **ML-DSA-65** key -- without any client pairing again:
+
+```sh
+portal-server --key-log rotate    # with the same --key; asks for the password
+```
+
+It opens the sealed next key with the password, seals a new one after it under
+the same password, signs the statement that makes the opened key the head, and
+keeps all of it beside the key (`portal-server.pem.rotation.json`, which holds
+the new key in plaintext: keep it with the key). **It sends nothing.** The
+next start of the server takes it on, before it stands up:
+
+1. it hands the history to the proxy, with a statement about its certificate
+   signed by the new key. If the proxy's certificate for this server is for
+   another certificate key (this one's was lost), the start issues one for
+   the key it has, and the next start goes on;
+2. it asks Identity to switch to the new key. From then on the server signs
+   with the new key;
+3. at the first start after the old key's tokens have run out (a quarter of
+   an hour, as Identity says; an hour if its answer was lost), it writes the new key over the old one, which is gone after
+   that, and removes the rotation file. The Endpoint ID stays in
+   `portal-server.pem.id`, and is needed now: an ML-DSA key does not say whose
+   it is. Keep both.
+
+So restart a server that is running, and once more after that.
+None of it stops a start: a step that fails is logged, and tried again at the
+next one. `status` says where the rotation stands. One rotation at a time:
+another can start once the last one's key is in place.
+
+**Identity has to take ML-DSA-65 keys** (`ENDPOINT_KEY_ALGS`) for step 2. One
+that does not yet refuses with `key-algorithm-not-allowed`, and the rotation
+waits after step 1, asked again at every start: clients already pin the new
+key, and the server keeps signing in with the old one.
+
+If Identity's answer to step 2 is lost, the same start finds out whether it
+switched. If it still holds the old key, the next start checks again and asks
+again only then: the request may still have been going through. Signed in as the owner, it reads
+the key Identity holds. **A server run with `--enroll` cannot read it** --
+Identity shows an Endpoint's keys only to its owner's sign-in -- so it renews a
+token with each key in turn, the new one first: Identity renews only for the key
+it holds. If neither renews (Identity is out of reach, say), the rotation waits,
+saying *"its answer was lost"*, and the next start asks again. The owner can also
+settle it, signed in and without `--enroll`:
+
+```sh
+portal-server --key-log send --key <the server's key>
+```
+
+If a start logs that Identity *"refused it"*, the rotation is stuck and a
+person has to look; the server keeps both keys and goes on working.
+
+A server whose key was rotated **without it** -- by another tool, or with its
+`<key>.rotation.json` lost -- holds a key the proxy no longer pins, and every
+start stops at its certificate with `400 attestation-invalid`. The error names
+the key the server attested with. Put the key it was rotated to in the key file,
+with the Endpoint ID in `<key>.id` beside it, and start again.
 
 ### Leaving it running, under systemd
 
@@ -577,6 +666,26 @@ proxy's answer does not hold together. If the file itself is damaged, the next
 Deleting `portal-peers.json` forgets every pin and trusts the proxy again about
 every server; do that only on purpose.
 
+**The proxy could hold back a server's newer keys**, and keep showing the one
+it moved away from. So the client also asks Identity, which keeps a second copy
+of each server's key history, and keeps whatever is newer:
+
+- right after `--pair`, which prints the answer as `key history : …`;
+- once a day while `--map` is running, first a few minutes after it starts;
+- whenever you ask:
+
+  ```sh
+  portal-client --check-key-logs
+  ```
+
+  This prints one line for each server you paired with or pinned. It exits
+  non-zero if one could not be asked or has forked.
+
+Identity is asked about a server's ID without any credentials, and is never
+told when you connect. If Identity holds a *different* signed key for a step
+this client already keeps, the server's keys have forked, and every connection
+to it is refused until you pair with it again.
+
 And then, from anything on that machine:
 
 ```sh
@@ -594,6 +703,45 @@ the same answer as a name that does not exist.
 
 Forwarded ports bind to loopback. `--bind 0.0.0.0` opens them to your network,
 which is a second door onto the server's services — do it deliberately.
+
+### The client's own key history
+
+The client's key has a history too, kept and rotated the same way as the
+server's ([Issue its key history, once](#issue-its-key-history-once) and
+[Rotate its key](#rotate-its-key)), with `portal-client` in place of
+`portal-server`:
+
+```sh
+portal-client --key-log init      # with the same --key as the client
+portal-client --key-log rotate
+```
+
+Nothing checks a client's key against its history yet: servers do not pin the
+clients that connect to them. **Issue it anyway**, now. Only what is signed
+from seq 1 on protects the key, so a server that starts pinning clients later
+can trust a history issued before that, and not one issued afterwards by
+whoever may have taken the key in between. Until it is issued, every run that
+connects says so.
+
+The differences from the server's:
+
+- **A run that connects is the "next start".** It carries a rotation on
+  before connecting: the first such run after `rotate` hands it over and
+  switches Identity to the new key, and one after the old key's tokens have
+  run out puts the new key in its place. A run that forwards (`--map`) also
+  hands the history to the proxy and to Identity, beside the connection.
+- **Stop the other runs on the same key first.** A run already going keeps
+  the key it started with, and once Identity has switched it cannot renew
+  its tokens with that key, so it stops working within the quarter of an
+  hour; start it again. Runs started together take the rotation one at a
+  time (a lock beside the key, `<key>.rotation.json.lock`).
+- **No certificate.** The proxy issues certificates only for a server's
+  listener, so the client's history goes to the proxy without a statement
+  about one.
+- **Not with `--agent`.** An agent run's key is made for one task and never
+  written, so it has no history, and `--key-log` refuses `--agent`.
+- `--key-log` runs on its own: it refuses what it would otherwise drop, such
+  as `--map` or `--pair`, by name.
 
 ---
 
