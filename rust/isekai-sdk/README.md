@@ -30,7 +30,7 @@ able to say later that one of them no longer may.
 
 ```toml
 [dependencies]
-isekai-sdk = "0.1"
+isekai-sdk = "0.2"
 tokio = { version = "1", features = ["full"] }
 ```
 
@@ -130,7 +130,7 @@ Endpoints here are deliberately not the one `portal-client` made.
 ### 3. Or skip to your own program
 
 Nothing above is a prerequisite for using the crate: with the token store from
-step 1 in hand, `isekai-sdk = "0.1"` and the sections below are the whole of it.
+step 1 in hand, `isekai-sdk = "0.2"` and the sections below are the whole of it.
 Who may connect is managed at <https://dashboard.isekai.tools/>.
 
 ## What it does, and where it stops
@@ -522,7 +522,7 @@ itself through the log. A session that stays on the relay says why there.
 
   ```toml
   [dependencies]
-  isekai-sdk = "0.1"
+  isekai-sdk = "0.2"
   msquic-async = { version = "0.6", default-features = false, features = ["tokio", "msquic-seera-static"] }
   ```
 
