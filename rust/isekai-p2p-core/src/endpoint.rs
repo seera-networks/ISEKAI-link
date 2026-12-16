@@ -392,11 +392,12 @@ impl EndpointSigningKey {
     pub fn from_key_file(text: &str) -> Result<Self, EndpointError> {
         if text.trim_start().starts_with("-----BEGIN") {
             EndpointKey::from_pkcs8_pem(text).map(Self::Ec)
-        } else if serde_json::from_str::<Value>(text).is_err() {
+        } else if serde_json::from_str::<serde::de::IgnoredAny>(text).is_err() {
             // **Neither kind, so neither named** (#532). Read as an ML-DSA
             // file, a damaged key -- an EC one included -- was reported as
             // "not an ML-DSA-65 seed", which sends its reader after the wrong
-            // algorithm.
+            // algorithm. `IgnoredAny`, not `Value`: a `Value` would copy the
+            // seed of every good ML-DSA file into strings nothing zeroizes.
             Err(EndpointError::Key(
                 "the key file is neither a PEM key nor an ML-DSA-65 key file".to_owned(),
             ))

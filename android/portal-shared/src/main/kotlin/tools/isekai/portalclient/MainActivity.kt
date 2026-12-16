@@ -47,6 +47,7 @@ import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -1926,8 +1927,14 @@ private fun KeyHistorySection(
 
     suspend fun withToken(): PortalConfig = config.copy(auth0Token = runCatching { token() }.getOrDefault(""))
 
+    // **One read at a time, the latest** (#532 review): a read started for
+    // the Endpoint before -- waiting on a token, say -- and finishing last
+    // would put that Endpoint's answer back.
+    var reading by remember { mutableStateOf<Job?>(null) }
+
     fun refresh() {
-        scope.launch {
+        reading?.cancel()
+        reading = scope.launch {
             val signed = withToken()
             val read = withContext(Dispatchers.IO) { keyHistory(signed) }
             view = read
