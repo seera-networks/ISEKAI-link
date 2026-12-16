@@ -429,10 +429,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 
     // Endpoint key: a file the core keeps in this app's own directory, with
     // its ID and key history beside it (key continuity P8c) -- see
-    // [openThisEndpoint]. `register` is true only for the launch that
-    // actually makes a fresh key.
+    // [openThisEndpoint]. Registering it is pairing's business: see [pair].
     var opened by remember { mutableStateOf(runCatching { openThisEndpoint(keyFile) }) }
-    var register by remember { mutableStateOf(opened.getOrNull()?.made == true) }
     val endpointId = opened.getOrNull()?.endpointId.orEmpty()
     // Shown, with a way out: nothing that uses the key works until it opens,
     // and a key kept before that cannot be read fails the same way each start.
@@ -481,7 +479,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 auth0Token = "",
                 service = Backend.OLLAMA.service,
                 expectedEndpoint = pairedEndpoint,
-                register = register,
+                register = false,
                 /*
                  * Both of these were fixed inside the FFI and are this app's to
                  * choose now (p2p_sdk_design.md D6). They are passed as "keep
@@ -569,9 +567,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // The two ways on from a key that would not open (#530).
     fun openAgain() {
         opened = runCatching { openThisEndpoint(keyFile) }
-        // A key made by this open is new to Identity, and has to be
-        // registered at pairing -- whatever the failed first open left here.
-        if (opened.getOrNull()?.made == true) register = true
     }
     // A new Endpoint: the server has to be paired with again.
     fun startAsNewEndpoint() {
@@ -580,7 +575,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             forgetEndpoint()
             openThisEndpoint(keyFile)
         }
-        register = opened.getOrNull()?.made == true
         if (opened.isSuccess) {
             // **The pairing goes with the old Endpoint**: the server's grant
             // names it, not this one. Left in place, LocalLine offered Connect
@@ -1100,12 +1094,20 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 val token = currentAuth0Token()
                 val updated = withContext(Dispatchers.IO) {
                     pairWithCode(
-                        config = config.copy(auth0Token = token, register = register),
+                        // **Every pairing registers** (#542). It used to
+                        // be only the launch that made the key, so a key
+                        // made and not paired before a restart was never
+                        // registered, and every pairing after it was
+                        // refused -- shown as a sign-in mismatch. The core
+                        // takes an Endpoint already registered as "already
+                        // registered; issuing instead", and skips a key
+                        // rotated to, so asking each time costs a round trip
+                        // at a pairing and nothing else.
+                        config = config.copy(auth0Token = token, register = true),
                         code = pairingCode.trim(),
                     )
                 }
                 config = updated
-                register = false
                 paired = true
                 // **Re-pairing is the documented recovery from a
                 // stale pairing, so make it land.** The redialer
