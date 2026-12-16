@@ -213,7 +213,7 @@ struct ContentView: View {
                             endpointID: model.endpointID,
                             // nil until the history has been read: then it is
                             // not known whether one was issued, and it says so.
-                            issued: model.ownKeyHistory.map { $0.held }
+                            issued: model.ownKeyHistory.map { $0.keyed && !$0.unissued }
                         ))
                     }
                 Text("An empty Capability connects on a standing grant, which is what pairing "
