@@ -10,15 +10,17 @@ import android.content.Context
  * this is an identifier not a credential).
  *
  * The redirect scheme is per app (2026-12, ISK-258): ISEKAI Companion uses
- * `tools.isekai.companion://callback`; the chat app keeps the shared
- * `isekaiviewer://callback` (also the camera apps') until its name and
- * applicationId are final. This revisits Kozuka's "unified callback" decision
- * (2026-08-24), which had every ISEKAI-link app share `isekaiviewer://callback`
- * so a new app needed no change to Auth0's Allowed Callback URLs, accepting
- * Android's "Open with" chooser when two of them are installed. In practice
- * the chooser came up on every sign-in with the chat app and Companion side
- * by side, and picking the wrong app silently drops that sign-in. The cost is
- * one Allowed Callback URLs entry per app.
+ * `tools.isekai.companion://callback`; ISEKAI LocalLine keeps the shared
+ * `isekaiviewer://callback` (also the camera apps') until its own,
+ * `tools.isekai.localline://callback`, is in Auth0's Allowed Callback URLs.
+ *
+ * This revisits Kozuka's "unified callback" decision (2026-08-24), which had
+ * every ISEKAI-link app share `isekaiviewer://callback` so a new app needed
+ * no change to Auth0's Allowed Callback URLs, accepting Android's "Open with"
+ * chooser when two of them are installed. In practice the chooser came up on
+ * every sign-in with LocalLine and Companion side by side, and picking the
+ * wrong app silently drops that sign-in. The cost is one Allowed Callback
+ * URLs entry per app.
  *
  * **This is a UX question, not a security one, because the flow is
  * Authorization Code + PKCE** (`Auth0Client.kt`): the code this redirect

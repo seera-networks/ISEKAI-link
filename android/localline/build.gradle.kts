@@ -45,8 +45,9 @@ android {
         targetSdk = 36
         versionCode = shared.extra["portalVersionCode"] as Int
         versionName = shared.extra["portalVersionName"] as String
-        // Auth0 redirect: The shared ISEKAI callback for now (also the camera apps'). Moves to its own
-        // scheme once the chat app's name and applicationId are final.
+        // Auth0 redirect: the shared ISEKAI callback for now (also the camera
+        // apps'). Moves to its own, `tools.isekai.localline`, once that is in
+        // the Auth0 application's Allowed Callback URLs.
         // Must be listed in the Auth0 application's Allowed Callback URLs as
         // "<scheme>://callback". One value feeds both the manifest's
         // intent-filter and the redirect_uri the app sends (Auth0Config.kt).

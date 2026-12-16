@@ -41,8 +41,9 @@ android {
         targetSdk = 36
         versionCode = shared.extra["portalVersionCode"] as Int
         versionName = shared.extra["portalVersionName"] as String
-        // Auth0 redirect: Its own scheme (the applicationId), so a sign-in started here can only come
-        // back here, even with the chat app or a camera app installed.
+        // Auth0 redirect: its own scheme (the applicationId), so a sign-in
+        // started here can only come back here, even with LocalLine or a
+        // camera app installed.
         // Must be listed in the Auth0 application's Allowed Callback URLs as
         // "<scheme>://callback". One value feeds both the manifest's
         // intent-filter and the redirect_uri the app sends (Auth0Config.kt).
