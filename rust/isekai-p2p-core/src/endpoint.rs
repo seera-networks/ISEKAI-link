@@ -392,6 +392,14 @@ impl EndpointSigningKey {
     pub fn from_key_file(text: &str) -> Result<Self, EndpointError> {
         if text.trim_start().starts_with("-----BEGIN") {
             EndpointKey::from_pkcs8_pem(text).map(Self::Ec)
+        } else if serde_json::from_str::<Value>(text).is_err() {
+            // **Neither kind, so neither named** (#532). Read as an ML-DSA
+            // file, a damaged key -- an EC one included -- was reported as
+            // "not an ML-DSA-65 seed", which sends its reader after the wrong
+            // algorithm.
+            Err(EndpointError::Key(
+                "the key file is neither a PEM key nor an ML-DSA-65 key file".to_owned(),
+            ))
         } else {
             crate::ml_dsa::MlDsaKey::from_key_file(text)
                 .map(Self::MlDsa)
@@ -732,7 +740,14 @@ mod tests {
             ));
         }
         assert!(EndpointSigningKey::from_key_file(r#"{"alg":"ML-DSA-44","seed":"AAAA"}"#).is_err());
-        assert!(EndpointSigningKey::from_key_file("not a key").is_err());
+        let neither = EndpointSigningKey::from_key_file("broken-key")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            neither.contains("neither a PEM key nor an ML-DSA-65 key file"),
+            "{neither}"
+        );
+        assert!(!neither.contains("seed"), "{neither}");
     }
 
     /// An attesting key set apart signs attestations only; PoP stays with
