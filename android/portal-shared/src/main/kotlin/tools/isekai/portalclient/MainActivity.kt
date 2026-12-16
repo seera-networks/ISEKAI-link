@@ -1523,7 +1523,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 )
             }
             for ((index, entry) in chatLog.withIndex()) {
-                // The newest reply is still being written while a send is.
+                // The newest reply is still being written while a send is:
+                // its fences are read as streaming, and it has no
+                // press-and-hold Copy until it is done.
                 ChatBubble(entry.first, entry.second, streaming = busy && index == chatLog.lastIndex)
             }
         }
@@ -1796,15 +1798,17 @@ private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
                 )
             } else {
                 // Fenced code (```) shows as a code block; the rest as text.
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    for (part in splitReply(text, streaming)) {
-                        when (part) {
-                            is ReplyPart.Prose -> Text(
-                                part.text,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            is ReplyPart.Code -> CodeBlock(part.lang, part.code)
+                LongPressCopy(text, enabled = !streaming) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (part in splitReply(text, streaming)) {
+                            when (part) {
+                                is ReplyPart.Prose -> Text(
+                                    part.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                is ReplyPart.Code -> CodeBlock(part.lang, part.code)
+                            }
                         }
                     }
                 }
@@ -1814,18 +1818,20 @@ private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
     }
     val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 4.dp)
     Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth(0.85f)
-                .wrapContentWidth(Alignment.End)
-                .ownBubble(shape)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-        ) {
-            Text(
-                text.ifEmpty { "…" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = IsekaiColors.NavyDeep,
-            )
+        Box(Modifier.fillMaxWidth(0.85f).wrapContentWidth(Alignment.End)) {
+            LongPressCopy(text, enabled = text.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .ownBubble(shape)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text.ifEmpty { "…" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = IsekaiColors.NavyDeep,
+                    )
+                }
+            }
         }
     }
 }

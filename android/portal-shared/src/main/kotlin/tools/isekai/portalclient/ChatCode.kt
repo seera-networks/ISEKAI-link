@@ -2,6 +2,7 @@ package tools.isekai.portalclient
 
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
@@ -9,6 +10,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -16,17 +19,31 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -109,6 +126,66 @@ private val CodeStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 
 private val DiffAdded = Color(0x296FD08C)
 private val DiffRemoved = Color(0x29FF8A80)
 
+/** Puts [text] on the clipboard. Android 13 and later confirm it on screen. */
+internal fun copyText(context: Context, label: String, text: String) {
+    context.getSystemService(ClipboardManager::class.java)
+        ?.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+/**
+ * Press and hold [content] for a menu with Copy, which puts [text] on the
+ * clipboard as it came (for a reply: Markdown and code fences included, so
+ * it pastes into a note or another chat as written). The way the Claude app
+ * does it, rather than a button under every message. A tap on a button
+ * inside (a code block's own Copy) stays that button's; a sideways scroll
+ * in a code block still scrolls.
+ *
+ * [enabled] false (a reply still streaming) leaves [content] as it is.
+ */
+@Composable
+internal fun LongPressCopy(text: String, enabled: Boolean, content: @Composable () -> Unit) {
+    if (!enabled) {
+        content()
+        return
+    }
+    val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    // Where the press was, inside this message; null while the menu is shut.
+    var pressedAt by remember { mutableStateOf<Offset?>(null) }
+    var height by remember { mutableIntStateOf(0) }
+    Box(
+        Modifier
+            .onSizeChanged { height = it.height }
+            .pointerInput(text) {
+                detectTapGestures(onLongPress = {
+                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    pressedAt = it
+                })
+            },
+    ) {
+        content()
+        // A menu opens below its anchor, here the whole message: move it up
+        // to where the finger is, so a long reply's menu is not off screen.
+        val at = pressedAt
+        DropdownMenu(
+            expanded = at != null,
+            onDismissRequest = { pressedAt = null },
+            offset = with(density) {
+                if (at == null) DpOffset.Zero else DpOffset(at.x.toDp(), (at.y - height).toDp())
+            },
+        ) {
+            DropdownMenuItem(
+                text = { Text("Copy") },
+                onClick = {
+                    copyText(context, "Message", text)
+                    pressedAt = null
+                },
+            )
+        }
+    }
+}
+
 /**
  * The longest line a code block scrolls sideways for. Past it the block wraps
  * instead: at 11 sp a character is up to ~18 px, and 1000 of them stay far
@@ -139,10 +216,9 @@ internal fun CodeBlock(lang: String, code: String) {
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(lang.ifEmpty { "code" }, style = CodeStyle, color = IsekaiColors.TextMuted)
-            TextButton(onClick = {
-                context.getSystemService(ClipboardManager::class.java)
-                    ?.setPrimaryClip(ClipData.newPlainText("Code", code))
-            }) { Text("Copy", style = MaterialTheme.typography.labelMedium) }
+            TextButton(onClick = { copyText(context, "Code", code) }) {
+                Text("Copy", style = MaterialTheme.typography.labelMedium)
+            }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         val lines = code.split('\n')
