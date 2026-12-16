@@ -14,7 +14,8 @@ went out with the manifests still at 0.10.2, and 0.10.5 (#435) caught up. The
 - `rust/portal-client-ffi/Cargo.toml`: its own `version`. It is a separate
   workspace, so the bump above does not reach it.
 - `rust/isekai-sdk/Cargo.toml`: only when its surface changed. It keeps its own
-  `0.1.x` line (`docs/p2p_sdk_design.md` §4.3).
+  line, apart from the workspace's (`docs/p2p_sdk_design.md` §4.3): `0.1.x` up
+  to v0.10.9, `0.2.x` from v0.11.0.
 - Both lockfiles: `rust/Cargo.lock` and `rust/portal-client-ffi/Cargo.lock`.
   **They are caught in different ways, which matters if either check moves.**
   The workspace one is built with `--locked` all over CI. The FFI one is not
