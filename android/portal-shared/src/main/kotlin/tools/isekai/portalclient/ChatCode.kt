@@ -39,17 +39,26 @@ internal sealed interface ReplyPart {
 }
 
 /**
- * Splits a reply on Markdown code fences: a line starting with ``` opens a
- * block (the rest of the line names the language) and a line of only
- * backticks closes it. A block still open at the end counts as code, so a
- * reply that is still streaming doesn't jump from the body font to the code
- * font when the closing fence arrives.
+ * Splits a reply on Markdown code fences, as CommonMark reads backtick fences:
+ * a line of three or more backticks opens a block (the rest of the line names
+ * the language), and only a line of backticks at least as long closes it --
+ * so a ```` block can hold a ``` one. A line whose text after the opening
+ * backticks has a backtick of its own is inline code (```--force```), not a
+ * fence.
+ *
+ * A block still open at the end counts as code only while [streaming], so a
+ * reply being written doesn't jump from the body font to the code font when
+ * the closing fence arrives. In a finished reply an unclosed fence -- a stray
+ * ``` from a small model, or a reply cut off at its token limit -- is shown
+ * as the text it is.
  */
-internal fun splitReply(text: String): List<ReplyPart> {
+internal fun splitReply(text: String, streaming: Boolean): List<ReplyPart> {
     val parts = mutableListOf<ReplyPart>()
     val prose = StringBuilder()
     var code: StringBuilder? = null
     var lang = ""
+    var fence = 0
+    var openingLine = ""
 
     fun flushProse() {
         val p = prose.toString().trim('\n')
@@ -59,14 +68,17 @@ internal fun splitReply(text: String): List<ReplyPart> {
 
     for (line in text.split('\n')) {
         val t = line.trim()
+        val ticks = t.takeWhile { it == '`' }.length
         val open = code
         when {
-            open == null && t.startsWith("```") -> {
+            open == null && ticks >= 3 && '`' !in t.substring(ticks) -> {
                 flushProse()
-                lang = t.trimStart('`').trim()
+                lang = t.substring(ticks).trim()
+                fence = ticks
+                openingLine = line
                 code = StringBuilder()
             }
-            open != null && t.startsWith("```") && t.all { it == '`' } -> {
+            open != null && ticks >= fence && ticks == t.length -> {
                 parts += ReplyPart.Code(lang, open.toString().removeSuffix("\n"))
                 code = null
             }
@@ -75,13 +87,34 @@ internal fun splitReply(text: String): List<ReplyPart> {
         }
     }
     val open = code
-    if (open != null) parts += ReplyPart.Code(lang, open.toString().removeSuffix("\n")) else flushProse()
+    when {
+        open == null -> flushProse()
+        streaming -> parts += ReplyPart.Code(lang, open.toString().removeSuffix("\n"))
+        else -> {
+            // Never closed: the fence and what follows it, as written, and
+            // part of the text before it rather than a paragraph of its own.
+            val before = parts.lastOrNull() as? ReplyPart.Prose
+            if (before != null) {
+                parts.removeAt(parts.lastIndex)
+                prose.append(before.text).append('\n')
+            }
+            prose.append(openingLine).append('\n').append(open)
+            flushProse()
+        }
+    }
     return parts
 }
 
 private val CodeStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp, lineHeight = 16.sp)
 private val DiffAdded = Color(0x296FD08C)
 private val DiffRemoved = Color(0x29FF8A80)
+
+/**
+ * The longest line a code block scrolls sideways for. Past it the block wraps
+ * instead: at 11 sp a character is up to ~18 px, and 1000 of them stay far
+ * inside what a layout constraint can hold.
+ */
+private const val LONG_LINE = 1000
 
 /**
  * A code block in a reply: a header with the language and a Copy button,
@@ -112,31 +145,47 @@ internal fun CodeBlock(lang: String, code: String) {
             }) { Text("Copy", style = MaterialTheme.typography.labelMedium) }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val boxWidth = maxWidth
-            Column(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
-                // Every line as wide as the longest (or the box), so a diff
-                // line's tint runs the full width of the block.
-                Column(Modifier.width(IntrinsicSize.Max).widthIn(min = boxWidth)) {
-                    for (line in code.split('\n')) {
-                        val (bg, fg) = when {
-                            !isDiff -> Color.Transparent to MaterialTheme.colorScheme.onSurface
-                            line.startsWith("+++") || line.startsWith("---") -> Color.Transparent to IsekaiColors.TextMuted
-                            line.startsWith("@@") -> Color.Transparent to IsekaiColors.Mint
-                            line.startsWith("+") -> DiffAdded to Color(0xFFC4F2D2)
-                            line.startsWith("-") -> DiffRemoved to Color(0xFFFFC9C3)
-                            else -> Color.Transparent to MaterialTheme.colorScheme.onSurface
-                        }
-                        Text(
-                            line.ifEmpty { " " },
-                            style = CodeStyle,
-                            color = fg,
-                            softWrap = false,
-                            modifier = Modifier.fillMaxWidth().background(bg).padding(horizontal = 12.dp),
-                        )
+        val lines = code.split('\n')
+        if (lines.any { it.length > LONG_LINE }) {
+            // **Wrapped, not scrolled, past [LONG_LINE].** Scrolling makes
+            // every line as wide as the longest, and a minified file or a
+            // base64 blob on one line is wider than a layout constraint can
+            // be: measuring it threw, and the chat crashed each time the
+            // reply was drawn.
+            Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+                for (line in lines) CodeLine(line, isDiff, wrap = true)
+            }
+        } else {
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
+                val boxWidth = maxWidth
+                Column(Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 8.dp)) {
+                    // Every line as wide as the longest (or the box), so a diff
+                    // line's tint runs the full width of the block.
+                    Column(Modifier.width(IntrinsicSize.Max).widthIn(min = boxWidth)) {
+                        for (line in lines) CodeLine(line, isDiff, wrap = false)
                     }
                 }
             }
         }
     }
+}
+
+/** One line of a code block; in a diff, tinted by what the line does. */
+@Composable
+private fun CodeLine(line: String, isDiff: Boolean, wrap: Boolean) {
+    val (bg, fg) = when {
+        !isDiff -> Color.Transparent to MaterialTheme.colorScheme.onSurface
+        line.startsWith("+++") || line.startsWith("---") -> Color.Transparent to IsekaiColors.TextMuted
+        line.startsWith("@@") -> Color.Transparent to IsekaiColors.Mint
+        line.startsWith("+") -> DiffAdded to Color(0xFFC4F2D2)
+        line.startsWith("-") -> DiffRemoved to Color(0xFFFFC9C3)
+        else -> Color.Transparent to MaterialTheme.colorScheme.onSurface
+    }
+    Text(
+        line.ifEmpty { " " },
+        style = CodeStyle,
+        color = fg,
+        softWrap = wrap,
+        modifier = Modifier.fillMaxWidth().background(bg).padding(horizontal = 12.dp),
+    )
 }
