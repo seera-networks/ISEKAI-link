@@ -1,4 +1,4 @@
-<!-- Everything else (activity, service, permissions, label) comes from
+<!-- Everything else (activity, permissions, label) comes from
      :portal-shared's manifest, merged in. The launcher icon is per app, so it
      is set here. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
