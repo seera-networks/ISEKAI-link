@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use isekai_p2p::agent::{set_excluded_local_prefixes, ExcludedPrefixes};
 use isekai_p2p::agent::{MasqueH3Transport, ProxyClient};
-use isekai_p2p::{load_or_generate_key, AcceptPolicy, P2pConfig};
+use isekai_p2p::{AcceptPolicy, P2pConfig};
 use tokio_util::sync::CancellationToken;
 
 /// Forward local TCP and UDP services to authorised peers over ISEKAI link.
@@ -216,9 +216,10 @@ struct Args {
     /// device display name recorded at registration
     #[argh(option)]
     device_name: Option<String>,
-    /// path to this Endpoint's signing key. Generated on first use; keep it,
-    /// because a new one is a new Endpoint ID and every capability issued for
-    /// the old one stops meaning anything. Not needed with --example-config
+    /// path to this Endpoint's signing key. Generated on first use, with the
+    /// Endpoint ID stored beside it as `<path>.id`; keep both, because a new
+    /// key is a new Endpoint ID and every capability issued for the old one
+    /// stops meaning anything. Not needed with --example-config
     #[argh(option, default = "PathBuf::from(\"portal-server.pem\")")]
     key: PathBuf,
     /// path to the certificate key this device keeps. Defaults to the Endpoint
@@ -227,6 +228,29 @@ struct Args {
     /// to a QUIC stack
     #[argh(option)]
     cert_key: Option<PathBuf>,
+    /// what a new Endpoint key is made as: es256 (the default) or ml-dsa-65.
+    /// Only for a key not made yet, and refused for one that is another kind
+    /// -- `--key-log rotate` moves a key to ML-DSA-65 and keeps the Endpoint.
+    /// ML-DSA-65 needs an Identity that registers it, and clients that check
+    /// it (0.11.0 and later)
+    #[argh(option)]
+    key_alg: Option<isekai_p2p::KeyAlg>,
+    /// this Endpoint's key history, and exit: `status`; `init` to issue it
+    /// (asks for a password, twice, from the terminal -- it seals the next
+    /// key and is never stored; lose it and continuing means pairing again);
+    /// `check` that the password opens the sealed next key; `export-next`
+    /// to copy that sealed key to --key-log-out, for keeping off this device;
+    /// `send` to hand it again to every carrier without it, including one
+    /// that refused it for good, and to settle a key rotation whose answer
+    /// was lost (signed in as the owner, without --enroll); `rotate` to move this Endpoint to the sealed
+    /// next key (asks for its password; sends nothing -- the next start of
+    /// the server hands it to the proxy, then Identity, and once the old key
+    /// may go, puts the new one in its place)
+    #[argh(option)]
+    key_log: Option<portal_core::key_log::KeyLogAction>,
+    /// where --key-log export-next writes the sealed next key
+    #[argh(option)]
+    key_log_out: Option<PathBuf>,
     /// path to the service catalogue: what may be reached, and under what
     /// name. See the note below, or --example-config
     #[argh(option, default = "PathBuf::from(DEFAULT_CONFIG)")]
@@ -1360,7 +1384,7 @@ async fn config(args: &Args, tokens: &std::path::Path) -> anyhow::Result<P2pConf
         // asks for a current Auth0 token instead of reusing one that expired.
         isekai_p2p::Credential::auth0(auth.token, auth.source, args.register)
     };
-    let key = load_or_generate_key(&args.key)?;
+    let endpoint = portal_core::endpoint_key::load_or_generate(&args.key, args.key_alg)?;
     Ok(P2pConfig {
         narrowing: Default::default(),
         identity_url: args.identity_url.clone(),
@@ -1370,7 +1394,7 @@ async fn config(args: &Args, tokens: &std::path::Path) -> anyhow::Result<P2pConf
         protocol: args.protocol.clone(),
         device_name: args.device_name.clone(),
         token_ttl: None,
-        key,
+        endpoint,
     })
 }
 
@@ -1592,13 +1616,28 @@ async fn grant_admin(
             .create_pairing_code(&cfg.protocol, args.pairing_ttl)
             .await
             .context("mint a pairing code")?;
+        // **This server's Endpoint ID goes with the code**, and the client
+        // holds the pairing to it (Proxy spec §8.6.6). As `--peer` and not as
+        // the URI on a command line: a URI's `&` ends the command in cmd.exe
+        // and in an unquoted paste, and what survives is a bare code that
+        // pairs without the check and says nothing. The URI is for a QR.
+        let me = cfg.endpoint_id();
         println!("\npairing code: {}", code.code);
+        println!("    endpoint: {me}");
         println!(
             "  or the URI: {}",
-            isekai_p2p::agent::pairing_uri(&code.code)
+            isekai_p2p::agent::pairing_uri(&code.code, me)
         );
         println!("  expires at: {}", code.expires_at);
-        println!("\nThe peer runs: portal-client --pair {}", code.code);
+        println!(
+            "\nThe peer runs: portal-client --pair {} --peer {me}",
+            code.code
+        );
+        println!(
+            "(--pair {} alone also pairs, but then which server the code",
+            code.code
+        );
+        println!("belongs to is the proxy's word)");
         println!("Once redeemed they can reconnect without asking again, and this");
         println!("server can restart without breaking it.");
     }
@@ -1909,6 +1948,28 @@ async fn terminate_signal() {
 /// for a file" from "the operator named one that is not there".
 const DEFAULT_CONFIG: &str = "portal-server.toml";
 
+/// Refuse a `--key-log` run that carries what it will not act on, before
+/// anything is read or sent.
+fn check_key_log_args(args: &Args, administering: bool) -> anyhow::Result<()> {
+    if args.key_log.is_some() && (administering || !args.allow.is_empty()) {
+        anyhow::bail!(
+            "--key-log runs on its own: it exits without serving or administering anything"
+        );
+    }
+    if args.key_log.is_some() && args.key_alg.is_some() {
+        anyhow::bail!(
+            "--key-log works on the key that is there, and --key-alg only chooses a new one"
+        );
+    }
+    portal_core::key_log::check_out(args.key_log, args.key_log_out.as_deref())
+}
+
+/// What portal-server's key history says about it.
+const PROGRAM: portal_core::key_log::Program = portal_core::key_log::Program {
+    name: "portal-server",
+    next_start: "start of portal-server",
+};
+
 /// Everything excluded, from the command line and from the `[network]` section
 /// of `--config`, which is **both** rather than one winning.
 ///
@@ -2076,6 +2137,25 @@ async fn run(args: Args, enrolled: &mut Option<P2pConfig>) -> anyhow::Result<()>
              or --ticket, which need no server"
         );
     }
+    check_key_log_args(&args, administering)?;
+    if let Some(action) = args.key_log {
+        return portal_core::key_log::run(
+            PROGRAM,
+            &args.key,
+            args.key_log_out.as_deref(),
+            action,
+            // **An enrolled run owes its slot back** like any other, once it
+            // has a config to enrol with: `init` and `send` sign in.
+            || async {
+                let cfg = config(&args, &tokens).await?;
+                if args.enroll {
+                    *enrolled = Some(cfg.clone());
+                }
+                Ok(cfg)
+            },
+        )
+        .await;
+    }
     if administering {
         return administer_grants(&args, &tokens).await;
     }
@@ -2105,12 +2185,23 @@ async fn run(args: Args, enrolled: &mut Option<P2pConfig>) -> anyhow::Result<()>
     }
 
     let cfg = config(&args, &tokens).await?;
+    // A key rotation goes on here, before the session stands up with the
+    // keys it leaves in use (`--key-log rotate` starts one). Never fatal.
+    let cfg = isekai_p2p::key_continuity::carry_rotation_on(cfg, &args.key, Some(&cert_key)).await;
     // From here on this Endpoint may exist, so every way out owes a slot back.
     if args.enroll {
         *enrolled = Some(cfg.clone());
     }
 
     let shutdown = CancellationToken::new();
+
+    // Beside the server, for the life of nothing: it says where the key
+    // history stands and hands it over, once, at start.
+    let _key_history = tokio::spawn(portal_core::key_log::keep_key_history(
+        PROGRAM,
+        cfg.clone(),
+        args.key.clone(),
+    ));
 
     // **Spawned rather than awaited.** Following the control plane is a
     // standing task for the life of the server; doing it inline would hold the
@@ -2475,6 +2566,43 @@ mod tests {
     /// The two options that only describe a `--grant` are refused without one,
     /// rather than dropped — a dated access that silently stands until revoked
     /// is discovered by nothing happening.
+    #[test]
+    fn key_log_arguments_are_refused_where_they_would_be_ignored() {
+        let parse = |argv: &[&str]| Args::from_args(&["portal-server"], argv).unwrap();
+        assert!(check_key_log_args(&parse(&["--key-log", "status"]), false).is_ok());
+        assert!(check_key_log_args(&parse(&["--key-log", "send"]), false).is_ok());
+        assert!(check_key_log_args(
+            &parse(&["--key-log", "send", "--key-log-out", "n.json"]),
+            false
+        )
+        .is_err());
+        assert!(check_key_log_args(&parse(&["--key-log", "status"]), true).is_err());
+        assert!(
+            check_key_log_args(&parse(&["--key-log", "init", "--allow", "ep:x"]), false).is_err()
+        );
+        assert!(check_key_log_args(&parse(&["--key-log", "export-next"]), false).is_err());
+        assert!(check_key_log_args(
+            &parse(&["--key-log", "export-next", "--key-log-out", "n.json"]),
+            false
+        )
+        .is_ok());
+        assert!(check_key_log_args(&parse(&["--key-log-out", "n.json"]), false).is_err());
+        assert!(check_key_log_args(
+            &parse(&["--key-log", "check", "--key-log-out", "n.json"]),
+            false
+        )
+        .is_err());
+        assert!(check_key_log_args(&parse(&["--key-log", "rotate"]), false).is_ok());
+        assert!(Args::from_args(&["portal-server"], &["--key-log", "swap"]).is_err());
+        assert!(check_key_log_args(
+            &parse(&["--key-log", "init", "--key-alg", "ml-dsa-65"]),
+            false
+        )
+        .is_err());
+        assert!(check_key_log_args(&parse(&["--key-alg", "ml-dsa-65"]), false).is_ok());
+        assert!(Args::from_args(&["portal-server"], &["--key-alg", "ed25519"]).is_err());
+    }
+
     #[test]
     fn grant_options_need_a_grant() {
         let args = |grant: Option<&str>, secs: Option<u64>, label: Option<&str>| Args {

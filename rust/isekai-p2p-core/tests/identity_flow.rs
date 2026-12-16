@@ -12,7 +12,7 @@ use axum::response::Json;
 use axum::routing::post;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use isekai_p2p_core::endpoint::EndpointKey;
+use isekai_p2p_core::endpoint::EndpointIdentity;
 use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::IdentityClient;
 use isekai_p2p_core::identity::Narrowing;
@@ -78,7 +78,7 @@ async fn register_and_issue_sends_correct_requests() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     // The mock speaks cleartext h1; the transport is the same one that talks
     // h1/h2 over TLS to the real Identity API.
     let client = IdentityClient::new(
@@ -158,7 +158,7 @@ async fn registering_carries_the_narrowing_to_the_issue() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let client = IdentityClient::new(
         HttpsTransport::connect(&format!("http://{addr}")).expect("transport builds"),
     );

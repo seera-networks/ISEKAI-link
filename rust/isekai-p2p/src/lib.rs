@@ -20,6 +20,8 @@
 pub mod auth;
 pub mod auth0;
 pub mod config;
+/// Cross-checking a peer's key history with Identity's copy (P5).
+pub mod cross_check;
 /// Reading and retiring the Endpoints an account owns (§8.1.3 / §8.1.4 / §8.7).
 pub mod endpoints;
 /// Managing Enrollment Keys from the owner's side (§8.8.2 / §8.8.9).
@@ -27,11 +29,14 @@ pub mod enrollment;
 /// The bookkeeping that creating grants on a schedule needs.
 pub mod grants;
 pub mod initiator;
+/// An Endpoint's own key history: issuing seq 1 and handing it to the carriers.
+pub mod key_continuity;
 pub mod listener;
 /// What the signed-in person is in this tenant (`GET /v1/me`).
 pub mod membership;
 /// Where an unattended job's workload identity assertion comes from.
 pub mod oidc;
+pub mod peer_store;
 /// Publishing a UDP service at a public address
 /// (`docs/public_listener_client_plan.md`).
 pub mod public;
@@ -47,9 +52,12 @@ pub use auth::{
     AssertionSource, Auth0TokenSource, Credential, Enrollment, StaticAuth0Token, TokenStoreError,
 };
 pub use config::{
-    issue_endpoint_token, list_policies, load_or_generate_key, policy_stream, proxy_client,
-    P2pConfig, PolicyStream,
+    adopt_endpoint_key, endpoint_id_path, forget_endpoint, issue_endpoint_token, list_policies,
+    load_endpoint, load_or_generate_endpoint, load_or_generate_endpoint_with, policy_stream,
+    proxy_client, P2pConfig, PolicyStream,
 };
+/// What [`load_or_generate_endpoint_with`] makes a new key as.
+pub use isekai_p2p_core::endpoint::KeyAlg;
 // **Named by `SessionError::Relay`**, so a caller that matches on it needs
 // this type too -- and a caller of `isekai-sdk` needs it without naming
 // `isekai-p2p-core` (D2 = B).
@@ -148,8 +156,8 @@ pub mod agent {
     // **The public address's own bind** (`docs/public_listener_client_plan.md`
     // P1). Reached from outside this crate, by the example P4 asks for.
     pub use isekai_p2p_core::bind::{open_public_bind_session, BindSession, MasqueClientEvent};
-    pub use isekai_p2p_core::endpoint::EndpointKey;
-    pub use isekai_p2p_core::endpoint::ENDPOINT_ID_PREFIX;
+    pub use isekai_p2p_core::endpoint::{is_full_endpoint_id, ENDPOINT_ID_PREFIX};
+    pub use isekai_p2p_core::endpoint::{EndpointIdentity, EndpointKey};
     /// Whether a peer certificate names the host that was dialled (#134).
     pub use isekai_p2p_core::hostname::certificate_matches;
     pub use isekai_p2p_core::identity::{
@@ -160,6 +168,9 @@ pub mod agent {
     pub use isekai_p2p_core::identity::{
         Membership, PolicyConstraints, PolicyEvent, PolicySnapshot,
     };
+    /// A peer's key history (Proxy spec §8.6.6), which `peer_store` keeps
+    /// and `peer::check_peer` applies.
+    pub use isekai_p2p_core::key_log::{Head, KeyHistory, KeyLogError, Statement};
     pub use isekai_p2p_core::observed::{ObservedAddress, ObservedAddressWatch, ObservedAddresses};
     // **The reading, not a replacement for `ProxyError`.** Both go out: an
     // `Outcome` says what a caller can do, and the error it was read from is
@@ -169,13 +180,13 @@ pub mod agent {
     pub use isekai_p2p_core::proxy::{
         bound_to, pairing_code_from_input, pairing_code_in_uri, pairing_uri, proxy_authority,
         redact_secrets, secret_prefix, ticket_from_transfer, ticket_is_for, ticket_transfer,
-        BindingView, Bound, Candidate, CandidateType, Capability, CertBundle,
-        ConnectionStateFilter, Grant, ListenerConnections, ListenerEvent, Made, PairingCode,
-        PeerConnection, ProvisioningBinding, ProvisioningBounds, ProvisioningKey,
-        ProvisioningKeyRecord, ProvisioningRedemption, ReachableListener, RedeemedProvisioningKey,
-        RedeemedTicket, Ticket, TicketBounds, TicketListener, TicketRecord, TicketRedemption,
-        TicketTransfer, ENROLLMENT_KEY_PREFIX, PROVISIONING_KEY_PREFIX, TICKET_PREFIX,
-        TICKET_TRANSFER_PREFIX,
+        BindingView, Bound, Candidate, CandidateType, Capability, ConnectionStateFilter, Grant,
+        ListenerConnections, ListenerEvent, Made, PairedWithAnother, PairingCode, PairingInput,
+        PairingInputError, PeerConnection, ProvisioningBinding, ProvisioningBounds,
+        ProvisioningKey, ProvisioningKeyRecord, ProvisioningRedemption, ReachableListener,
+        RedeemedProvisioningKey, RedeemedTicket, Ticket, TicketBounds, TicketListener,
+        TicketRecord, TicketRedemption, TicketTransfer, ENROLLMENT_KEY_PREFIX,
+        PROVISIONING_KEY_PREFIX, TICKET_PREFIX, TICKET_TRANSFER_PREFIX,
     };
     // `Problem` among them: it is the type of a field of `ProxyError::Problem`,
     // a public variant, and without it no caller outside this crate can name

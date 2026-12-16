@@ -78,12 +78,18 @@ It prints a URL. Open it in a browser:
 - **Welcome** → sign in, or **Sign up** if this is your first time. Accounts are
   Auth0: an email address and password, a Google account or a GitHub account.
 
+On a machine with no browser of its own — a Jetson or a server you reach over
+SSH — add `--device-code`: it prints a short code and a URL instead, which you
+open on any other device, your phone included, to confirm the code.
+
 `--accept-privacy-policy` is recorded, so it is asked once rather than on every
 run (and again if the policy changes); `--show-privacy-policy` prints it.
 
-That leaves two files beside each other: the key, and
-`portal-client-auth0.json` — **the token store this crate reads**.
-`portal-client --key … --whoami` prints the Endpoint ID it belongs to.
+That leaves `portal-client-auth0.json` in that directory — **the token store
+this crate reads**. `--login` writes only the token store. The `--key` file is
+made the first time `portal-client` runs with it for anything else, which is
+usually the next command: `portal-client --key … --whoami` makes the key if it
+is not there yet, and prints the Endpoint ID that key belongs to.
 
 ### 2. Echo something
 
@@ -91,8 +97,8 @@ The example pair lives in this repository, so this step is the one that wants a
 clone:
 
 ```sh
-git clone https://github.com/seera-networks/ISEKAI-link.git
-cd ISEKAI-link
+git clone --recurse-submodules https://github.com/seera-networks/ISEKAI-link.git
+cd ISEKAI-link/rust
 
 # One terminal: serve an echo, and print a pairing code.
 cargo run -p isekai-examples --bin echo-server -- \
@@ -105,8 +111,15 @@ cargo run -p isekai-examples --bin echo-client -- \
     --key client.pem --register --pair <the code the server printed>
 ```
 
-No submodule checkout is needed: everything the Rust build wants comes from
-crates.io, and `submodules/` is there for working on the forks.
+The Cargo workspace is `rust/`, not the top of the repository, hence the `cd`.
+**The submodules are needed**: the workspace builds some forks (`msquic-async-rs`,
+`tonic-h3`) from `submodules/`, and Cargo reads their manifests
+before it builds anything. A clone made without
+`--recurse-submodules` catches up with `git submodule update --init --recursive`.
+
+**These examples follow `main`, which can be ahead of the `isekai-sdk` on
+crates.io.** To copy them into a project of your own that depends on the
+published crate, take them from the commit the release was made from.
 
 Both ends default to the public deployment —
 `https://identity.isekai.tools:9443` and `https://link.isekai.tools:6443` — so
@@ -165,7 +178,7 @@ let sdk = Sdk::open(P2pConfig {
     .await?,
     protocol: "isekai-portal-v1".to_owned(),
     device_name: Some("my-app".to_owned()),
-    key: isekai_sdk::load_or_generate_key(Path::new("endpoint-key.pem"))?,
+    endpoint: isekai_sdk::load_or_generate_endpoint(Path::new("endpoint-key.pem"))?,
     token_ttl: None,
     // Everything this account is entitled to. A narrowing is for when a stolen
     // token should not open the rest of a person's access.
@@ -175,6 +188,11 @@ let sdk = Sdk::open(P2pConfig {
 
 `P2pConfig` has no `Default`, on purpose: every field here is a decision, and
 the shortest way to write it should not be the one that picks for you.
+
+**The Endpoint is its key and its stored ID.** `load_or_generate_endpoint`
+keeps the ID beside the key, in `endpoint-key.pem.id`, writing it the first
+time. A key replaced later no longer derives to the ID it is known by, so move
+or back up the two files together.
 
 **Both ends must agree on `protocol`.** A token narrowed to one protocol reaches
 no listener on another, so it has to be one the deployment is configured for.

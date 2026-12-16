@@ -26,11 +26,14 @@ pub mod hostname;
 /// HTTPS (HTTP/1.1 + HTTP/2) transport for the Identity API.
 pub mod https;
 pub mod identity;
+pub mod key_log;
+pub mod ml_dsa;
 pub mod mtu;
 pub mod outcome;
 pub mod pop;
 pub mod proxy;
 mod redact;
+pub mod seal;
 
 /// msquic HTTP/3 transport for the proxy control plane (feature `msquic`).
 #[cfg(feature = "msquic")]

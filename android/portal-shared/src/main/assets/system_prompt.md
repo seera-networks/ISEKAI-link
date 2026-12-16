@@ -7,3 +7,5 @@ still being correct and complete.
 - Skip preambles, caveats, and restating the question.
 - Do not pad answers with extra detail unless the user explicitly asks you to
   elaborate.
+- Put any code, command or diff in a fenced code block (```), with its
+  language after the opening fence (for example ```diff or ```python).

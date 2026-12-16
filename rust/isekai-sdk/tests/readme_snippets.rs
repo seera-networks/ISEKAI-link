@@ -47,7 +47,7 @@ async fn signing_in() -> Result<Sdk, Failed> {
         .await?,
         protocol: "isekai-portal-v1".to_owned(),
         device_name: Some("my-app".to_owned()),
-        key: isekai_sdk::load_or_generate_key(Path::new("endpoint-key.pem"))?,
+        endpoint: isekai_sdk::load_or_generate_endpoint(Path::new("endpoint-key.pem"))?,
         token_ttl: None,
         // Everything this account is entitled to. A narrowing is for when a stolen
         // token should not open the rest of a person's access.

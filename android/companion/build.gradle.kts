@@ -1,6 +1,6 @@
 // ISEKAI Companion: a thin app around `:portal-shared`, which holds all the code and
 // the Rust core. This file only says which app it is: applicationId, name
-// (src/main/res/values), signing. `:lmchat` is the other app; keep the two
+// (src/main/res/values), signing. `:localline` is the other app; keep the two
 // files in step.
 
 plugins {

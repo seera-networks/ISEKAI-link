@@ -19,7 +19,7 @@ use std::sync::Arc;
 use anyhow::Context as _;
 use argh::FromArgs;
 use isekai_p2p::agent::{set_excluded_local_prefixes, ExcludedPrefixes};
-use isekai_p2p::{load_or_generate_key, P2pConfig};
+use isekai_p2p::P2pConfig;
 use portal_core::server::Protocol;
 use tokio_util::sync::CancellationToken;
 
@@ -156,12 +156,20 @@ struct Args {
     /// device display name recorded at registration
     #[argh(option)]
     device_name: Option<String>,
-    /// path to this Endpoint's signing key. Generated on first use; keep it,
-    /// because a new one is a new Endpoint ID and the capability you were
-    /// issued stops meaning anything. Defaults to `portal-client.pem`, and is
+    /// path to this Endpoint's signing key. Generated on first use, with the
+    /// Endpoint ID stored beside it as `<path>.id`; keep both, because a new
+    /// key is a new Endpoint ID and the capability you were issued stops
+    /// meaning anything. Defaults to `portal-client.pem`, and is
     /// refused with --agent, whose key never reaches the filesystem
     #[argh(option)]
     key: Option<PathBuf>,
+    /// what a new Endpoint key is made as: es256 (the default) or ml-dsa-65,
+    /// for --key and for --agent's. Only for a key not made yet, and refused
+    /// for one that is another kind -- `--key-log rotate` moves a key to
+    /// ML-DSA-65 and keeps the Endpoint. ML-DSA-65 needs an Identity that
+    /// registers it
+    #[argh(option)]
+    key_alg: Option<isekai_p2p::KeyAlg>,
     /// run one task as the signed-in person, under a key that lives only for
     /// it. Needs --auth0-tokens, and refuses --key
     #[argh(switch)]
@@ -204,7 +212,9 @@ struct Args {
     #[argh(option)]
     label: Option<String>,
     /// which paired server to connect to, by its Endpoint ID. Only needed when
-    /// paired with more than one
+    /// paired with more than one. With --pair, the server the code has to
+    /// belong to: the Endpoint ID the server printed beside it, which the
+    /// pairing is then held to
     #[argh(option)]
     peer: Option<String>,
     /// the server's listener id. Only for the one-shot --capability path; a
@@ -317,6 +327,28 @@ struct Args {
     /// so it is also the answer to "why did my connection go that way"
     #[argh(switch)]
     relays: bool,
+    /// cross-check the key history of every server this device paired with
+    /// or pinned against Identity's copy, print what was found, and exit.
+    /// Identity is asked with no credentials, and the proxy not at all. A
+    /// forwarding run (--map) does this by itself once a day
+    #[argh(switch)]
+    check_key_logs: bool,
+    /// this Endpoint's own key history, and exit: `status`; `init` to issue
+    /// it (asks for a password, twice, from the terminal -- it seals the next
+    /// key and is never stored; lose it and continuing means pairing again);
+    /// `check` that the password opens the sealed next key; `export-next` to
+    /// copy that sealed key to --key-log-out, for keeping off this device;
+    /// `send` to hand it again to every carrier without it, and to settle a
+    /// key rotation whose answer was lost; `rotate` to move this Endpoint to
+    /// the sealed next key (asks for its password; sends nothing -- the next
+    /// run that connects hands it to the proxy, then Identity, and once the
+    /// old key may go, puts the new one in its place). Refused with --agent,
+    /// whose key has no history
+    #[argh(option)]
+    key_log: Option<portal_core::key_log::KeyLogAction>,
+    /// where --key-log export-next writes the sealed next key
+    #[argh(option)]
+    key_log_out: Option<PathBuf>,
     /// path to this client's configuration: which of the host's own addresses
     /// its connections may use. Only the `[network]` section, and an absent
     /// file means nothing is excluded -- see --example-config
@@ -452,6 +484,197 @@ async fn main() -> anyhow::Result<()> {
     portal_core::shutdown::leave(code).await
 }
 
+/// A task that is aborted when this is dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Refuse whatever `--check-key-logs` would otherwise drop, by name.
+///
+/// What it does use — `--identity-url`, `--identity-http3` — and what every
+/// run applies — `--config`, `--exclude-local` — pass, as do options with a
+/// default, which cannot be told apart from not given.
+fn check_key_logs_alone(args: &Args) -> anyhow::Result<()> {
+    let given = [
+        ("--login", args.login),
+        ("--organization", args.organization.is_some()),
+        ("--device-code", args.device_code),
+        ("--auth0-token", args.auth0_token.is_some()),
+        ("--auth0-tokens", args.auth0_tokens.is_some()),
+        ("--register", args.register),
+        ("--device-name", args.device_name.is_some()),
+        ("--key", args.key.is_some()),
+        ("--key-alg", args.key_alg.is_some()),
+        ("--agent", args.agent),
+        ("--gateway", !args.gateway.is_empty()),
+        ("--task", args.task.is_some()),
+        ("--whoami", args.whoami),
+        ("--pair", args.pair.is_some()),
+        ("--redeem", args.redeem.is_some()),
+        ("--label", args.label.is_some()),
+        ("--peer", args.peer.is_some()),
+        ("--listener", args.listener.is_some()),
+        ("--capability", args.capability.is_some()),
+        ("--map", !args.map.is_empty()),
+        ("--relay-only", args.relay_only),
+        ("--enroll", args.enroll),
+        ("--enrollment-key-file", args.enrollment_key_file.is_some()),
+        (
+            "--provisioning-key-file (or its environment variable)",
+            args.provisioning_key_file.is_some()
+                || std::env::var_os(portal_core::ci::PROVISIONING_KEY_VAR).is_some(),
+        ),
+        ("--oidc-token-file", !args.oidc_token_file.is_empty()),
+        ("--issue-enrollment-key", args.issue_enrollment_key),
+        ("--enrollment-keys", args.enrollment_keys),
+        (
+            "--enrollment-key-enrollments",
+            args.enrollment_key_enrollments.is_some(),
+        ),
+        (
+            "--revoke-enrollment-key",
+            args.revoke_enrollment_key.is_some(),
+        ),
+        ("--endpoints", args.endpoints),
+        ("--endpoint-status", args.endpoint_status.is_some()),
+        ("--revoke-endpoint", args.revoke_endpoint.is_some()),
+        ("--reason", args.reason.is_some()),
+        ("--note", args.note.is_some()),
+        ("--relays", args.relays),
+        ("--key-log", args.key_log.is_some()),
+        ("--key-log-out", args.key_log_out.is_some()),
+    ];
+    let named: Vec<&str> = given
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| *name)
+        .collect();
+    anyhow::ensure!(
+        named.is_empty(),
+        "--check-key-logs only asks Identity and prints; drop {}",
+        named.join(", ")
+    );
+    Ok(())
+}
+
+/// What portal-client's key history says about it.
+const PROGRAM: portal_core::key_log::Program = portal_core::key_log::Program {
+    name: "portal-client",
+    next_start: "run of portal-client that connects",
+};
+
+/// Refuse whatever `--key-log` would otherwise drop, by name.
+///
+/// What it uses passes: `--key`, and what signing in to hand the history
+/// over takes (`--auth0-token`, `--auth0-tokens`, `--enroll` and its key and
+/// assertions, `--identity-url`, `--proxy-url`, `--protocol`). `--agent` is
+/// refused first, and on its own: its key is made for one task and never
+/// written, so it has no history to keep.
+fn key_log_alone(args: &Args) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        !args.agent,
+        "--key-log is about a key kept on this device, and an --agent run's key is not kept: \
+         it has no history"
+    );
+    let given = [
+        ("--key-alg", args.key_alg.is_some()),
+        ("--login", args.login),
+        ("--organization", args.organization.is_some()),
+        ("--device-code", args.device_code),
+        ("--register", args.register),
+        ("--device-name", args.device_name.is_some()),
+        ("--gateway", !args.gateway.is_empty()),
+        ("--task", args.task.is_some()),
+        ("--whoami", args.whoami),
+        ("--pair", args.pair.is_some()),
+        ("--redeem", args.redeem.is_some()),
+        ("--label", args.label.is_some()),
+        ("--peer", args.peer.is_some()),
+        ("--listener", args.listener.is_some()),
+        ("--capability", args.capability.is_some()),
+        ("--map", !args.map.is_empty()),
+        ("--relay-only", args.relay_only),
+        (
+            "--provisioning-key-file (or its environment variable)",
+            args.provisioning_key_file.is_some()
+                || std::env::var_os(portal_core::ci::PROVISIONING_KEY_VAR).is_some(),
+        ),
+        ("--issue-enrollment-key", args.issue_enrollment_key),
+        ("--enrollment-keys", args.enrollment_keys),
+        (
+            "--enrollment-key-enrollments",
+            args.enrollment_key_enrollments.is_some(),
+        ),
+        (
+            "--revoke-enrollment-key",
+            args.revoke_enrollment_key.is_some(),
+        ),
+        ("--endpoints", args.endpoints),
+        ("--endpoint-status", args.endpoint_status.is_some()),
+        ("--revoke-endpoint", args.revoke_endpoint.is_some()),
+        ("--reason", args.reason.is_some()),
+        ("--note", args.note.is_some()),
+        ("--relays", args.relays),
+    ];
+    let named: Vec<&str> = given
+        .iter()
+        .filter(|(_, set)| *set)
+        .map(|(name, _)| *name)
+        .collect();
+    anyhow::ensure!(
+        named.is_empty(),
+        "--key-log runs on its own and exits; drop {}",
+        named.join(", ")
+    );
+    Ok(())
+}
+
+/// `--check-key-logs`: cross-check every server this device paired with or
+/// pinned, however recently it was checked, and say what each answer was.
+///
+/// **An error if any could not be asked, or has forked**, so that a script
+/// running this sees it in the exit code.
+async fn check_key_logs(args: &Args) -> anyhow::Result<()> {
+    let store = portal_core::session::peer_store()?;
+    let identity = isekai_p2p::enrollment::Identity::new(&args.identity_url, args.identity_http3);
+    let outcomes =
+        isekai_p2p::cross_check::check_due_now(&identity, &store, std::time::Duration::ZERO)
+            .await?;
+    if outcomes.is_empty() {
+        println!(
+            "no server to check: none in {} has been paired with or pinned (forked ones \
+             are not asked about again until paired again)",
+            store.path().display()
+        );
+        return Ok(());
+    }
+    let mut wrong = 0;
+    for (peer, found) in &outcomes {
+        match found {
+            Ok(found) => {
+                if matches!(found, isekai_p2p::cross_check::CrossCheck::Forked { .. }) {
+                    wrong += 1;
+                }
+                println!("{peer}: {found}");
+            }
+            Err(e) => {
+                wrong += 1;
+                println!("{peer}: not checked: {e:#}");
+            }
+        }
+    }
+    anyhow::ensure!(
+        wrong == 0,
+        "{wrong} of {} servers could not be checked or have forked",
+        outcomes.len()
+    );
+    Ok(())
+}
+
 /// Revoke the task's Endpoint, and let a failure reach the exit code.
 ///
 /// **Unlike returning an enrolment slot, this is not best effort.** A slot
@@ -470,7 +693,7 @@ async fn revoke_or_report(cfg: &P2pConfig, code: i32) -> i32 {
                  It stays registered -- nothing sweeps Endpoints registered this way -- \
                  though its Grants lapse when the lease does. Revoke it by hand with \
                  `portal-client --revoke-endpoint {} --reason task_finished`",
-                cfg.key.endpoint_id(),
+                cfg.endpoint_id(),
             );
             if code == 0 {
                 1
@@ -566,6 +789,37 @@ async fn run(
     // **Before the key**, which signing in does not need — and a corrupt
     // `portal-client.pem` should not block the one command that has nothing to
     // do with it. `portal-server` orders these the same way.
+    // **Before signing in, and before the key**: Identity answers this with
+    // no credentials at all, and the proxy is not asked. Every other action
+    // is refused by name rather than quietly dropped, `--login` included.
+    if args.check_key_logs {
+        check_key_logs_alone(&args)?;
+        return check_key_logs(&args).await;
+    }
+    // **Before signing in, and before anything else that would touch the
+    // key**: `--key-log` reads it and never generates one. Only what signing
+    // in to hand the history over uses passes with it.
+    portal_core::key_log::check_out(args.key_log, args.key_log_out.as_deref())?;
+    if let Some(action) = args.key_log {
+        key_log_alone(&args)?;
+        return portal_core::key_log::run(
+            PROGRAM,
+            &key_path,
+            args.key_log_out.as_deref(),
+            action,
+            // **An enrolled run owes its slot back** like any other, once it
+            // has a config to enrol with: `init` and `send` sign in.
+            || async {
+                let key = isekai_p2p::load_endpoint(&key_path)?;
+                let cfg = config(&args, &tokens, key).await?;
+                if args.enroll {
+                    *enrolled = Some(cfg.clone());
+                }
+                Ok(cfg)
+            },
+        )
+        .await;
+    }
     if args.login {
         return portal_core::login::sign_in(
             &tokens,
@@ -648,10 +902,10 @@ async fn run(
     // **Generated, never written.** A stored key would make the next run the
     // same Endpoint, inheriting this task's Grants; and revoking it would still
     // leave the file, so a revoked Endpoint's private key would sit on disk
-    // looking like a working one. `load_or_generate_key` writes, so agent mode
-    // does not call it.
+    // looking like a working one. `load_or_generate_endpoint` writes, so agent
+    // mode does not call it.
     let key = if args.agent {
-        let key = isekai_p2p::agent::EndpointKey::generate();
+        let key = portal_core::endpoint_key::generate(args.key_alg)?;
         tracing::info!(
             endpoint_id = %key.endpoint_id(),
             task = args.task.as_deref().unwrap_or("-"),
@@ -667,7 +921,7 @@ async fn run(
         if !key_path.exists() {
             tracing::info!(path = %key_path.display(), "generating a new Endpoint key");
         }
-        load_or_generate_key(&key_path)?
+        portal_core::endpoint_key::load_or_generate(&key_path, args.key_alg)?
     };
     if args.whoami {
         // Before any network call: this is what the operator needs in order to
@@ -723,9 +977,12 @@ async fn run(
     // is what says which peer, so naming one as well is either redundant or
     // wrong -- and finding out which would mean using up a single-use ticket
     // first, only to stop.
-    if args.peer.is_some()
-        && (args.pair.is_some() || args.redeem.is_some() || provisioning.is_some())
-    {
+    //
+    // **Except with --pair**, where it is the ID the server printed beside the
+    // code, and the pairing is held to it (Proxy spec §8.6.6). That is the
+    // same check as a URI carrying `&ep=`, in a form no shell splits: the
+    // `&` in a URI ends the command in cmd.exe and in an unquoted paste.
+    if args.peer.is_some() && (args.redeem.is_some() || provisioning.is_some()) {
         anyhow::bail!("--peer is not needed here: being let in is what names the peer");
     }
     if let Some(code) = &args.pair {
@@ -769,6 +1026,15 @@ async fn run(
     }
 
     let cfg = config(&args, &tokens, key).await?;
+    // **A key rotation goes on here**, before anything uses the key, as it
+    // does at a server's start (`--key-log rotate` starts one). Never fatal. Not for an agent run, whose key was made for this task and
+    // has no history. No certificate key: an initiator holds no certificate,
+    // so its history goes to the proxy without an attestation.
+    let cfg = if args.agent {
+        cfg
+    } else {
+        isekai_p2p::key_continuity::carry_rotation_on(cfg, &key_path, None).await
+    };
     // From here on this Endpoint may exist, so every way out owes a slot back.
     if args.enroll {
         *enrolled = Some(cfg.clone());
@@ -803,7 +1069,8 @@ async fn run(
     let mut _keeper = None;
     let admitted_by = match (&args.pair, &ticket, &provisioning) {
         (Some(code), _, _) => {
-            Some(redeem(&cfg, code, args.label.as_deref(), !maps.is_empty()).await?)
+            let input = pairing_input(code, args.peer.as_deref())?;
+            Some(redeem(&cfg, &input, args.label.as_deref(), !maps.is_empty()).await?)
         }
         (None, Some(transfer), _) => {
             Some(redeem_ticket(&cfg, transfer, args.label.as_deref(), !maps.is_empty()).await?)
@@ -825,6 +1092,17 @@ async fn run(
     };
     if maps.is_empty() {
         return Ok(());
+    }
+    // **The key history is handed over beside a run that forwards**, and
+    // only one: a run that stops after pairing would leave in the middle of
+    // the hand-over, and wait for it on the way out. Not an agent run's key,
+    // which has no history.
+    if !args.agent {
+        tokio::spawn(portal_core::key_log::keep_key_history(
+            PROGRAM,
+            cfg.clone(),
+            key_path.clone(),
+        ));
     }
     // **The peer we were just let in by**, which is better than working it out:
     // a client paired with more than one server would otherwise have to be told
@@ -864,6 +1142,15 @@ async fn run(
     let terminate = terminate_signal();
     tokio::pin!(terminate);
 
+    // Which servers have been pinned, and how far their keys have moved. A
+    // client with nowhere to keep it connects as before P2b, and says so.
+    let peers = match portal_core::session::peer_store() {
+        Ok(store) => Some(store),
+        Err(e) => {
+            tracing::warn!("{e:#}; no record of pinned servers is kept");
+            None
+        }
+    };
     let routing = match args.relay_only {
         true => portal_core::session::Routing::RelayOnly,
         false => portal_core::session::Routing::PreferDirect,
@@ -882,7 +1169,7 @@ async fn run(
     // (`hard_exit_on_second_signal`), and the token cancelled so the grant
     // keeper finishes what it is doing before it is dropped.
     let connected = tokio::select! {
-        connected = portal_core::session::connect(&cfg, reach, routing, &shutdown) => {
+        connected = portal_core::session::connect(&cfg, reach, routing, peers.as_ref(), &shutdown) => {
             connected.context("connect to the portal server")?
         }
         _ = tokio::signal::ctrl_c() => {
@@ -913,6 +1200,16 @@ async fn run(
     // knowing how many to expect. `camera-core`'s `synthetic_server` prints the
     // same word and `ios-ffi.yml` waits on it with `grep -q '^ready$'`.
     println!("ready");
+    // **The daily cross-check with Identity** (`isekai_p2p::cross_check`),
+    // for as long as this runs. It moves the kept heads past anything the
+    // proxy withheld, for the next connect; this connection is already
+    // pinned. Aborted on the way out, so that nothing is mid-request then.
+    let cross_checking = peers.clone().map(|store| {
+        AbortOnDrop(tokio::spawn(isekai_p2p::cross_check::keep_checking(
+            isekai_p2p::enrollment::Identity::new(cfg.identity_url.clone(), cfg.identity_http3),
+            store,
+        )))
+    });
 
     // **Both ways this can end without us**, and watching only one of them is
     // the worse failure: the forwarded ports stay bound over a connection that
@@ -968,6 +1265,7 @@ async fn run(
             tracing::warn!("the peer connection closed; the forwards are going with it");
         }
     }
+    drop(cross_checking);
     if interrupted {
         // **Armed before the revocation, not after.** Nothing polls the signal
         // handlers once the `select!` has returned, so a revocation placed
@@ -1279,6 +1577,30 @@ fn what_it_is(prefix: &str) -> &'static str {
     }
 }
 
+/// What `--pair` hands to the pairing: the code as given, held to `--peer`
+/// when there is one.
+///
+/// `--peer` is checked here, before anything is sent: an ID that is not one in
+/// full would otherwise be left out of the URI (`pairing_uri` drops it) and
+/// the pairing would trust the proxy while the operator believes it does not.
+/// A URI that already names an Endpoint has to name the same one.
+fn pairing_input(code: &str, peer: Option<&str>) -> anyhow::Result<String> {
+    let Some(peer) = peer else {
+        return Ok(code.to_owned());
+    };
+    if !isekai_p2p::agent::is_full_endpoint_id(peer) {
+        anyhow::bail!(
+            "--peer {peer} is not an Endpoint ID in full; give the whole `ep:` ID the server \
+             printed, which the pairing is held to"
+        );
+    }
+    let read = isekai_p2p::agent::PairingInput::parse(code)?;
+    if let Some(named) = read.endpoint.as_deref().filter(|named| *named != peer) {
+        anyhow::bail!("the pairing URI names {named}, but --peer names {peer}; which is it?");
+    }
+    Ok(isekai_p2p::agent::pairing_uri(&read.code, peer))
+}
+
 /// Redeem a pairing code, and say what it paired with.
 ///
 /// Returns the Endpoint that let us in, so a caller that also has `--map` can
@@ -1291,16 +1613,30 @@ async fn redeem(
 ) -> anyhow::Result<String> {
     // Whatever was scanned, pasted or typed: a URI from a QR, or the eight
     // characters with or without their dash.
-    let code = isekai_p2p::agent::pairing_code_from_input(code);
+    // Passed on as it is: a scanned URI names the server's Endpoint, and
+    // `pair` holds the pairing to it.
     let directory = isekai_p2p::PeerDirectory::open(cfg)
         .await
         .context("open the proxy control plane")?;
     let grant = directory
-        .pair(&code, label)
+        .pair(code, label)
         .await
         .context("redeem the pairing code")?;
     println!("paired with : {}", grant.owner_endpoint);
     println!("grant       : {}", grant.grant_id);
+    // Not fatal: the pairing stands, and a later `--peer` names it anyway.
+    // **The server's key history from Identity, straight away**: pairing has
+    // just started its record over, and this is the history the first connect
+    // is then held to. Not fatal either: the connect learns it from the
+    // proxy, and the daily check asks again.
+    match portal_core::session::remember_pairing(cfg, &grant.owner_endpoint).await {
+        Ok(Ok(found)) => println!("key history : {found}"),
+        Ok(Err(e)) => tracing::warn!(
+            "{e:#}; the server's key history was not cross-checked with Identity, and is \
+             at the next daily check"
+        ),
+        Err(e) => tracing::warn!("{e:#}; the pairing is not recorded on this device"),
+    }
     if !then_connect {
         println!("\nConnect with --map alone; the listener is found for you.");
     }
@@ -1522,7 +1858,7 @@ async fn start_forwards(
 async fn config(
     args: &Args,
     tokens: &std::path::Path,
-    key: isekai_p2p::agent::EndpointKey,
+    key: isekai_p2p::agent::EndpointIdentity,
 ) -> anyhow::Result<P2pConfig> {
     let credential = if args.enroll {
         // The client's own variable: this key carries `peer-connect:initiate`
@@ -1557,7 +1893,7 @@ async fn config(
         // nothing an attended run asked for.
         device_name: args.task.clone().or_else(|| args.device_name.clone()),
         token_ttl: None,
-        key,
+        endpoint: key,
     })
 }
 
@@ -2204,7 +2540,10 @@ mod tests {
             let parsed = one_map(m).unwrap_or_else(|e| panic!("{m}: {e:#}"));
             assert!(!parsed.no_retrans, "{m} did not ask for it");
         }
-        assert_eq!(one_map("udp:5353:dns").expect("udp").protocol, Protocol::Udp);
+        assert_eq!(
+            one_map("udp:5353:dns").expect("udp").protocol,
+            Protocol::Udp
+        );
     }
 
     /// **The option rides on the protocol word.** On the end it would be
@@ -2299,6 +2638,107 @@ mod tests {
             ("security_incident", RevokeReason::SecurityIncident),
         ] {
             assert_eq!(revoke_reason(&args_with(Some(text))).unwrap(), expected);
+        }
+    }
+
+    /// `--pair CODE --peer ID` holds the pairing to the server's ID the same
+    /// way a URI's `&ep=` does, and an ID that would be dropped is refused.
+    #[test]
+    fn pair_with_peer_holds_the_pairing_to_it() {
+        let id = format!("ep:{}", "0123456789abcdef".repeat(4));
+        let other = format!("ep:{}", "f".repeat(64));
+        assert_eq!(pairing_input("K7QM-3XPD", None).unwrap(), "K7QM-3XPD");
+        let held = pairing_input("K7QM-3XPD", Some(&id)).unwrap();
+        let read = isekai_p2p::agent::PairingInput::parse(&held).unwrap();
+        assert_eq!(read.code, "K7QM-3XPD");
+        assert_eq!(read.endpoint.as_deref(), Some(id.as_str()));
+        // The same ID twice is fine; two different ones are not.
+        let uri = isekai_p2p::agent::pairing_uri("K7QM-3XPD", &id);
+        assert_eq!(pairing_input(&uri, Some(&id)).unwrap(), uri);
+        assert!(pairing_input(&uri, Some(&other)).is_err());
+        // Cut short would be dropped from the URI, so it is refused.
+        assert!(pairing_input("K7QM-3XPD", Some("ep:0123")).is_err());
+    }
+
+    /// `--check-key-logs` runs alone: what it does not use is refused by
+    /// name, `--login` included, and what it does use passes.
+    #[test]
+    fn check_key_logs_refuses_what_it_would_drop() {
+        let parse = |rest: &[&str]| -> Args {
+            argh::FromArgs::from_args(&["portal-client"], rest).expect("parses")
+        };
+        assert!(check_key_logs_alone(&parse(&["--check-key-logs"])).is_ok());
+        assert!(check_key_logs_alone(&parse(&[
+            "--check-key-logs",
+            "--identity-url",
+            "https://identity.example:9443",
+            "--identity-http3",
+        ]))
+        .is_ok());
+        for extra in [
+            &["--login"][..],
+            &["--endpoint-status", "revoked"],
+            &["--reason", "device_lost"],
+            &["--note", "n"],
+            &["--listener", "pl_x"],
+            &["--gateway", "g"],
+            &["--task", "t"],
+            &["--register"],
+            &["--map", "5432:db"],
+            &["--key", "k.pem"],
+        ] {
+            let mut given = vec!["--check-key-logs"];
+            given.extend_from_slice(extra);
+            let e = check_key_logs_alone(&parse(&given))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(extra[0]), "{extra:?}: {e}");
+        }
+        let e = check_key_logs_alone(&parse(&["--check-key-logs", "--key-log", "status"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--key-log"), "{e}");
+    }
+
+    /// `--key-log` runs alone too: what signing in to hand the history over
+    /// uses passes, an `--agent` run is refused for having no history, and
+    /// the rest is refused by name.
+    #[test]
+    fn key_log_refuses_what_it_would_drop() {
+        let parse = |rest: &[&str]| -> Args {
+            argh::FromArgs::from_args(&["portal-client"], rest).expect("parses")
+        };
+        assert!(key_log_alone(&parse(&["--key-log", "status"])).is_ok());
+        assert!(key_log_alone(&parse(&[
+            "--key-log",
+            "send",
+            "--key",
+            "k.pem",
+            "--auth0-tokens",
+            "t.json",
+            "--enroll",
+            "--enrollment-key-file",
+            "e.key",
+        ]))
+        .is_ok());
+        let e = key_log_alone(&parse(&["--key-log", "init", "--agent"]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--agent"), "{e}");
+        for extra in [
+            &["--login"][..],
+            &["--map", "5432:db"],
+            &["--pair", "K7QM-3XPD"],
+            &["--whoami"],
+            &["--relays"],
+            &["--register"],
+            &["--endpoints"],
+            &["--key-alg", "ml-dsa-65"],
+        ] {
+            let mut given = vec!["--key-log", "status"];
+            given.extend_from_slice(extra);
+            let e = key_log_alone(&parse(&given)).unwrap_err().to_string();
+            assert!(e.contains(extra[0]), "{extra:?}: {e}");
         }
     }
 }

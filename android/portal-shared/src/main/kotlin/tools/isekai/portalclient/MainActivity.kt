@@ -6,12 +6,12 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.graphics.drawable.ColorDrawable
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.view.Window
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
@@ -31,10 +31,10 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -46,9 +46,13 @@ import androidx.lifecycle.LifecycleEventObserver
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -62,15 +66,27 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import uniffi.portal_client_ffi.PortalConfig
+import uniffi.portal_client_ffi.PortalException
+import uniffi.portal_client_ffi.checkKeyHistories
 import uniffi.portal_client_ffi.PathStatus
 import uniffi.portal_client_ffi.PortalSession
 import uniffi.portal_client_ffi.SessionObserver
 import uniffi.portal_client_ffi.SessionState
 import uniffi.portal_client_ffi.connect as portalConnect
-import uniffi.portal_client_ffi.endpointIdOf
-import uniffi.portal_client_ffi.generateEndpointKeyPem
+import uniffi.portal_client_ffi.KeyHistoryView
+import uniffi.portal_client_ffi.OpenedEndpoint
+import uniffi.portal_client_ffi.checkKeyHistoryPassword
+import uniffi.portal_client_ffi.exportSealedNextKey
+import uniffi.portal_client_ffi.forgetEndpoint
+import uniffi.portal_client_ffi.issueKeyHistory
+import uniffi.portal_client_ffi.keyHistory
+import uniffi.portal_client_ffi.sendKeyHistoryAgain
+import uniffi.portal_client_ffi.openEndpoint
 import uniffi.portal_client_ffi.pairWithCode
 import java.io.File
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -99,7 +115,7 @@ private const val TAG = "PortalFFI"
 
 /**
  * Which LLM server on the Jetson the chat goes to. Each is its own entry in
- * portal-server's catalogue (android/lmchat/demo-catalogue.toml), and a
+ * portal-server's catalogue (android/localline/demo-catalogue.toml), and a
  * session forwards exactly one service, so switching means reconnecting --
  * the picker is only enabled while disconnected. Pairing is per Endpoint, not
  * per service, so one pairing covers both.
@@ -153,8 +169,16 @@ private sealed interface SessionNews {
  * enough to hit it. The raw text names neither way out and talks about
  * `--organization`, a flag this app does not have.
  */
+/**
+ * Identity's "could not verify", as `isekai-p2p` explains it: a bad signature,
+ * or an Endpoint it does not find in the tenant the token names. Pairing
+ * registers on it (#542); otherwise it is the sign-in hint below.
+ */
+private fun isIdentityCouldNotVerify(e: Throwable): Boolean =
+    e.message?.contains("Identity could not verify") == true
+
 private fun signInMismatchHint(e: Throwable): String? =
-    if (e.message?.contains("Identity could not verify") == true) {
+    if (isIdentityCouldNotVerify(e)) {
         // **Logged because this is where the original goes.** The status line
         // is the only place an error reaches a person, and the hint takes it
         // over -- so without this the Endpoint ID, and the other reading of
@@ -256,10 +280,18 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         // targetSdk 35+ draws every app edge to edge whether it asks or not
         // (and 36 removes the opt-out), so ask for it here too, for the same
-        // look on older Android. The insets themselves are handled by the
-        // safeDrawingPadding below.
+        // look on older Android. The insets themselves are handled in
+        // Compose, below.
         //
-        // Both bars sit over dark colour -- the window's title bar at the top,
+        // **No platform title bar** (#531). Edge to edge, where the window
+        // put it and where the content began did not agree, and
+        // `safeDrawingPadding` knows the system bars, not the title bar:
+        // LocalLine's connection panel was drawn under it, tappable only at
+        // its bottom edge. The same bar is drawn in Compose instead
+        // ([TitleBar]), where the insets are all in one place.
+        requestWindowFeature(Window.FEATURE_NO_TITLE)
+        //
+        // Both bars sit over dark colour -- the title bar's navy at the top,
         // the app's navy background at the bottom -- so ask for light icons
         // on both. The default style would pick dark ones whenever the phone
         // is in light mode: dark on dark.
@@ -268,10 +300,9 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(AndroidColor.TRANSPARENT),
         )
         super.onCreate(savedInstanceState)
-        // The title bar is the platform's (the app sets no theme); colour it
-        // to match the app's navy rather than the default charcoal.
-        actionBar?.setBackgroundDrawable(ColorDrawable(IsekaiColors.Navy.toArgb()))
         handleIfAuthRedirect(intent)
+        // What the platform's title bar showed: the activity's label.
+        val appTitle = title.toString()
         setContent {
             IsekaiTheme {
                 Surface(
@@ -289,18 +320,32 @@ class MainActivity : ComponentActivity() {
                     // act on. Nothing behind it runs until then: no sign-in,
                     // no Endpoint key, no connect. Same gate as the camera
                     // app's MainActivity.
-                    // Keep content out from under the status bar, the
-                    // navigation bar, a display cutout and the keyboard. The
-                    // Surface behind still fills the whole window, so the
-                    // bars show the app's own background.
-                    Box(modifier = Modifier.fillMaxSize().safeDrawingPadding()) {
-                        if (consent.needsAgreement) {
-                            PrivacyConsentScreen(consent)
-                        } else {
-                            PortalScreen(
-                                keyFile = File(filesDir, "endpoint_key.pem"),
-                                pairedFile = File(filesDir, "paired_endpoint"),
-                            )
+                    // The title bar takes the top of the safe area -- the status
+                    // bar and a cutout behind its navy -- and the content the
+                    // rest: out from under the navigation bar, the sides of a
+                    // cutout and the keyboard. The Surface behind still fills
+                    // the whole window, so the bottom bar shows the app's own
+                    // background.
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        TitleBar(appTitle)
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .windowInsetsPadding(
+                                    WindowInsets.safeDrawing.only(
+                                        WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal,
+                                    ),
+                                ),
+                        ) {
+                            if (consent.needsAgreement) {
+                                PrivacyConsentScreen(consent)
+                            } else {
+                                PortalScreen(
+                                    keyFile = File(filesDir, "endpoint_key.pem"),
+                                    pairedFile = File(filesDir, "paired_endpoint"),
+                                )
+                            }
                         }
                     }
                 }
@@ -345,32 +390,62 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * The window's title bar, drawn here rather than by the platform (#531): the
+ * app's name on navy, as the platform bar showed it, with the status bar and
+ * a cutout above it inside the same colour.
+ */
+@Composable
+private fun TitleBar(title: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(IsekaiColors.Navy)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+            .heightIn(min = 56.dp)
+            .padding(horizontal = 16.dp),
+        contentAlignment = Alignment.CenterStart,
+    ) {
+        Text(title, style = MaterialTheme.typography.titleLarge, color = IsekaiColors.Text)
+    }
+}
+
+/**
+ * Open this app's Endpoint. **Before anything that uses the key**, the share
+ * service included.
+ *
+ * The key is a file the core keeps in this app's own directory, with its ID,
+ * key history and sealed next key beside it (key continuity P8c). Before
+ * that it was [legacyKeyFile] (`endpoint_key.pem`), and the first call moves
+ * it in -- so this app stays the Endpoint it was -- and then removes the old
+ * file: after a rotation it would be a retired key, and moving it in again
+ * would bring back an Endpoint that cannot sign. A key already moved in is
+ * kept, so calling this again is safe.
+ */
+internal fun openThisEndpoint(legacyKeyFile: File): OpenedEndpoint {
+    val legacy = legacyKeyFile.takeIf { it.exists() }?.readText()
+    val opened = openEndpoint(legacy)
+    if (legacy != null) legacyKeyFile.delete()
+    return opened
+}
+
 @Composable
 fun PortalScreen(keyFile: File, pairedFile: File) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    // Which app this is: ISEKAI LMChat (chat) or ISEKAI Companion.
+    // Which app this is: ISEKAI LocalLine (chat) or ISEKAI Companion.
     // Set per app module in res/values; see portal-shared/build.gradle.kts.
     val isCompanionApp = context.resources.getBoolean(R.bool.is_companion)
     val authStore = remember { AuthStore.shared(context) }
 
-    // Endpoint key: generated once, persisted in plain internal storage
-    // (encryption is a nice-to-have this PoC skips, per the plan). `register`
-    // is true only for the launch that actually generates a fresh key.
-    var register by remember { mutableStateOf(false) }
-    var endpointKeyPem by remember {
-        mutableStateOf(
-            if (keyFile.exists()) {
-                keyFile.readText()
-            } else {
-                val pem = generateEndpointKeyPem()
-                keyFile.writeText(pem)
-                register = true
-                pem
-            }
-        )
-    }
-    var endpointId by remember { mutableStateOf(runCatching { endpointIdOf(endpointKeyPem) }.getOrDefault("")) }
+    // Endpoint key: a file the core keeps in this app's own directory, with
+    // its ID and key history beside it (key continuity P8c) -- see
+    // [openThisEndpoint]. Registering it is pairing's business: see [pair].
+    var opened by remember { mutableStateOf(runCatching { openThisEndpoint(keyFile) }) }
+    val endpointId = opened.getOrNull()?.endpointId.orEmpty()
+    // Shown, with a way out: nothing that uses the key works until it opens,
+    // and a key kept before that cannot be read fails the same way each start.
+    val openError = opened.exceptionOrNull()?.let { it.message ?: it.toString() }
 
     val authTokens by authStore.tokens.collectAsState()
     val authWorking by authStore.isWorking.collectAsState()
@@ -415,7 +490,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 auth0Token = "",
                 service = Backend.OLLAMA.service,
                 expectedEndpoint = pairedEndpoint,
-                register = register,
+                register = false,
                 /*
                  * Both of these were fixed inside the FFI and are this app's to
                  * choose now (p2p_sdk_design.md D6). They are passed as "keep
@@ -499,7 +574,71 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         mutableStateOf(if (pairedEndpoint.isEmpty()) "" else "Paired with $pairedEndpoint")
     }
     var statusIsError by remember { mutableStateOf(false) }
+
+    // The two ways on from a key that would not open (#530).
+    fun openAgain() {
+        opened = runCatching { openThisEndpoint(keyFile) }
+    }
+    // A new Endpoint: the server has to be paired with again.
+    fun startAsNewEndpoint() {
+        opened = runCatching {
+            keyFile.delete()
+            forgetEndpoint()
+            openThisEndpoint(keyFile)
+        }
+        if (opened.isSuccess) {
+            // **The pairing goes with the old Endpoint**: the server's grant
+            // names it, not this one. Left in place, LocalLine offered Connect
+            // against a server this key was never paired with.
+            runCatching { pairedFile.delete() }
+            paired = false
+            config = config.copy(expectedEndpoint = "")
+            // Nor is "Paired with <the old server>" left on screen (#532).
+            status = "This app is a new Endpoint now: pair with your server again."
+            statusIsError = false
+        }
+    }
+
     var busy by remember { mutableStateOf(false) }
+
+    // The servers' key histories, cross-checked with Identity each time the
+    // app comes to the front (key continuity P8b): the daily round
+    // `portal-client` keeps in a process that runs all day. The core asks
+    // only about servers last checked a day or more ago, so most resumes send
+    // nothing. A fork it finds makes the next connect fail as `PairAgain`
+    // anyway; this says so before anyone tries. Here, behind the privacy
+    // consent, because it reaches the service.
+    val crossChecking = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event != Lifecycle.Event.ON_RESUME || !crossChecking.compareAndSet(false, true)) {
+                return@LifecycleEventObserver
+            }
+            scope.launch {
+                try {
+                    val found = withContext(Dispatchers.IO) { checkKeyHistories(IDENTITY_URL) }
+                    for (check in found) Log.i(TAG, "key history of ${check.endpoint}: ${check.detail}")
+                    val forked = found.filter { it.pairAgain }
+                    if (forked.isNotEmpty()) {
+                        statusIsError = true
+                        status = forked.joinToString("\n") { "Pair with ${it.endpoint} again: ${it.detail}" }
+                    }
+                } finally {
+                    crossChecking.set(false)
+                }
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+
+    /**
+     * The reply being streamed, while there is one: what Stop cancels.
+     * `busy` is set for the same span, so Pair, Connect and the prompt
+     * field stay locked out exactly as before.
+     */
+    var replyJob by remember { mutableStateOf<Job?>(null) }
 
     /**
      * Whether a session is wanted — true from Connect until Disconnect.
@@ -609,7 +748,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             val s = withContext(Dispatchers.IO) {
                 portalConnect(
                     config = config.copy(auth0Token = token, service = backend.service),
-                    endpointKeyPem = endpointKeyPem,
                     refreshToken = stored?.refreshToken,
                     accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
                     // Any free port: this screen reads it back with localPort().
@@ -679,6 +817,14 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // message stays put instead of being overwritten every few seconds.
             statusIsError = true
             status = "$reason failed: ${e.message}"
+            return Attempt.GiveUp
+        } catch (e: PortalException.PairAgain) {
+            // The server cannot be held to the key kept for it (a forked or
+            // broken key history, or no statement from a server pinned
+            // before). It says the same every time until it is paired again,
+            // which starts its record over -- so stop, as for AuthError.
+            statusIsError = true
+            status = "$reason failed: ${e.message}\nPair with the server again to go on."
             return Attempt.GiveUp
         } catch (e: Exception) {
             statusIsError = true
@@ -935,7 +1081,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         chatLog = chatLog + ("you" to userPrompt) + (who to "")
         prompt = ""
         busy = true
-        scope.launch {
+        replyJob = scope.launch {
             try {
                 val stream = when (target) {
                     Backend.OLLAMA -> askOllamaChatStream(port, targetModel, history, userPrompt, systemPrompt)
@@ -946,6 +1092,20 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     chatLog = chatLog.dropLast(1) + (last.first to last.second + delta)
                 }
             } catch (e: Exception) {
+                // Stop: keep what arrived so far as the reply, and say
+                // nothing more. An empty placeholder goes, so the
+                // conversation does not show (or resend) a blank reply.
+                //
+                // `!isActive` as well as the exception's type: Stop closes
+                // the connection (see closedOnCancel), so the stream can
+                // end in the IOException that close causes rather than in
+                // a CancellationException, and that is no lost connection.
+                if (e is CancellationException || !isActive) {
+                    val last = chatLog.last()
+                    if (last.first == who && last.second.isEmpty()) chatLog = chatLog.dropLast(1)
+                    if (e is CancellationException) throw e
+                    return@launch
+                }
                 val last = chatLog.last()
                 val soFar = if (last.first == who) last.second else ""
                 Log.w("PortalChat", "chat request failed", e)
@@ -954,8 +1114,14 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 chatLog = chatLog.dropLast(1) + (who to soFar) + ("error" to chatFailureText(e, networkJustChanged))
             } finally {
                 busy = false
+                replyJob = null
             }
         }
+    }
+
+    /** Stops the reply being streamed; see the cancellation path in [send]. */
+    fun stopReply() {
+        replyJob?.cancel()
     }
 
     fun pair() {
@@ -964,15 +1130,34 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         scope.launch {
             try {
                 val token = currentAuth0Token()
+                val code = pairingCode.trim()
                 val updated = withContext(Dispatchers.IO) {
-                    pairWithCode(
-                        config = config.copy(auth0Token = token, register = register),
-                        endpointKeyPem = endpointKeyPem,
-                        code = pairingCode.trim(),
-                    )
+                    // **Registered when Identity does not know it** (#542).
+                    // Whether it needed registering used to live only in
+                    // the launch that made the key, so a key made and not
+                    // paired before a restart was never registered, and
+                    // every pairing after it was refused -- shown as a
+                    // sign-in mismatch.
+                    //
+                    // Not registering every time: an Endpoint Identity
+                    // knows would then go through registration's own
+                    // refusals (a rate limit, a tenant's limit) on the way
+                    // to a re-pairing that only needs a token. So issue
+                    // first, and register only on Identity's "could not
+                    // verify" -- its answer for an Endpoint it cannot find.
+                    // The code is not spent by then: the token is issued
+                    // before it is sent. For a key registered in another
+                    // tenant the second try answers the same, and the
+                    // sign-in hint is right.
+                    try {
+                        pairWithCode(config = config.copy(auth0Token = token, register = false), code = code)
+                    } catch (e: PortalException) {
+                        if (!isIdentityCouldNotVerify(e)) throw e
+                        Log.i(TAG, "Identity does not know this Endpoint; pairing again, registering it")
+                        pairWithCode(config = config.copy(auth0Token = token, register = true), code = code)
+                    }
                 }
                 config = updated
-                register = false
                 paired = true
                 // **Re-pairing is the documented recovery from a
                 // stale pairing, so make it land.** The redialer
@@ -1010,11 +1195,21 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     runCatching { pairedFile.delete() }
                 }
                 statusIsError = false
+                // **Say that it just worked, and clear the code.** A
+                // launch already shows "Paired with <ID>" for the
+                // pairing it remembers, so writing those same words
+                // here changed nothing on screen: re-pairing with the
+                // same server looked like nothing happened, and the
+                // spent code stayed in the box as if it were still
+                // waiting (clean-install test, ISK-180). The code is
+                // single use, so there is nothing left to keep it for.
+                pairingCode = ""
                 // A standing grant now -- no listener id to show;
                 // the server's Endpoint ID is what a restart
                 // cannot invalidate.
-                status = "Paired with ${updated.expectedEndpoint}" +
-                    if (kept) "" else " (could not be saved -- this app will ask to pair again next launch)"
+                val next = if (isCompanionApp) " You can now tap Start sharing." else ""
+                status = "Paired just now with ${updated.expectedEndpoint}.$next" +
+                    if (kept) "" else " (Could not be saved -- this app will ask to pair again next launch.)"
             } catch (e: Exception) {
                 statusIsError = true
                 status = "Pair failed: ${signInMismatchHint(e) ?: e.message}"
@@ -1070,9 +1265,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     }
 
     // When each action is allowed. These were on the buttons themselves; they
-    // are here because LMChat reaches them from a menu and a dialog too.
+    // are here because LocalLine reaches them from a menu and a dialog too.
     val canPair = !busy && !connecting && canAuthenticate &&
-        pairingCode.isNotBlank() && session == null
+        pairingCode.isNotBlank() && session == null && openError == null
     // **`canAuthenticate` is new here, and it is not new in spirit.**
     // `paired` could previously only become true by way of a successful Pair,
     // which is gated on it -- so Connect was unreachable while signed out
@@ -1161,6 +1356,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     }
                 }
                 Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
+                openError?.let { why ->
+                    EndpointOpenProblem(why, onTryAgain = ::openAgain, onStartNew = ::startAsNewEndpoint)
+                }
                 LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
                 Button(onClick = { pair() }, enabled = canPair) { Text("Pair") }
 
@@ -1171,12 +1369,14 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+
+                KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
             }
         }
         return
     }
 
-    // --- ISEKAI LMChat ---------------------------------------------------
+    // --- ISEKAI LocalLine ------------------------------------------------
     // The screen is the chat. Above it, one panel says whether there is a
     // connection and offers the one next step (sign in, pair, connect or
     // disconnect); everything else -- account, pairing, this phone's Endpoint
@@ -1187,6 +1387,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     var idDialog by remember { mutableStateOf(false) }
     var detailsDialog by remember { mutableStateOf(false) }
     var modelDialog by remember { mutableStateOf(false) }
+    // Saveable: "Save sealed next key" leaves for the system's file picker,
+    // and an Activity recreated meanwhile has to bring the dialog -- and the
+    // launcher inside it that takes the picker's answer -- back.
+    var keyHistoryDialog by rememberSaveable { mutableStateOf(false) }
 
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
@@ -1206,6 +1410,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         // "Connection details" in the menu.
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             val (dot, headline) = when {
+                // First: nothing below it works until the key opens (#530).
+                openError != null -> MaterialTheme.colorScheme.error to "Endpoint key could not be opened"
                 !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
                 !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
                 session != null -> IsekaiColors.Ok to "Connected"
@@ -1221,6 +1427,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     Box(Modifier.size(10.dp).background(dot, CircleShape))
                     Text(headline, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
                     when {
+                        // The way out is offered just below the panel.
+                        openError != null -> {}
                         !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
                             Text(if (authWorking) "Signing in…" else "Sign in")
                         }
@@ -1271,12 +1479,21 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         text = { Text("This phone's Endpoint ID") },
                         onClick = { menuOpen = false; idDialog = true },
                     )
+                    DropdownMenuItem(
+                        text = { Text("Key history") },
+                        onClick = { menuOpen = false; keyHistoryDialog = true },
+                    )
                 }
             }
         }
 
         // Errors are not left in the menu: a failure the screen doesn't
         // mention reads as the app doing nothing.
+        // **The key first** (#530): with it unopened the ID was blank and Pair
+        // disabled, and nothing on screen said why or offered a way out.
+        openError?.let { why ->
+            EndpointOpenProblem(why, onTryAgain = ::openAgain, onStartNew = ::startAsNewEndpoint)
+        }
         if (statusIsError && status.isNotBlank()) {
             Text(status, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
         }
@@ -1296,7 +1513,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(chatScroll, reverseScrolling = true),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (chatLog.isEmpty()) {
                 Text(
@@ -1305,8 +1522,11 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            for ((who, text) in chatLog) {
-                ChatBubble(who, text)
+            for ((index, entry) in chatLog.withIndex()) {
+                // The newest reply is still being written while a send is:
+                // its fences are read as streaming, and it has no
+                // press-and-hold Copy until it is done.
+                ChatBubble(entry.first, entry.second, streaming = busy && index == chatLog.lastIndex)
             }
         }
 
@@ -1322,7 +1542,11 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 singleLine = true,
                 enabled = localPort != null && !busy,
             )
-            Button(onClick = { send() }, enabled = canSend) { Text("Send") }
+            if (replyJob != null) {
+                Button(onClick = { stopReply() }) { Text("Stop") }
+            } else {
+                Button(onClick = { send() }, enabled = canSend) { Text("Send") }
+            }
         }
     }
 
@@ -1465,60 +1689,149 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         AlertDialog(
             onDismissRequest = { idDialog = false },
             title = { Text("This phone's Endpoint ID") },
-            text = { Text(endpointId, style = MaterialTheme.typography.bodySmall) },
+            text = {
+                Text(
+                    if (openError != null) "None: this app's Endpoint key could not be opened." else endpointId,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            },
             confirmButton = {
-                TextButton(onClick = {
-                    context.getSystemService(ClipboardManager::class.java)
-                        ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
-                    idDialog = false
-                }) { Text("Copy") }
+                TextButton(
+                    onClick = {
+                        context.getSystemService(ClipboardManager::class.java)
+                            ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
+                        idDialog = false
+                    },
+                    enabled = endpointId.isNotEmpty(),
+                ) { Text("Copy") }
             },
             dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
+        )
+    }
+
+    // The same panel as Companion's (P8c covers both portal apps, #530), in a
+    // dialog: LocalLine's screen is the chat.
+    if (keyHistoryDialog) {
+        AlertDialog(
+            onDismissRequest = { keyHistoryDialog = false },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
+                }
+            },
+            confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
         )
     }
 }
 
 /**
- * One chat entry: the person's own messages on the right in teal, the
- * model's on the left in glass with its service named above, errors in red.
+ * This app's Endpoint key would not open: why, and the two ways on (#530).
+ * Shared by both portal apps, so neither is left with a blank Endpoint ID and
+ * a disabled Pair that nothing explains.
+ *
+ * **Starting over is asked first**, as the camera app's reset is (#522): it
+ * deletes the key file -- one that might still be restored from somewhere --
+ * and the key history beside it, and the server has to be paired with again.
  */
 @Composable
-private fun ChatBubble(who: String, text: String) {
-    val mine = who == "you"
-    Box(
-        modifier = Modifier.fillMaxWidth(),
-        contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart,
-    ) {
-        val shape = RoundedCornerShape(
-            topStart = 16.dp,
-            topEnd = 16.dp,
-            bottomStart = if (mine) 16.dp else 4.dp,
-            bottomEnd = if (mine) 4.dp else 16.dp,
+private fun EndpointOpenProblem(why: String, onTryAgain: () -> Unit, onStartNew: () -> Unit) {
+    var confirming by remember { mutableStateOf(false) }
+    Text(
+        "This app's Endpoint key could not be opened: $why",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.error,
+    )
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Button(onClick = onTryAgain) { Text("Try again") }
+        OutlinedButton(onClick = { confirming = true }) { Text("Start as a new Endpoint") }
+    }
+    if (confirming) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text("Start as a new Endpoint?") },
+            text = {
+                Text(
+                    "The key file that would not open is deleted, with its key history, and this " +
+                        "app makes a new key: a new Endpoint, with a new ID. Your server has to " +
+                        "be paired with again. If the key can be put back from somewhere, do " +
+                        "that and tap Try again instead.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = false
+                    onStartNew()
+                }) { Text("Start over", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } },
         )
+    }
+}
+
+/**
+ * One chat message. Your own prompts are bubbles on the right; replies are
+ * plain text across the full width, with no bubble and no name label, so a
+ * long answer fits more words a line (a bubble capped at 85% plus its own
+ * padding left replies only ~70% of the screen). An error keeps a small
+ * "error" label so it isn't told apart by colour alone.
+ */
+@Composable
+private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
+    val mine = who == "you"
+    if (!mine) {
+        val isError = who == "error"
         Column(
-            modifier = Modifier
-                .fillMaxWidth(0.85f)
-                .wrapContentWidth(if (mine) Alignment.End else Alignment.Start)
-                .then(if (mine) Modifier.ownBubble(shape) else Modifier.glass(shape))
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 2.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            if (!mine) {
-                Text(
-                    who,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (who == "error") MaterialTheme.colorScheme.error else IsekaiColors.Mint,
-                )
+            if (isError) {
+                Text(who, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
             }
-            Text(
-                text.ifEmpty { "…" },
-                style = MaterialTheme.typography.bodyMedium,
-                color = when {
-                    who == "error" -> MaterialTheme.colorScheme.error
-                    mine -> IsekaiColors.NavyDeep
-                    else -> MaterialTheme.colorScheme.onSurface
-                },
-            )
+            if (isError || text.isEmpty()) {
+                Text(
+                    text.ifEmpty { "…" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                )
+            } else {
+                // Fenced code (```) shows as a code block; the rest as text.
+                LongPressCopy(text, enabled = !streaming) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (part in splitReply(text, streaming)) {
+                            when (part) {
+                                is ReplyPart.Prose -> Text(
+                                    part.text,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                is ReplyPart.Code -> CodeBlock(part.lang, part.code)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
+    val shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp, bottomStart = 16.dp, bottomEnd = 4.dp)
+    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterEnd) {
+        Box(Modifier.fillMaxWidth(0.85f).wrapContentWidth(Alignment.End)) {
+            LongPressCopy(text, enabled = text.isNotEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .ownBubble(shape)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        text.ifEmpty { "…" },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = IsekaiColors.NavyDeep,
+                    )
+                }
+            }
         }
     }
 }
@@ -1669,6 +1982,162 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
 }
 
 /** Mirrors cameraclient's `LabeledField`, for the same consistent field look. */
+/**
+ * This app's own key history (key continuity P8c): issuing it with a
+ * password, checking that password, and saving the sealed next key off the
+ * phone -- what `portal-client --key-log` offers, rotation aside (P8c-2).
+ * Each read hands the history to the Proxy first if signed in and it has not
+ * taken it yet.
+ */
+@Composable
+private fun KeyHistorySection(
+    config: PortalConfig,
+    endpointId: String,
+    signedIn: Boolean,
+    token: suspend () -> String,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var view by remember { mutableStateOf<KeyHistoryView?>(null) }
+    var said by remember { mutableStateOf<String?>(null) }
+    var busy by remember { mutableStateOf(false) }
+    var password by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+
+    suspend fun withToken(): PortalConfig = config.copy(auth0Token = runCatching { token() }.getOrDefault(""))
+
+    // **One read at a time, the latest** (#532 review): a read started for
+    // the Endpoint before -- waiting on a token, say -- and finishing last
+    // would put that Endpoint's answer back.
+    var reading by remember { mutableStateOf<Job?>(null) }
+
+    fun refresh() {
+        reading?.cancel()
+        reading = scope.launch {
+            val signed = withToken()
+            val read = withContext(Dispatchers.IO) { keyHistory(signed) }
+            view = read
+            if (read.said.isNotEmpty()) said = read.said.joinToString("\n")
+        }
+    }
+
+    /** Off the main thread, one at a time, then read again. */
+    fun act(work: suspend () -> String?) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                work()?.let { said = it }
+            } catch (e: Exception) {
+                Log.e(TAG, "key history", e)
+                said = e.message ?: e.toString()
+            } finally {
+                busy = false
+            }
+            refresh()
+        }
+    }
+
+    // Again on signing in: that is when a history issued offline can be
+    // handed over. And again when the Endpoint changes -- opened after a
+    // failure, or started over -- or the panel goes on describing the key
+    // that was not there (#532).
+    LaunchedEffect(signedIn, endpointId) { refresh() }
+    val saveSealed =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            act {
+                withContext(Dispatchers.IO) {
+                    // A name not there yet: the export never writes over a file.
+                    val staged = File(context.cacheDir, "next-key-${System.nanoTime()}.json")
+                    try {
+                        exportSealedNextKey(staged.absolutePath)
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            staged.inputStream().use { it.copyTo(out) }
+                        } ?: error("could not open the chosen file")
+                    } finally {
+                        staged.delete()
+                    }
+                }
+                "Saved the sealed next key. Keep it, and the password, off this phone."
+            }
+        }
+
+    Text("Key history", style = MaterialTheme.typography.titleSmall)
+    val current = view ?: run {
+        Text("Reading…", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    Text(current.status, style = MaterialTheme.typography.bodySmall)
+    current.rotation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    if (current.keyed && current.unissued) {
+        Text(
+            "Choose a password for this phone's next key. It is needed to replace the key one day, " +
+                "and cannot be recovered: write it down.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        PasswordField("Password", password) { password = it }
+        PasswordField("Password again", again) { again = it }
+        Button(
+            onClick = {
+                val (first, second) = password to again
+                password = ""
+                again = ""
+                act {
+                    withContext(Dispatchers.IO) { issueKeyHistory(first, second) }
+                    "Issued. Save the sealed next key and keep it, with the password, off this phone."
+                }
+            },
+            enabled = !busy && password.isNotEmpty() && again.isNotEmpty(),
+        ) { Text("Issue key history") }
+    } else if (current.held) {
+        PasswordField("Password", password) { password = it }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(
+                onClick = {
+                    val typed = password
+                    password = ""
+                    act { withContext(Dispatchers.IO) { checkKeyHistoryPassword(typed) } }
+                },
+                enabled = !busy && password.isNotEmpty(),
+            ) { Text("Check password") }
+            Button(onClick = { saveSealed.launch("isekai-next-key.json") }, enabled = !busy) {
+                Text("Save sealed next key")
+            }
+        }
+        if (current.refused) {
+            Button(
+                onClick = {
+                    act {
+                        val signed = withToken()
+                        withContext(Dispatchers.IO) { sendKeyHistoryAgain(signed) }.joinToString("\n")
+                    }
+                },
+                enabled = !busy,
+            ) { Text("Send again") }
+        }
+    }
+    if (busy) Text("Working…", style = MaterialTheme.typography.bodySmall)
+    said?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun PasswordField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+    )
+}
+
 @Composable
 private fun LabeledField(
     label: String,
@@ -1793,24 +2262,52 @@ private fun askOllamaChatStream(
         .put("think", false)
         .put("options", JSONObject().put("num_predict", 500))
         .toString()
-    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+    conn.closedOnCancel {
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
 
-    val code = conn.responseCode
-    if (code !in 200..299) {
-        val text = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-        throw RuntimeException("HTTP $code: $text")
-    }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            val text = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+            throw RuntimeException("HTTP $code: $text")
+        }
 
-    conn.inputStream.bufferedReader().useLines { lines ->
-        for (line in lines) {
-            if (line.isBlank()) continue
-            val obj = JSONObject(line)
-            val fragment = obj.optJSONObject("message")?.contentText() ?: ""
-            if (fragment.isNotEmpty()) emit(fragment)
-            if (obj.optBoolean("done", false)) break
+        conn.inputStream.bufferedReader().useLines { lines ->
+            for (line in lines) {
+                if (line.isBlank()) continue
+                val obj = JSONObject(line)
+                val fragment = obj.optJSONObject("message")?.contentText() ?: ""
+                if (fragment.isNotEmpty()) emit(fragment)
+                if (obj.optBoolean("done", false)) break
+            }
         }
     }
 }.flowOn(Dispatchers.IO)
+
+/**
+ * Runs [block], a blocking exchange on this connection, and closes the
+ * connection the moment the calling coroutine is cancelled (Stop).
+ *
+ * Cancelling alone is not enough: [block] sits in a blocking read, which a
+ * coroutine cancel cannot interrupt. That read only ends at the next
+ * fragment, or never while the server is still loading the model (the
+ * first fragment can take ~40 s then). Closing the connection from another
+ * thread ends the read at once, and the server sees the client go, so it
+ * stops generating too.
+ */
+private suspend fun <T> HttpURLConnection.closedOnCancel(block: suspend () -> T): T = coroutineScope {
+    val closer = launch(start = CoroutineStart.UNDISPATCHED) {
+        try {
+            awaitCancellation()
+        } finally {
+            disconnect()
+        }
+    }
+    try {
+        block()
+    } finally {
+        closer.cancel()
+    }
+}
 
 /**
  * The `messages` array both chat APIs take: system prompt, then the earlier
@@ -1871,24 +2368,26 @@ private fun askLemonadeChatStream(
         .put("reasoning_effort", "none")
         .put("max_tokens", 500)
         .toString()
-    conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+    conn.closedOnCancel {
+        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
 
-    val code = conn.responseCode
-    if (code !in 200..299) {
-        val text = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
-        throw RuntimeException("HTTP $code: $text")
-    }
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            val text = conn.errorStream?.bufferedReader()?.use { it.readText() } ?: ""
+            throw RuntimeException("HTTP $code: $text")
+        }
 
-    conn.inputStream.bufferedReader().useLines { lines ->
-        for (line in lines) {
-            if (!line.startsWith("data:")) continue
-            val data = line.removePrefix("data:").trim()
-            if (data == "[DONE]") break
-            val obj = JSONObject(data)
-            obj.optJSONObject("error")?.let { throw RuntimeException(it.optString("message", it.toString())) }
-            val fragment = obj.optJSONArray("choices")?.optJSONObject(0)
-                ?.optJSONObject("delta")?.contentText() ?: ""
-            if (fragment.isNotEmpty()) emit(fragment)
+        conn.inputStream.bufferedReader().useLines { lines ->
+            for (line in lines) {
+                if (!line.startsWith("data:")) continue
+                val data = line.removePrefix("data:").trim()
+                if (data == "[DONE]") break
+                val obj = JSONObject(data)
+                obj.optJSONObject("error")?.let { throw RuntimeException(it.optString("message", it.toString())) }
+                val fragment = obj.optJSONArray("choices")?.optJSONObject(0)
+                    ?.optJSONObject("delta")?.contentText() ?: ""
+                if (fragment.isNotEmpty()) emit(fragment)
+            }
         }
     }
 }.flowOn(Dispatchers.IO)

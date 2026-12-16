@@ -19,14 +19,19 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -37,8 +42,13 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import uniffi.isekai_client_ffi.PathInfo
 
@@ -114,6 +124,17 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
     val isBusyWithCameras by model.isBusyWithCameras.collectAsState()
 
     val context = LocalContext.current
+    // The cameras' key histories, cross-checked with Identity each time the
+    // app comes to the front (key continuity P8b). Here, behind the privacy
+    // consent, because it reaches the service.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) model.crossCheckKeyHistories()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     var showScanner by remember { mutableStateOf(false) }
     var pairingCodeInput by remember { mutableStateOf("") }
 
@@ -204,9 +225,40 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
                 Text("Disconnect")
             }
         }
-        Button(onClick = { model.resetEndpointKey() }, enabled = !connected) {
+        // **Asked first** (#522): one tap threw away the Endpoint, its
+        // pairings and its key history, with nothing to undo it.
+        var confirmReset by remember { mutableStateOf(false) }
+        val keyHistory by model.keyHistory.collectAsState()
+        // A connection that starts while the question is open -- a scheduled
+        // reconnect -- takes it away: the answer would be to a different state.
+        LaunchedEffect(connected) { if (connected) confirmReset = false }
+        Button(onClick = { confirmReset = true }, enabled = !connected) {
             Text("Reset Endpoint key")
         }
+        if (confirmReset && !connected) {
+            // `null` until the history has been read: then it is not known
+            // whether one was issued, and the warning says so.
+            // Issued somewhere, not only held here: a key rotated to, or a
+            // history this phone cannot read, is still a history the reset
+            // throws away (#533 review).
+            val issued = keyHistory?.let { it.keyed && !it.unissued }
+            AlertDialog(
+                onDismissRequest = { confirmReset = false },
+                title = { Text("Reset the Endpoint key?") },
+                text = { Text(resetWarning(uiState.endpointId, issued)) },
+                confirmButton = {
+                    TextButton(onClick = {
+                        confirmReset = false
+                        model.resetEndpointKey()
+                    }) { Text("Reset", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmReset = false }) { Text("Cancel") }
+                },
+            )
+        }
+
+        KeyHistorySection(model)
 
         // --- Account (Auth0) ---------------------------------------------
         Text("Account", style = MaterialTheme.typography.titleMedium)
@@ -301,6 +353,115 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
             model.updateSettings { s -> s.copy(logFilter = it) }
         }
     }
+}
+
+/**
+ * What resetting the Endpoint key throws away, said before it is done
+ * (#522). Mirrors iOS's `resetWarning`.
+ */
+private fun resetWarning(
+    endpointId: String,
+    issued: Boolean?,
+): String =
+    buildString {
+        append("This phone becomes a new Endpoint, and cannot become this one again. ")
+        if (endpointId.isNotEmpty()) append("$endpointId is gone, ")
+        else append("This Endpoint is gone, ")
+        append("and with it every pairing: each camera has to be paired again.")
+        when (issued) {
+            true ->
+                append(
+                    " Its key history goes too, and the sealed next key saved for it -- " +
+                        "on this phone or elsewhere -- is of no use any more.",
+                )
+            null ->
+                append(
+                    " If a key history was issued for it, that goes too, and the sealed next " +
+                        "key saved for it -- on this phone or elsewhere -- is of no use any more.",
+                )
+            false -> {}
+        }
+    }
+
+/**
+ * This phone's own key history (key continuity P8c): issuing it with a
+ * password, checking that password, and saving the sealed next key off the
+ * phone. What `camera-client`'s "Key history" panel offers, rotation aside
+ * (P8c-2).
+ */
+@Composable
+private fun KeyHistorySection(model: ViewerModel) {
+    val view by model.keyHistory.collectAsState()
+    val said by model.keyHistoryMessage.collectAsState()
+    val busy by model.keyHistoryBusy.collectAsState()
+    var password by remember { mutableStateOf("") }
+    var again by remember { mutableStateOf("") }
+    val saveSealed =
+        rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri != null) model.exportSealedNextKey(uri)
+        }
+
+    Text("Key history", style = MaterialTheme.typography.titleMedium)
+    val current = view
+    if (current == null) {
+        Text("Reading...", style = MaterialTheme.typography.bodySmall)
+        return
+    }
+    Text(current.status, style = MaterialTheme.typography.bodySmall)
+    current.rotation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+    if (current.keyed && current.unissued) {
+        Text(
+            "Choose a password for this phone's next key. It is needed to replace the key one day, " +
+                "and cannot be recovered: write it down.",
+            style = MaterialTheme.typography.bodySmall,
+        )
+        PasswordField("Password", password) { password = it }
+        PasswordField("Password again", again) { again = it }
+        Button(
+            onClick = {
+                model.issueKeyHistory(password, again)
+                password = ""
+                again = ""
+            },
+            enabled = !busy && password.isNotEmpty() && again.isNotEmpty(),
+        ) { Text("Issue key history") }
+    } else if (current.held) {
+        PasswordField("Password", password) { password = it }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Button(
+                onClick = {
+                    model.checkKeyHistoryPassword(password)
+                    password = ""
+                },
+                enabled = !busy && password.isNotEmpty(),
+            ) { Text("Check password") }
+            Button(onClick = { saveSealed.launch("isekai-next-key.json") }, enabled = !busy) {
+                Text("Save sealed next key")
+            }
+        }
+        if (current.refused) {
+            Button(onClick = { model.sendKeyHistoryAgain() }, enabled = !busy) { Text("Send again") }
+        }
+    }
+    if (busy) Text("Working...", style = MaterialTheme.typography.bodySmall)
+    said?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun PasswordField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+    )
 }
 
 @Composable

@@ -24,6 +24,13 @@ final class PrivacyConsentStore: ObservableObject {
         needsAgreement = agreed != policy.version
     }
 
+    /// Whether this install has agreed to `policy`, for what runs outside
+    /// the gate the cover puts up -- a `.task` or a foreground hook starts
+    /// whether or not the cover is showing.
+    static func hasAgreed(to policy: PrivacyPolicy = privacyPolicy()) -> Bool {
+        UserDefaults.standard.string(forKey: versionKey) == policy.version
+    }
+
     func agree(language: String) {
         let defaults = UserDefaults.standard
         defaults.set(policy.version, forKey: Self.versionKey)

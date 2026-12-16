@@ -23,7 +23,9 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use camera_core::{load_or_generate_key, Credential, InitiatorSession, P2pConfig, ServerCommand};
+use camera_core::{
+    load_or_generate_endpoint, Credential, InitiatorSession, P2pConfig, ServerCommand,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -54,7 +56,7 @@ fn should_register(key_path: &std::path::Path) -> bool {
 
 fn config(auth0: &str, identity: &str, proxy: &str, protocol: &str, key_path: &str) -> P2pConfig {
     let key_path = std::path::Path::new(key_path);
-    // Read before load_or_generate_key creates the file.
+    // Read before load_or_generate_endpoint creates the file.
     let register = should_register(key_path);
     P2pConfig {
         identity_url: identity.to_owned(),
@@ -64,7 +66,7 @@ fn config(auth0: &str, identity: &str, proxy: &str, protocol: &str, key_path: &s
         protocol: protocol.to_owned(),
         device_name: Some("relay-e2e".to_owned()),
         token_ttl: None,
-        key: load_or_generate_key(key_path).expect("load/generate key"),
+        endpoint: load_or_generate_endpoint(key_path).expect("load/generate key"),
         narrowing: Default::default(),
     }
 }
@@ -131,7 +133,7 @@ async fn run(auth0: &str, identity: &str, proxy: &str, protocol: &str) -> anyhow
 
     // --- Initiator side: its Endpoint id is what the server authorizes. ---
     let client_cfg = config(auth0, identity, proxy, protocol, "e2e-client.pem");
-    let client_endpoint = client_cfg.endpoint_id();
+    let client_endpoint = client_cfg.endpoint_id().to_owned();
 
     // Step 2: server issues a capability for the initiator's Endpoint.
     let capability = command(&server.commands, |reply| ServerCommand::IssueCapability {

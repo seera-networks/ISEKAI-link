@@ -5,7 +5,7 @@
 # so /rust/target above doesn't cover its build output.
 /rust/portal-client-ffi/target
 
-# Private keys any of these tools writes with `load_or_generate_key` or
+# Private keys any of these tools writes with `load_or_generate_endpoint` or
 # `endpoint_cert::load_or_generate_cert_key`. Long-lived secrets — never commit.
 #
 # **Listed by shape as well as by name, deliberately.** This block used to be
@@ -22,6 +22,23 @@
 # even be attempted.
 !android/camera/src/main/assets/cacert.pem
 !android/portal-shared/src/main/assets/cacert.pem
+# The Endpoint ID `load_or_generate_endpoint` stores beside each key. Not a
+# secret, but this machine's state like the key it belongs to.
+*.pem.id
+# Beside each key, its key history and its next key sealed under a password
+# (`isekai_p2p::key_continuity`). The sealed key is key material whatever its
+# password. An exported copy is covered as far as its name ends the way the
+# camera's default and docs/portal.md's example do. A rotation in progress
+# keeps the key it moves to in plaintext (`key_continuity::rotation`).
+*.pem.key-log.json
+*.pem.next-key.json
+*.pem.rotation.json
+# Whatever the key's own name: it is the plaintext seed. And the temporary
+# files a write of it goes through, should a crash leave one.
+*.rotation.json
+*.rotation.json.*.tmp
+*.rotation.lock
+*next-key.json
 #
 # **Nobody has written down where the bundle came from or as of when.** Both
 # copies are byte-identical (sha256 6d84ab71cb72...); the first arrived with

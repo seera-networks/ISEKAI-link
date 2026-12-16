@@ -25,7 +25,7 @@ use axum::response::{IntoResponse, Json, Response};
 use axum::routing::post;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use isekai_p2p_core::endpoint::EndpointKey;
+use isekai_p2p_core::endpoint::EndpointIdentity;
 use isekai_p2p_core::https::HttpsTransport;
 use isekai_p2p_core::identity::{
     Binding, IdentityAuth, IdentityClient, NewEnrollmentKey, RevokeAuth, RevokeReason,
@@ -131,7 +131,7 @@ async fn enrolling_carries_the_key_in_the_body_and_no_authorization() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let challenge = client
         .enroll_challenge(enrolment("enr1_SECRET"), &key)
         .await
@@ -198,7 +198,7 @@ async fn enrolling_sends_the_public_key_only() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     client
         .enroll_challenge(enrolment("enr1_SECRET"), &key)
         .await
@@ -237,7 +237,7 @@ async fn a_minimal_enrolment_response_is_enough() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let challenge = client
         .enroll_challenge(enrolment("enr1_S"), &key)
         .await
@@ -288,10 +288,10 @@ async fn renewing_mints_one_assertion_and_signs_a_pop() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let auth = enrolment("enr1_SECRET").with_assertion("OIDC.JWT");
     let challenge = client
-        .refresh_challenge(auth, &key.endpoint_id())
+        .refresh_challenge(auth, key.endpoint_id())
         .await
         .expect("refresh challenge");
     let token = client
@@ -374,10 +374,10 @@ async fn a_renewal_repeats_the_lease_selector() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let auth = enrolment("enr1_SECRET").with_assertion("OIDC.JWT");
     let challenge = client
-        .refresh_challenge(auth, &key.endpoint_id())
+        .refresh_challenge(auth, key.endpoint_id())
         .await
         .expect("refresh challenge");
     let gateways = vec!["ep:r1".to_owned()];
@@ -415,9 +415,9 @@ async fn renewing_on_auth0_still_uses_the_header() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     client
-        .refresh_challenge(IdentityAuth::Auth0("AUTH0_AT"), &key.endpoint_id())
+        .refresh_challenge(IdentityAuth::Auth0("AUTH0_AT"), key.endpoint_id())
         .await
         .unwrap();
 
@@ -503,7 +503,7 @@ async fn self_revocation_sends_no_assertion_and_no_reason() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let revoked = client
         .revoke_endpoint(
             RevokeAuth::Enrollment {
@@ -658,7 +658,7 @@ async fn a_full_key_hands_back_the_wait_it_was_given() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let err = client
         .enroll_challenge(enrolment("enr1_S"), &key)
         .await
@@ -682,7 +682,7 @@ async fn a_refusal_without_a_wait_reports_none() {
     );
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let err = client
         .enroll_challenge(enrolment("enr1_S"), &key)
         .await
@@ -770,7 +770,7 @@ async fn a_sub_bound_key_carries_the_auth0_token_too() {
         .with_state(captured.clone());
 
     let client = serve(app).await;
-    let key = EndpointKey::generate();
+    let key = EndpointIdentity::generate();
     let auth = enrolment("enr1_SECRET").with_auth0("AUTH0_AT");
     let challenge = client.enroll_challenge(auth, &key).await.unwrap();
     client

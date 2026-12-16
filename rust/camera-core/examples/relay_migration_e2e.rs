@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use camera_core::{
-    load_or_generate_key, Credential, InitiatorSession, P2pConfig, PathEvent, ServerCommand,
+    load_or_generate_endpoint, Credential, InitiatorSession, P2pConfig, PathEvent, ServerCommand,
     VideoRecvOptions,
 };
 use isekai_p2p::agent::RelayOptions;
@@ -78,7 +78,7 @@ fn config(auth0: &str, identity: &str, proxy: &str, protocol: &str, key_path: &s
         protocol: protocol.to_owned(),
         device_name: Some("relay-migration-e2e".to_owned()),
         token_ttl: None,
-        key: load_or_generate_key(key_path).expect("load/generate key"),
+        endpoint: load_or_generate_endpoint(key_path).expect("load/generate key"),
         narrowing: Default::default(),
     }
 }
@@ -144,7 +144,7 @@ async fn run(auth0: &str, identity: &str, proxy: &str, protocol: &str) -> anyhow
 
     // --- Initiator side ---
     let client_cfg = config(auth0, identity, proxy, protocol, "e2e-client.pem");
-    let client_endpoint = client_cfg.endpoint_id();
+    let client_endpoint = client_cfg.endpoint_id().to_owned();
 
     let capability = command(&server.commands, |reply| ServerCommand::IssueCapability {
         allowed_endpoint: client_endpoint.clone(),

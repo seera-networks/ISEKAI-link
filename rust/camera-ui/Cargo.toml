@@ -13,3 +13,7 @@ edition = "2021"
 camera-core = { workspace = true }
 egui = { workspace = true }
 tracing = { workspace = true }
+# The key history's panel (`key_log`): its work runs in tasks beside the
+# window, and the passwords it takes are wiped when dropped.
+tokio = { workspace = true }
+zeroize = { workspace = true }

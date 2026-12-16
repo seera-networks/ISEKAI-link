@@ -292,7 +292,7 @@ pub async fn open<T: ControlPlaneTransport>(
         // this Endpoint away. The relay leg reads it at bind time for the same
         // reason.
         &proxy.endpoint_token(),
-        &cfg.key,
+        &cfg.endpoint,
         forward_to,
         ticket.as_deref(),
         RelayOptions::default(),

@@ -24,7 +24,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import java.time.Instant
@@ -131,11 +130,7 @@ fun PrivacyConsentScreen(store: PrivacyConsentStore) {
                         .weight(1f)
                         .verticalScroll(rememberScrollState()),
             ) {
-                Text(
-                    text,
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall,
-                )
+                PolicyMarkdown(text, modifier = Modifier.fillMaxWidth())
             }
 
             HorizontalDivider()

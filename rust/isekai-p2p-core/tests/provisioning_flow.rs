@@ -15,7 +15,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use isekai_p2p_core::endpoint::EndpointKey;
+use isekai_p2p_core::endpoint::EndpointIdentity;
 use isekai_p2p_core::proxy::{
     ControlPlaneTransport, HttpResponse, ProvisioningBinding, ProvisioningBounds, ProxyClient,
     ProxyError,
@@ -102,7 +102,7 @@ impl ControlPlaneTransport for MockProxy {
 }
 
 fn client(mock: MockProxy) -> ProxyClient<MockProxy> {
-    ProxyClient::new(mock, EndpointKey::generate(), "ENDPOINT.TOKEN")
+    ProxyClient::new(mock, EndpointIdentity::generate(), "ENDPOINT.TOKEN")
 }
 
 // ---- §8.13.3 ----

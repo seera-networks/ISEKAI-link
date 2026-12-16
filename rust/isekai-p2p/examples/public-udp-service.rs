@@ -125,7 +125,7 @@ async fn main() -> anyhow::Result<()> {
         protocol: "isekai-portal-v1".to_owned(),
         device_name: Some("public-udp-service".to_owned()),
         token_ttl: None,
-        key: isekai_p2p::load_or_generate_key(&args.key)?,
+        endpoint: isekai_p2p::load_or_generate_endpoint(&args.key)?,
         narrowing: Default::default(),
     };
 
@@ -156,7 +156,7 @@ async fn main() -> anyhow::Result<()> {
             // hours, still advertising the target that was asked for last time.
             idempotency_key: &format!(
                 "public-udp-service:{}:{target}:{}",
-                cfg.key.endpoint_id(),
+                cfg.endpoint_id(),
                 args.ttl.map(|t| t.to_string()).unwrap_or_default(),
             ),
             region: args.region.as_deref(),

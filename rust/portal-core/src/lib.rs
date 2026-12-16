@@ -35,11 +35,16 @@ pub mod config;
 /// The privacy policy, and refusing to run until it is agreed to.
 pub mod consent;
 pub mod datagram;
+/// The Endpoint key: `--key`, and `--key-alg` for what a new one is.
+pub mod endpoint_key;
 pub mod frame;
 /// What a Gateway is willing to be told (`docs/portal_gateway_plan.md` P0).
 pub mod gateway;
 /// Keeping a Provisioning Key's Grant alive while the work runs.
 pub mod grant;
+/// This Endpoint's own key history: `--key-log`, and handing it over at start.
+#[cfg(feature = "key-log")]
+pub mod key_log;
 pub mod login;
 /// The `[network]` section both binaries' configuration files carry.
 pub mod network;

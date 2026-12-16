@@ -34,3 +34,5 @@ tracing = { workspace = true }
 # read RUST_LOG on, so without this the client is unobservable in the field.
 tracing-subscriber = { workspace = true }
 uniffi = { version = "0.28", features = ["cli"] }
+# Wiping the key-history password once it has been used.
+zeroize = { workspace = true }

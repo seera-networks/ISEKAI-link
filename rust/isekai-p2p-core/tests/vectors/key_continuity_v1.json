@@ -1,0 +1,81 @@
+{
+  "about": "Byte-level test vectors for key continuity (Proxy spec 8.6.6, #470). Computed independently of the Rust code by gen.py-equivalent Python (hashlib, cryptography). EC public keys derive from the P-256 scalars given in hex; no private key is needed to check anything here.",
+  "keys": {
+    "k0": {
+      "scalar_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "AhfmF_C2RDkoJ4-WmZ5pojpPLBUr321s32bluAKC1O0",
+        "y": "GUp968uXcS0t2jyoWqh2Wlb0X8dYWZZS8ol8ZTBuV5Q"
+      },
+      "jkt": "OEurnbzOGbRad4qOD9lNK8VYMQGvg5cmLnVKeydAqL4",
+      "endpoint_id": "ep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af",
+      "next_digest": "l37Qdco1asUPtucguupoBUVO9WhMigq4b7FLiVpRmN4"
+    },
+    "k1": {
+      "scalar_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "1lqTl3yqPRsIGFL_V6eeRl8WYFdzBLrq1QXdOkhYnPM",
+        "y": "UBheiVNy32Ih6joTdVfkc_3bZ1XwW9UHw8Uz_OnJEoU"
+      },
+      "jkt": "IYSTfWVkEEZyrkea6dxuW3QW2EKDRcVFfBIUXpYO0Rc",
+      "next_digest": "VbhfQ0IwfQO9ipUCQjk5eLk9C-hStbyWz13ChDNXIwc"
+    },
+    "k2": {
+      "scalar_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+      "jwk": {
+        "kty": "EC",
+        "crv": "P-256",
+        "x": "UadYCDOJjqGxg8vXNQpAmQeMbvHB4Y6XDNdoMDXyXn0",
+        "y": "ARBSJxKwtafP8IFoVIaYSpTmgx7axG5zYPqdg0p6gaE"
+      },
+      "jkt": "iAzi3C-OjPVWNyPopGebSBzQGxyqWSYHSp2clxH5mSI",
+      "next_digest": "45zbRcB4H6wqf_BZsKBuaRl2RSE01b66wIrX4jjuurw"
+    },
+    "akp": {
+      "note": "pub is 1952 deterministic bytes, not a valid ML-DSA-65 key",
+      "jwk": {
+        "kty": "AKP",
+        "alg": "ML-DSA-65",
+        "pub": "4A4rJIjcxQy8hOtfT_r7V8DF1hyvY5Sbda5wBYNV_yFvQ3C-H7aL1Rk-n4I3rxlaUmwfxrXtE4QsNvFTQdFtWD8PjXApqQPJ78sGNphbGCvvvNFRs9OU9sSx0wIeO2H1UK6LsF_gt92cX_-35mWnCwv79ZctKqYvWrSHmadcERm8w8CUgvAkW5LlyvgvwCrDsv90mNM46hpHFsqt9d82TeZarHDwy0pFKkvS6Sq9nccEyqFqgLS2hRogJqqmcTaYmwGg5diSn5hPRDNkV6O8uG5K2Ff6EGW2s3zGkzwEwLZBsA5vsIJjIW8KdCRrwI-naiKiID-aRMAfRQOdVA5ojZjjH12Jg0XLbU54inQtg1acqied7h8jv3r_xbLb4bgzOKEpwJXGie38jEr-FjCf_2boUG07x5OqW7Of6URTYn6O5WS1PO65w4JsN_vxw03-U5DNxPvuAjYrfHffk2EPrjsOI0nVvn4hpk581X4jjswzzMBvPKtvnttjaJ-augaBGIYJ7eXm0lyjG1vp8Iay0pysf9ZjX7D2Dn9eSKghWeI9Zz_T_wOuHXmOB84695mOdSZKA6d0OPBFfmvS_hHRMR7dpGZ44GJgY4kNSaLvKXYuIqShhHnwbYqeEwWskqMM-78EBJjeiCLf3-iJRS1giz3Yt0N5t8M8YdVuivKqvJD52r0Uatl3S1SMmwbZWSQCgYRUL48ewLVJxtY6lAhi0msp7IP2byEcMDtRe1DUhXR6O9VL1G31JcI4eGudgfbkS8RxEvswXplBP5OmFG_PEKsf_GrkqeVKsNzD-ip7AhCeKwpWXxuh4serYT1HV5xrPu7-QG1qiVXkS4EmygaC-ljtxkNSxkRcJcBgZy56sD5UTKzF9QAjhzFFWyklZ3-gKi558a-noTaCqiMvRg3X-g2_8kd_Qs3dwmLx2OhvqGdkenKL4DJN7w0OqKRxwLoXSE-NKzYt-GeLSc8Ou0tvAW0c0q8-B5wQlz41ecVOxeMO2QcAZkSUuQSJRLfbO3kjVxZP23vrdq7CEGhH17eDtnDctGFSLU0ja7MQseFq7Y54a1LZ7ZR5AuNSMDe9vspd_mpzxRYz4A93aEBkN71ofIGOsgVlnpXH_q0T_sCBk-JHLSolDspAS0FoqdIwjcAzxBEc6cJHcxDwxDmjPa4NIgpK4cc0GF0GgPR1JWKASxK85a4csZ2-Y-6ydeZeznsat7fF9pwoMoYEVsO8ZnZo4VsTgLDw1XVmiy8jLN698uoX2x5uLReYE_cWWeIwTORj_GcPGc2lTtIH6kNnK8ncZrkNEbmIC_HYWrKb6CB-B90iXycdhCCXmz3tC_DtkcKRRox7oj8lIP9gtnkS39NSWcpcaCqDf9u5xJv-dMaUJUYxEnhnci_nCAWe1Lb2QJf8CoYB4COrl9Y5l5RlfKiOBXUqEL_xoDxZmf_VVK1vmLCnd-kUOgRWDnvm6GaATKWLWE_TakbhrZq9YxqTdWpMQ3VIBdXoacA8caGzB_Xo3ei4jqmlf4fE1h0rA6l8arjHJ9JNz0pegfEiKF5MZtF1VBAav7OOg8-Wyh-xUf2prDmw_nmJk5Q4u_Ae8IPKWMtFYAXnrKXERevPal1ZgzDKOhesp1BiMqgTCsjGupZFDMbtIO5UBhEeRLVjiu7WiJwD5jEcfNF2pthfPqO3bH5eXiP4q2rfutNZEnKhQE4i5YKi6rDvvC_t-SOBqYiIBKUY4Te5Su0e_VOsa01oy1BntaYCBaE4WiO_a5295KpbAcZsXBndvGRnUR7UH3fpP-VsLnBTZ5URsvhvw4Wyalqdoq1Z-zCULQFEDnHqib21e8_1n2pAWh2igJgmPNGTmkKDcySfn14lKWrNH4sPlSu7o2xEe2zUt_jNJM8VFlfHPzCsNGGEq-12_9g-chYRY2kkU84bTIJs2GKaM0EOl8cnlCqhgusimGb69Je3y3f635F1dkOp-IWqIpn1YYtnKVesSH1No_5qYLjY-vQH-mmoeebUiEhWM67959JENowen5fBHYuYfAdYx6thvIh04GvtGGB6H2VH0QYB9xKHUfHkz60Q10O_ChZrgXfGHZ2Z3KsvJWyO6B6w9dnn-FNYpSUF2xk9UK-noqjJv03KfGqdaWNdkM1chH0b8Wu1BHg28fZs8pnGQIQ0yQQHMGYqBJJZzOgfSZSBXUrFjkylzHgGOf0N5BuboXSY3GKIZ9CIN4kspsR_27XFQ9BhbbsFcP_DaGDytYWm6gXtsWvsJPUH3Ny1Z_xbwwtYlp94LpIPRzavb8D-zBVCbbs3doQ9yhwTu_im-_KBWCB3YuTpKBnGBLZ7TYdfGxSqDi24BzHJSdwFhVUJJ4fkCrpNrWmqJiA4NiTDNZtM71oZ7ez2YIoJ8FHR0AnmPapDKSrH2Y5ANLEjwILVST-z0YxMdc_1PzlEXS0ZYfEoCc5IkMxMFQmavCQbJeVp-97DgBV_dVOBWOSb3zRgG8cWFEFOB2-weTWgBvb-Np6UuiHf51_bIOfQTXV27HS4GtTplyzFuMjpSKBFhs1yO_Tde4-ar0N4CW0bEARfgLmEKvJnhnlU3scDDrt5JKl3NXaM2YLHWejw9vY"
+      },
+      "jkt": "xHX10FoYMUEXEGKz9Jc1EIrS2MH4htkF8Eoum3Ow_zE",
+      "next_digest": "itN11wUw7Rd5JL-PNTvMxK5gRhgWEvcuHIWQOu8nR9A"
+    }
+  },
+  "rotation_signing_input": [
+    {
+      "case": "seq 1, key unchanged, committing to k1",
+      "endpoint_id": "ep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af",
+      "seq": 1,
+      "prev": "k0",
+      "new": "k0",
+      "next": "k1",
+      "text": "isekai-endpoint-key-rotation-v1\nep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af\n1\nOEurnbzOGbRad4qOD9lNK8VYMQGvg5cmLnVKeydAqL4\nOEurnbzOGbRad4qOD9lNK8VYMQGvg5cmLnVKeydAqL4\nVbhfQ0IwfQO9ipUCQjk5eLk9C-hStbyWz13ChDNXIwc"
+    },
+    {
+      "case": "seq 2, k1 becomes head, committing to the ML-DSA key",
+      "endpoint_id": "ep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af",
+      "seq": 2,
+      "prev": "k0",
+      "new": "k1",
+      "next": "akp",
+      "text": "isekai-endpoint-key-rotation-v1\nep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af\n2\nOEurnbzOGbRad4qOD9lNK8VYMQGvg5cmLnVKeydAqL4\nIYSTfWVkEEZyrkea6dxuW3QW2EKDRcVFfBIUXpYO0Rc\nitN11wUw7Rd5JL-PNTvMxK5gRhgWEvcuHIWQOu8nR9A"
+    }
+  ],
+  "seal_associated_data": [
+    {
+      "endpoint_id": "ep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af",
+      "seq": 1,
+      "text": "isekai-endpoint-next-key-seal-v1\nep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af\n1"
+    },
+    {
+      "endpoint_id": "ep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af",
+      "seq": 10,
+      "text": "isekai-endpoint-next-key-seal-v1\nep:2545a24b0d8480aba099822ea18c90f9ec4520826d76a3414c6edde13427e3af\n10"
+    }
+  ]
+}

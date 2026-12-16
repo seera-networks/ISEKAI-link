@@ -131,8 +131,9 @@ public deployment:
 Tick **`Register endpoint on open`** the first time, when the key is new — that
 is what introduces this device to the Identity API. Leave it off afterwards.
 
-**Keep `camera-server-endpoint.pem`.** A new key is a new Endpoint ID, and every
-device paired against the old one stops being able to connect.
+**Keep `camera-server-endpoint.pem`**, and the `camera-server-endpoint.pem.id`
+written beside it. A new key is a new Endpoint ID, and every device paired
+against the old one stops being able to connect.
 
 Press **`🔌 Open`**. The app creates its Peer Listener and reports:
 
@@ -171,6 +172,11 @@ Read the code to whoever should be let in, or let them scan the QR. It counts
 down on screen and can be redeemed once; asking again replaces it, so an unused
 code is not something to clean up.
 
+**The QR is the stronger of the two.** It carries the camera's whole Endpoint ID
+beside the code (`isekai://pair?code=…&ep=ep:…`), and a viewer that reads it
+refuses the pairing if the proxy pairs it with any other Endpoint. A code typed
+in still pairs, but which camera it belongs to is then the proxy's word.
+
 ---
 
 ## 3. Pair the viewer, once
@@ -181,7 +187,10 @@ first time.
 
 Under **`Cameras`**, type or paste the code into **`Pairing code:`** and press
 **`Pair`**. A scanned `isekai://pair?code=…` URI works, and so do the eight
-characters with or without the dash.
+characters with or without the dash. A URI that names the camera's Endpoint
+(`&ep=ep:…`) is held to it: if the proxy pairs the viewer with anything else, the
+pairing is refused and nothing is recorded. The mobile viewers do not pass the ID
+on yet.
 
 **That is the last time anything has to be carried across.** What pairing makes
 is a *grant*, and a grant belongs to the camera's **Endpoint**, not to the
@@ -287,12 +296,62 @@ Written next to wherever the app was started, and `0600`.
 | File | What it is |
 | --- | --- |
 | `camera-server-endpoint.pem` | The camera's Endpoint key. **A long-lived secret; do not copy it anywhere.** |
+| `camera-server-endpoint.pem.id` | The camera's Endpoint ID, derived from its first key and kept. Not a secret; keep it with the key. |
 | `camera-server-endpoint-video-tls.pem` | The TLS key for the video connection. **Generated on the device and never sent.** |
 | `camera-server-auth0.json` | The saved sign-in. A refresh token mints access tokens until it is revoked. |
+| `camera-server-endpoint.pem.key-log.json` | The camera's key history, once issued: what lets its key be replaced without every viewer refusing it. |
+| `camera-server-endpoint.pem.next-key.json` | The camera's **next key, sealed under a password** that is stored nowhere. Key material; keep it with the key. |
+| `camera-server-endpoint.pem.rotation.json` | A key rotation under way. **Holds the key moved to in plaintext**: keep it with the key. Gone once the rotation is done. |
 | `camera-client-endpoint.pem` | The viewer's Endpoint key. |
+| `camera-client-endpoint.pem.id` | The viewer's Endpoint ID. |
+| `camera-client-endpoint.pem.key-log.json`, `.next-key.json`, `.rotation.json` | The viewer's own key history, sealed next key and key rotation, as the camera's above. |
 | `camera-client-auth0.json` | The viewer's saved sign-in. |
 
-`.gitignore` ignores `*.pem`, so none of these can be committed by accident.
+`.gitignore` ignores `*.pem`, `*.pem.id` and the two key-history files, so none
+of these can be committed by accident.
+
+**Issue the camera's key history once**, under *Key history* in the window once
+the camera is open. Until it is issued, whoever holds the camera's original key
+can write it instead, and the window and the log say so. Issuing asks for a
+password twice: it seals a new next key, the one a later replacement of the key
+is signed with, and it is not stored anywhere. **Lose it and the history cannot
+be continued, and the viewers have to pair again.** *Check password* confirms
+you still have it, and says what kind of key it is (ML-DSA-65; an EC key from a
+pre-release build cannot be moved to, and the window says so); *Export* copies the sealed key, which opens only with the
+password, to a new file for keeping off the camera. The history is handed to the proxy and to
+Identity, and sent again each time the camera opens until both hold it --
+except to a carrier that refuses it for good (Identity, for an ephemeral
+Endpoint), which the window shows and which is not sent it again unless you
+press *Send again*.
+
+*Rotate key* moves the camera to its sealed next key, an ML-DSA-65 key, which
+the password opens; a new next key is sealed under the same password. **It
+sends nothing**: the next time the camera opens, before it stands up, the
+history goes to the proxy and Identity is asked to switch, and from then on the
+camera signs with the new key. At the first open after the old key's tokens
+have run out (a quarter of an hour, or an hour), the new key is written over the
+old one and the rotation file goes. So close and open the camera after
+rotating, and once more later. A step that fails is shown in the log and tried
+again at the next open, and the window says where the rotation stands. It needs
+an Identity that takes ML-DSA-65 keys; until it does, the rotation waits with
+the proxy already serving the new key, and the camera signing in with the old
+one.
+
+**The viewer's key has a history too**, under *Key history* below the
+*Connect* button, with the same buttons. Nothing checks a viewer's key against
+it yet -- cameras do not pin the viewers that connect -- but issue it anyway:
+only what is signed from seq 1 on protects the key, so a camera that starts
+pinning viewers later can trust a history issued before then. For the viewer,
+**a connect is the next open**: it carries a rotation on before connecting, and
+hands the history over beside the connection. So after *Rotate key*, connect
+once, and once more after a quarter of an hour. The viewer holds no
+certificate, so its history goes to the proxy without a statement about one.
+
+The viewer also keeps `camera-peers.json` in the per-user configuration directory, beside
+the privacy consent: the cameras it paired with, how far each camera's key has
+moved on, and which it has connected to with their key pinned. **A camera pinned
+once is refused from then on without its signed statement.** An older
+`paired-endpoints.json` there is still read, and is no longer written.
 
 **The video TLS key never leaves the device.** Only a certificate request goes
 out — a public key and a name. The relay carries the video's ciphertext, so a

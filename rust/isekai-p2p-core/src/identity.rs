@@ -28,12 +28,13 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::endpoint::EndpointKey;
+use crate::endpoint::{EndpointIdentity, EndpointSigner};
 use crate::pop;
 use crate::proxy::ControlPlaneTransport;
 
@@ -264,7 +265,7 @@ pub enum RevokeAuth<'a> {
         /// **This Endpoint and no other.** The PoP signed with it is the
         /// proof, so a leaked enrolment key alone stops nothing — not the
         /// other Endpoints it grew, and not an attended one.
-        endpoint: &'a EndpointKey,
+        endpoint: &'a EndpointIdentity,
     },
 }
 
@@ -274,6 +275,96 @@ pub struct Challenge {
     pub challenge_id: String,
     pub challenge: String,
     pub expires_at: String,
+}
+
+/// Response of `POST /v1/endpoints/{id}/keys/rotate` (§8.12.2).
+///
+/// **The new Endpoint Token rides in the same object**, flattened: after a
+/// rotation the old key can no longer get one (§4.4.4), and going to §8.2.1
+/// with the new key would drop the narrowing.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Rotated {
+    /// The key now current.
+    pub key: RotatedKey,
+    /// The key retired. **Absent for a rotation that keeps the key** -- the
+    /// seq 1 that only sets up the commitment, where nothing retired.
+    #[serde(default)]
+    pub previous_key: Option<RetiredKey>,
+    /// What became of the rotation statement.
+    pub key_log: StatementAccepted,
+    /// The Endpoint Token bound to the current key.
+    #[serde(flatten)]
+    pub token: EndpointToken,
+}
+
+/// [`Rotated::key`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct RotatedKey {
+    pub thumbprint: String,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub activated_at: Option<String>,
+}
+
+/// [`Rotated::previous_key`].
+#[derive(Debug, Clone, Deserialize)]
+pub struct RetiredKey {
+    pub thumbprint: String,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub retired_at: Option<String>,
+    /// Until when tokens bound to the retired key are still accepted: keep
+    /// the key until then, and discard it after.
+    pub pop_accepted_until: String,
+}
+
+/// [`Rotated::key_log`].
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub struct StatementAccepted {
+    /// The seq of the statement received.
+    pub seq: u64,
+    /// **`false` is a resend of bytes already held, and a success.**
+    pub stored: bool,
+}
+
+/// The body of `POST /v1/endpoints/{id}/keys/rotate`.
+///
+/// **A struct rather than `json!`** so that the statement goes out as the
+/// bytes it was signed into: `json!` would parse it into a `Value` and write
+/// it again, and Identity keeps and serves what it receives (§8.12.7).
+#[derive(Serialize)]
+struct RotateBody<'a> {
+    challenge_id: &'a str,
+    timestamp: &'a str,
+    old_key_signature: String,
+    new_key_signature: String,
+    rotation_statement: &'a RawValue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<i64>,
+    /// The enrolment credential, when that is what authorizes this, and the
+    /// narrowing.
+    #[serde(flatten)]
+    extra: Value,
+}
+
+/// The declaration a key rotation signs, with the old key and the new key
+/// both (identity spec §4.4.3): six lines, no trailing newline.
+///
+/// **Not the rotation statement** (`key_log::signing_input`): that one is for
+/// initiators and outlives Identity; this one authorizes the switch at
+/// Identity, and is bound to its challenge.
+pub fn rotation_declaration(
+    challenge: &str,
+    endpoint_id: &str,
+    old_jkt: &str,
+    new_jkt: &str,
+    timestamp: &str,
+) -> String {
+    format!(
+        "isekai-endpoint-key-rotate-v1\n{challenge}\n{endpoint_id}\n{old_jkt}\n{new_jkt}\n{timestamp}"
+    )
 }
 
 /// Response of `POST /v1/endpoints/register` (§8.1.2).
@@ -767,18 +858,40 @@ impl EndpointToken {
     /// for explaining a refusal to the person holding it, and a forged claim
     /// changes what they are told rather than what they may do.
     pub fn principal(&self) -> Option<Principal> {
-        let claims: Value = self
-            .endpoint_token
-            .split('.')
-            .nth(1)
-            .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())?;
+        let claims = token_claims(&self.endpoint_token)?;
         Some(Principal {
             kind: claims.get("principal_kind")?.as_str()?.to_owned(),
             // **Only a guest carries one**, so its absence is not a fault.
             not_after: claims.get("principal_not_after").and_then(|v| v.as_i64()),
         })
     }
+}
+
+/// The `endpoint_id` claim of an Endpoint Token, read without checking the
+/// signature.
+///
+/// **This is the ID the proxy acts under**, and it can differ from the one this
+/// side derives from its key: Identity puts the registered ID in the token, and
+/// an Endpoint registered before Identity required the full form may be
+/// registered under a prefix of it. See [`crate::endpoint::is_full_endpoint_id`]
+/// for why that matters.
+///
+/// `None` when the token is not a JWT or carries no such claim. Like
+/// [`EndpointToken::principal`], this explains and withholds; it never grants.
+pub fn endpoint_id_claim(endpoint_token: &str) -> Option<String> {
+    token_claims(endpoint_token)?
+        .get("endpoint_id")?
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// The payload of a JWT, decoded but **not verified**.
+fn token_claims(endpoint_token: &str) -> Option<Value> {
+    endpoint_token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
 }
 
 /// The subject a token was issued to (spec §15.1.1).
@@ -851,6 +964,40 @@ pub struct EndpointDetail {
     /// tenant. **These are what keeps working after revoking this one.**
     #[serde(default)]
     pub duplicate_key_siblings: Vec<String>,
+    /// Every key the Endpoint has had (§8.12.5), oldest first. Empty from an
+    /// Identity that predates key rotation.
+    #[serde(default)]
+    pub key_history: Vec<KeyHistoryEntry>,
+}
+
+impl EndpointDetail {
+    /// The thumbprint of the key Identity holds as current: the one entry not
+    /// retired.
+    ///
+    /// **How a rotation whose answer was lost is settled** (§8.12.2): if this
+    /// is the new key's thumbprint the rotation happened, and if not it did
+    /// not. Resending the request cannot say -- its Challenge was spent.
+    /// `None` when there is no history to read, which settles nothing.
+    pub fn current_key_thumbprint(&self) -> Option<&str> {
+        self.key_history
+            .iter()
+            .rev()
+            .find(|entry| entry.retired_at.is_none())
+            .map(|entry| entry.thumbprint.as_str())
+    }
+}
+
+/// One key in [`EndpointDetail::key_history`]. No key material (§8.12.5).
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct KeyHistoryEntry {
+    pub thumbprint: String,
+    #[serde(default)]
+    pub alg: Option<String>,
+    #[serde(default)]
+    pub activated_at: Option<String>,
+    /// `None` for the current key.
+    #[serde(default)]
+    pub retired_at: Option<String>,
 }
 
 /// What revoking an Endpoint did (§8.7).
@@ -1047,7 +1194,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn register_challenge(
         &self,
         auth0_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
     ) -> Result<Challenge, IdentityError> {
         let body = json!({
             "endpoint_id": key.endpoint_id(),
@@ -1066,13 +1213,13 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn register(
         &self,
         auth0_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         challenge: &Challenge,
         device_name: Option<&str>,
     ) -> Result<Registration, IdentityError> {
         let endpoint_id = key.endpoint_id();
         let timestamp = now_rfc3339()?;
-        let signature = sign_challenge(key, &challenge.challenge, &endpoint_id, &timestamp);
+        let signature = sign_challenge(key, &challenge.challenge, endpoint_id, &timestamp);
         let mut body = json!({
             "challenge_id": challenge.challenge_id,
             "endpoint_id": endpoint_id,
@@ -1099,7 +1246,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn issue_token(
         &self,
         auth0_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         narrowing: &Narrowing,
         ttl: Option<i64>,
     ) -> Result<EndpointToken, IdentityError> {
@@ -1174,14 +1321,14 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn refresh_token(
         &self,
         auth: IdentityAuth<'_>,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         challenge: &Challenge,
         gateways: Option<&[String]>,
         ttl: Option<i64>,
     ) -> Result<EndpointToken, IdentityError> {
         let endpoint_id = key.endpoint_id();
         let timestamp = now_rfc3339()?;
-        let signature = sign_challenge(key, &challenge.challenge, &endpoint_id, &timestamp);
+        let signature = sign_challenge(key, &challenge.challenge, endpoint_id, &timestamp);
         let mut body = json!({
             "challenge_id": challenge.challenge_id,
             "endpoint_id": endpoint_id,
@@ -1212,7 +1359,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn enroll_challenge(
         &self,
         auth: IdentityAuth<'_>,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
     ) -> Result<Challenge, IdentityError> {
         let mut body = json!({
             "endpoint_id": key.endpoint_id(),
@@ -1249,14 +1396,14 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn enroll(
         &self,
         auth: IdentityAuth<'_>,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         challenge: &Challenge,
         device_name: Option<&str>,
         ttl: Option<i64>,
     ) -> Result<Enrolled, IdentityError> {
         let endpoint_id = key.endpoint_id();
         let timestamp = now_rfc3339()?;
-        let signature = sign_challenge(key, &challenge.challenge, &endpoint_id, &timestamp);
+        let signature = sign_challenge(key, &challenge.challenge, endpoint_id, &timestamp);
         let mut body = json!({
             "challenge_id": challenge.challenge_id,
             "endpoint_id": endpoint_id,
@@ -1299,7 +1446,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn policy_stream(
         &self,
         endpoint_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         after: Option<i64>,
     ) -> Result<tokio::sync::mpsc::Receiver<PolicyEvent>, IdentityError>
     where
@@ -1440,6 +1587,52 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         .await
     }
 
+    /// §8.12.7 — an Endpoint's key history as Identity holds it: `GET
+    /// /v1/endpoints/{id}/key-log`, **with no credentials at all**.
+    ///
+    /// For an initiator to cross-check what the proxy hands it
+    /// (`docs/pqc_key_continuity_plan.md` P5): the proxy cannot forge a
+    /// statement, but it can withhold the newer ones. Not on the connect path,
+    /// so that a connection works without Identity and does not tell it when.
+    ///
+    /// **An empty list is an answer, not an error**: Identity says the same for
+    /// an Endpoint it does not know, one revoked, and one that has published
+    /// nothing, so that the route does not confirm which IDs exist. It may
+    /// also be behind the proxy, which a rotation publishes to first. The
+    /// statements come as Identity stored them; nothing here verifies them --
+    /// [`crate::key_log::KeyHistory::apply`] does.
+    pub async fn key_log(
+        &self,
+        endpoint_id: &str,
+    ) -> Result<Vec<crate::key_log::Statement>, IdentityError> {
+        // The ID goes into the path as it is, so only what an Endpoint ID is
+        // made of (`ep:` and hex) passes: a `/`, `?`, `#` or `%` would change
+        // which path is asked for, as would `.` and `..` once the URL is
+        // normalised, and whitespace would reach the request line.
+        let id_chars = |c: char| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_');
+        if endpoint_id.is_empty() || !endpoint_id.chars().all(id_chars) {
+            return Err(IdentityError::Api {
+                status: 0,
+                body: format!("not an Endpoint ID to ask about: {endpoint_id:?}"),
+                retry_after: None,
+            });
+        }
+        #[derive(Deserialize)]
+        struct Answer {
+            statements: Vec<crate::key_log::Statement>,
+        }
+        let answer: Answer = self
+            .request_raw(
+                "GET",
+                &format!("/v1/endpoints/{endpoint_id}/key-log"),
+                None,
+                None,
+                Vec::new(),
+            )
+            .await?;
+        Ok(answer.statements)
+    }
+
     /// §8.1.4 — one Endpoint, and what else holds its key.
     pub async fn get_endpoint(
         &self,
@@ -1477,7 +1670,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
     pub async fn list_policies(
         &self,
         endpoint_token: &str,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
     ) -> Result<PolicySnapshot, IdentityError> {
         let path = "/v1/policies";
         let pop = pop::sign_request(key, "GET", path, &[]);
@@ -1649,6 +1842,97 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         .await
     }
 
+    // ---- §8.12: key rotation ----
+
+    /// §8.12.1 — a challenge for making `new_key` the current key of
+    /// `endpoint_id`.
+    ///
+    /// `new_key` may be the current key itself: that is the rotation that
+    /// keeps the key and only hands Identity a statement -- the seq 1 that
+    /// sets up the commitment -- and the server skips the checks that are
+    /// about a new key (§8.12.1).
+    ///
+    /// Authorized as the owner (Auth0) or, for an unattended Endpoint, by its
+    /// Enrollment Key. The challenge lasts 120 seconds and is bound to the
+    /// Endpoint, its current key and `new_key`.
+    pub async fn rotate_challenge(
+        &self,
+        auth: IdentityAuth<'_>,
+        endpoint_id: &str,
+        new_key: &Value,
+    ) -> Result<Challenge, IdentityError> {
+        let mut body = json!({ "new_public_key": new_key });
+        auth.apply_to_body(&mut body);
+        self.post(
+            &format!("/v1/endpoints/{endpoint_id}/keys/rotate/challenge"),
+            auth,
+            None,
+            body,
+        )
+        .await
+    }
+
+    /// §8.12.2 — make `new` the current key of `current`'s Endpoint, handing
+    /// Identity the rotation statement that says so.
+    ///
+    /// Signed by the current key as PoP; the declaration (§4.4.3) is signed by
+    /// both keys, which are the same key for a rotation that keeps it. `new`
+    /// is any [`EndpointSigner`]: the current EC key for that rotation, the
+    /// opened ML-DSA next key for one that replaces it.
+    ///
+    /// **`statement` is sent as these bytes and no others.** Every carrier
+    /// compares what it receives, so a resend has to be the same bytes to read
+    /// as a resend (`stored: false`) rather than a fork (`409
+    /// key-log-conflict`).
+    ///
+    /// **`narrowing` is the one the Endpoint's tokens are issued with, and is
+    /// not optional in practice.** The answer carries a new Endpoint Token,
+    /// and minting it renews the Endpoint's Gateway leases the way an issue
+    /// does: without `requested_gateways` that is every Gateway offering the
+    /// class -- the widening [`Self::refresh_token`] re-sends the selector to
+    /// avoid. It happens even when the token is not wanted.
+    ///
+    /// **Persist `new` before calling.** If the answer is lost, the rotation
+    /// may have happened; §8.12.5's key history says which.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn rotate(
+        &self,
+        auth: IdentityAuth<'_>,
+        current: &EndpointIdentity,
+        new: &impl EndpointSigner,
+        challenge: &Challenge,
+        statement: &RawValue,
+        narrowing: &Narrowing,
+        ttl: Option<i64>,
+    ) -> Result<Rotated, IdentityError> {
+        let endpoint_id = current.endpoint_id();
+        let timestamp = now_rfc3339()?;
+        let declaration = rotation_declaration(
+            &challenge.challenge,
+            endpoint_id,
+            &current.key().jkt(),
+            &new.jkt(),
+            &timestamp,
+        );
+        let mut extra = json!({});
+        auth.apply_to_body(&mut extra);
+        narrowing.apply_to(&mut extra);
+        let body = RotateBody {
+            challenge_id: &challenge.challenge_id,
+            timestamp: &timestamp,
+            old_key_signature: current.sign_b64url(declaration.as_bytes()),
+            new_key_signature: new.sign_b64url(declaration.as_bytes()),
+            rotation_statement: statement,
+            ttl,
+            extra,
+        };
+        let bytes = serde_json::to_vec(&body).expect("json body serializes");
+        let path = format!("/v1/endpoints/{endpoint_id}/keys/rotate");
+        let pop = pop::sign_request(current, "POST", &path, &bytes);
+        self.post_bytes(&path, auth.bearer(), Some(&pop), bytes)
+            .await
+    }
+
     /// POST a body that has to be signed by the Endpoint key.
     ///
     /// Separate from [`Self::post`] because the PoP covers a hash of the exact
@@ -1658,7 +1942,7 @@ impl<T: ControlPlaneTransport> IdentityClient<T> {
         &self,
         path: &str,
         auth: IdentityAuth<'_>,
-        key: &EndpointKey,
+        key: &EndpointIdentity,
         body: Value,
     ) -> Result<R, IdentityError> {
         let bytes = serde_json::to_vec(&body).expect("json body serializes");
@@ -1765,7 +2049,7 @@ fn encode_query(value: &str) -> String {
 /// Sign a registration/refresh challenge (spec §4.3): a base64url(DER)
 /// signature over the concatenation `challenge ‖ endpoint_id ‖ timestamp`.
 pub fn sign_challenge(
-    key: &EndpointKey,
+    key: &EndpointIdentity,
     challenge: &str,
     endpoint_id: &str,
     timestamp: &str,
@@ -1824,14 +2108,14 @@ mod tests {
 
     #[test]
     fn challenge_signature_is_der_and_verifies() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let endpoint_id = key.endpoint_id();
-        let sig_b64 = sign_challenge(&key, "chal-value", &endpoint_id, "2026-07-13T00:00:00Z");
+        let sig_b64 = sign_challenge(&key, "chal-value", endpoint_id, "2026-07-13T00:00:00Z");
         let der = URL_SAFE_NO_PAD.decode(sig_b64).unwrap();
         let sig = Signature::from_der(&der).unwrap();
         let public = crate::endpoint::public_from_jwk(&key.public_jwk()).unwrap();
         let vk = p256::ecdsa::VerifyingKey::from(public);
-        let msg = signed_message("chal-value", &endpoint_id, "2026-07-13T00:00:00Z");
+        let msg = signed_message("chal-value", endpoint_id, "2026-07-13T00:00:00Z");
         assert!(vk.verify(&msg, &sig).is_ok());
     }
 
@@ -1844,6 +2128,292 @@ mod tests {
         assert_eq!(encode_query("a&b=c"), "a%26b%3Dc");
         assert_eq!(encode_query("a b"), "a%20b");
         assert_eq!(encode_query("こ"), "%E3%81%93");
+    }
+
+    /// A request as sent: path, headers, body.
+    type Sent = (String, Vec<(String, String)>, Vec<u8>);
+
+    /// Answers every request with one canned response and keeps the request.
+    struct Canned {
+        status: u16,
+        body: &'static str,
+        sent: std::sync::Mutex<Vec<Sent>>,
+    }
+
+    impl ControlPlaneTransport for Canned {
+        async fn send(
+            &self,
+            _method: &str,
+            path: &str,
+            headers: &[(String, String)],
+            body: Vec<u8>,
+        ) -> anyhow::Result<crate::proxy::HttpResponse> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((path.to_owned(), headers.to_vec(), body));
+            Ok(crate::proxy::HttpResponse {
+                status: self.status,
+                body: self.body.as_bytes().to_vec(),
+                ..Default::default()
+            })
+        }
+    }
+
+    /// The key log is asked for with no credentials, and read as statements;
+    /// an empty list is an answer, and an ID that would change the path is
+    /// not sent.
+    #[tokio::test]
+    async fn the_key_log_is_read_without_credentials() {
+        let origin = EndpointIdentity::generate();
+        let id = origin.endpoint_id().to_owned();
+        let next =
+            crate::endpoint::jwk_thumbprint(&EndpointIdentity::generate().public_jwk()).unwrap();
+        let s1 = crate::key_log::Statement::sign(
+            &id,
+            1,
+            &origin.key().jkt(),
+            Some(origin.key()),
+            origin.key(),
+            &next,
+        );
+        let body = format!(
+            r#"{{"statements":[{}]}}"#,
+            serde_json::to_string(&s1).unwrap()
+        );
+        let transport = Canned {
+            status: 200,
+            body: Box::leak(body.into_boxed_str()),
+            sent: Default::default(),
+        };
+        let client = IdentityClient::new(transport);
+        let got = client.key_log(&id).await.unwrap();
+        assert_eq!(got, vec![s1]);
+        {
+            let sent = client.transport.sent.lock().unwrap();
+            assert_eq!(sent[0].0, format!("/v1/endpoints/{id}/key-log"));
+            assert!(
+                !sent[0].1.iter().any(|(name, _)| name == "authorization"
+                    || name.starts_with("x-pop-")
+                    || name == "x-endpoint-id"),
+                "no credentials: {:?}",
+                sent[0].1
+            );
+        }
+
+        let empty = IdentityClient::new(Canned {
+            status: 200,
+            body: r#"{"statements":[]}"#,
+            sent: Default::default(),
+        });
+        assert!(empty.key_log(&id).await.unwrap().is_empty());
+
+        for bad in [
+            "",
+            "ep:a/../b",
+            "ep:a?x=1",
+            "ep:a#f",
+            "ep:%2F",
+            "..",
+            ".",
+            "ep:a b",
+            "ep:a\r\nX: y",
+        ] {
+            assert!(client.key_log(bad).await.is_err(), "{bad}");
+        }
+        assert_eq!(client.transport.sent.lock().unwrap().len(), 1);
+    }
+
+    /// The rotation that keeps the key (seq 1): the statement goes out as
+    /// its bytes, both declaration signatures verify under the one key, the
+    /// PoP is by that key, and the answer -- with no `previous_key` -- reads.
+    #[tokio::test]
+    async fn a_rotation_that_keeps_the_key_sends_the_statement_as_its_bytes() {
+        let current = EndpointIdentity::generate();
+        let transport = Canned {
+            status: 200,
+            body: r#"{"key":{"thumbprint":"t","alg":"ES256","activated_at":"a"},
+                "key_log":{"seq":1,"stored":false},
+                "endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,
+                "endpoint_id":"ep:x"}"#,
+            sent: Default::default(),
+        };
+        let client = IdentityClient::new(transport);
+        let challenge = Challenge {
+            challenge_id: "ch_1".into(),
+            challenge: "nonce".into(),
+            expires_at: "e".into(),
+        };
+        let kept = r#"{"seq": 1, "next_digest":"d"}"#;
+        let raw = RawValue::from_string(kept.to_owned()).unwrap();
+        let rotated = client
+            .rotate(
+                IdentityAuth::Auth0("at"),
+                &current,
+                current.key(),
+                &challenge,
+                &raw,
+                &Narrowing {
+                    gateways: Some(vec!["gw-a".into()]),
+                    ..Narrowing::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(rotated.previous_key.is_none());
+        assert_eq!(
+            rotated.key_log,
+            StatementAccepted {
+                seq: 1,
+                stored: false
+            }
+        );
+        assert_eq!(rotated.token.endpoint_token, "eyJ");
+
+        let sent = client.transport.sent.lock().unwrap();
+        let (path, headers, body) = &sent[0];
+        assert_eq!(
+            path,
+            &format!("/v1/endpoints/{}/keys/rotate", current.endpoint_id())
+        );
+        assert!(String::from_utf8_lossy(body).contains(&format!(r#""rotation_statement":{kept}"#)));
+        assert!(
+            headers
+                .iter()
+                .any(|(n, v)| n == "authorization" && v == "Bearer at")
+        );
+        let body: Value = serde_json::from_slice(body).unwrap();
+        // The lease selector goes with it, or minting the answer's token
+        // renews the leases at every Gateway.
+        assert_eq!(body["requested_gateways"], json!(["gw-a"]));
+        let jkt = current.key().jkt();
+        let declaration = rotation_declaration(
+            "nonce",
+            current.endpoint_id(),
+            &jkt,
+            &jkt,
+            body["timestamp"].as_str().unwrap(),
+        );
+        for field in ["old_key_signature", "new_key_signature"] {
+            assert!(crate::endpoint::verify_b64url(
+                &current.public_jwk(),
+                declaration.as_bytes(),
+                body[field].as_str().unwrap()
+            ));
+        }
+    }
+
+    /// A rotation that replaces the key: the declaration is signed by the EC
+    /// key and by the ML-DSA one, each verifying by its own JWK, and PoP stays
+    /// with the EC key that is still current.
+    #[tokio::test]
+    async fn a_rotation_to_ml_dsa_is_signed_by_both_keys() {
+        let current = EndpointIdentity::generate();
+        let new = crate::ml_dsa::MlDsaKey::generate();
+        let transport = Canned {
+            status: 200,
+            body: r#"{"key":{"thumbprint":"n","alg":"ML-DSA-65","activated_at":"a"},
+                "previous_key":{"thumbprint":"o","alg":"ES256","retired_at":"r",
+                    "pop_accepted_until":"2026-12-05T08:40:03Z"},
+                "key_log":{"seq":2,"stored":true},
+                "endpoint_token":"eyJ","token_type":"Bearer","expires_in":900,
+                "endpoint_id":"ep:x"}"#,
+            sent: Default::default(),
+        };
+        let client = IdentityClient::new(transport);
+        let challenge = Challenge {
+            challenge_id: "ch_2".into(),
+            challenge: "nonce".into(),
+            expires_at: "e".into(),
+        };
+        let raw = RawValue::from_string(r#"{"seq":2}"#.to_owned()).unwrap();
+        let rotated = client
+            .rotate(
+                IdentityAuth::Auth0("at"),
+                &current,
+                &new,
+                &challenge,
+                &raw,
+                &Narrowing::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        let previous = rotated.previous_key.unwrap();
+        assert_eq!(previous.pop_accepted_until, "2026-12-05T08:40:03Z");
+        assert_eq!(previous.alg.as_deref(), Some("ES256"));
+
+        let sent = client.transport.sent.lock().unwrap();
+        let (_, headers, body) = &sent[0];
+        let body: Value = serde_json::from_slice(body).unwrap();
+        let declaration = rotation_declaration(
+            "nonce",
+            current.endpoint_id(),
+            &current.key().jkt(),
+            &EndpointSigner::jkt(&new),
+            body["timestamp"].as_str().unwrap(),
+        );
+        let verifies = |jwk: &Value, field: &str| {
+            crate::endpoint::verify_b64url(
+                jwk,
+                declaration.as_bytes(),
+                body[field].as_str().unwrap(),
+            )
+        };
+        assert!(verifies(&current.public_jwk(), "old_key_signature"));
+        assert!(verifies(&new.public_jwk(), "new_key_signature"));
+        assert!(!verifies(&current.public_jwk(), "new_key_signature"));
+        // PoP names the Endpoint and is the EC key's.
+        assert!(
+            headers
+                .iter()
+                .any(|(n, v)| n.eq_ignore_ascii_case("x-endpoint-id") && v == current.endpoint_id())
+        );
+    }
+
+    /// §8.12.5: the current key is the one not retired, which is what settles
+    /// a rotation whose answer was lost.
+    #[test]
+    fn the_key_history_names_the_current_key() {
+        let detail: EndpointDetail = serde_json::from_str(
+            r#"{"endpoint_id":"ep:x","key_history":[
+                {"thumbprint":"old","alg":"ES256","activated_at":"a","retired_at":"r"},
+                {"thumbprint":"new","alg":"ML-DSA-65","activated_at":"r","retired_at":null}]}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.current_key_thumbprint(), Some("new"));
+        assert_eq!(detail.key_history[0].alg.as_deref(), Some("ES256"));
+        // An Identity from before rotation answers without a history, which
+        // settles nothing.
+        let older: EndpointDetail = serde_json::from_str(r#"{"endpoint_id":"ep:x"}"#).unwrap();
+        assert_eq!(older.current_key_thumbprint(), None);
+    }
+
+    /// The Enrollment Key rides in the body of both calls, beside the
+    /// statement.
+    #[tokio::test]
+    async fn an_unattended_rotation_carries_its_enrollment_key() {
+        let current = EndpointIdentity::generate();
+        let client = IdentityClient::new(Canned {
+            status: 201,
+            body: r#"{"challenge_id":"c","challenge":"n","expires_at":"e"}"#,
+            sent: Default::default(),
+        });
+        let auth = IdentityAuth::Enrollment {
+            key: "ek_1",
+            assertion: None,
+            auth0: None,
+        };
+        client
+            .rotate_challenge(auth, current.endpoint_id(), &current.public_jwk())
+            .await
+            .unwrap();
+        let sent = client.transport.sent.lock().unwrap();
+        let body: Value = serde_json::from_slice(&sent[0].2).unwrap();
+        assert_eq!(body["enrollment_key"], "ek_1");
+        assert_eq!(body["new_public_key"], current.public_jwk());
+        assert!(!sent[0].1.iter().any(|(n, _)| n == "authorization"));
     }
 
     #[test]
@@ -1897,6 +2467,30 @@ mod tests {
             ..token("{}")
         };
         assert!(opaque.principal().is_none());
+    }
+
+    /// The claim is read as issued, whatever form it is in: deciding whether
+    /// it is full is the caller's, so that a truncated one can be named.
+    #[test]
+    fn the_endpoint_id_claim_is_read_as_issued() {
+        let jwt = |claims: &str| {
+            format!(
+                "header.{}.signature",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+            )
+        };
+        let full = format!("ep:{}", "ab".repeat(32));
+        assert_eq!(
+            super::endpoint_id_claim(&jwt(&format!(r#"{{"endpoint_id":"{full}"}}"#))),
+            Some(full)
+        );
+        assert_eq!(
+            super::endpoint_id_claim(&jwt(r#"{"endpoint_id":"ep:f4d9c3"}"#)).as_deref(),
+            Some("ep:f4d9c3")
+        );
+        assert_eq!(super::endpoint_id_claim(&jwt(r#"{"sub":"x"}"#)), None);
+        assert_eq!(super::endpoint_id_claim(&jwt(r#"{"endpoint_id":7}"#)), None);
+        assert_eq!(super::endpoint_id_claim("not-a-jwt"), None);
     }
 }
 

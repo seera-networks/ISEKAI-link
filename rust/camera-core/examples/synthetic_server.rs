@@ -39,7 +39,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use camera_core::{load_or_generate_key, Credential, P2pConfig, ServerCommand};
+use camera_core::{load_or_generate_endpoint, Credential, P2pConfig, ServerCommand};
 use jpeg_encoder::{ColorType, Encoder};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -269,7 +269,7 @@ async fn main() -> anyhow::Result<()> {
     let height: u16 = env_or("HEIGHT", "480").parse().unwrap_or(480);
 
     let key_path = std::path::Path::new(&key_path);
-    // Read before load_or_generate_key creates the file.
+    // Read before load_or_generate_endpoint creates the file.
     let register = should_register(key_path);
     let cfg = P2pConfig {
         identity_url: identity_url.clone(),
@@ -279,7 +279,7 @@ async fn main() -> anyhow::Result<()> {
         protocol: protocol.clone(),
         device_name: Some("synthetic-server".to_owned()),
         token_ttl: None,
-        key: load_or_generate_key(key_path)?,
+        endpoint: load_or_generate_endpoint(key_path)?,
         narrowing: Default::default(),
     };
 

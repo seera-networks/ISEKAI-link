@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use isekai_p2p_core::bind::{open_connect_relay, ConnectRelay, RelayOptions};
 use isekai_p2p_core::observed::{ObservedAddressWatch, ObservedAddresses};
 use isekai_p2p_core::proxy::{
-    Candidate, Grant, PeerConnection, ProxyClient, ProxyError, ReachableListener,
+    Candidate, Grant, PairingInput, PeerConnection, ProxyClient, ProxyError, ReachableListener,
     RedeemedProvisioningKey, RedeemedTicket,
 };
 use isekai_p2p_core::transport::MasqueH3Transport;
@@ -471,6 +471,13 @@ const REATTACH_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// ride out a relay restart, short enough that a session running on one path
 /// is *reported* as such rather than spending the rest of its life asking.
 const REATTACH_ATTEMPTS: u32 = 8;
+/// How long after a leg dies its relay is reported unreachable to the
+/// attempts replacing it.
+///
+/// Long enough for the first few attempts, which is when the control plane may
+/// still list a relay that has just gone; short enough that one which
+/// restarted is offered again by the later ones.
+const CONDEMN_GONE_RELAY_FOR: Duration = Duration::from_secs(30);
 /// How long [`InitiatorSession::close`] waits for the supervisor to report the
 /// connection closed and wind the leg down.
 ///
@@ -526,7 +533,7 @@ impl PeerDirectory {
     pub fn open_with_token(cfg: &P2pConfig, endpoint_token: &str) -> anyhow::Result<Self> {
         let proxy = ProxyClient::new(
             MasqueH3Transport::connect(&cfg.proxy_url)?,
-            cfg.key.clone(),
+            cfg.endpoint.clone(),
             endpoint_token,
         );
         let renewal = Arc::new(spawn_token_renewal(cfg.clone(), proxy.clone(), None));
@@ -557,8 +564,25 @@ impl PeerDirectory {
     }
 
     /// Redeem a pairing code the listener's owner displayed (spec §8.9.2).
-    pub async fn pair(&self, code: &str, label: Option<&str>) -> anyhow::Result<Grant> {
-        Ok(self.proxy.pair_with_code(code, label).await?)
+    ///
+    /// `input` is **what was scanned, pasted or typed, as it is**: the pairing
+    /// URI or the bare code. When the URI names the owner's Endpoint ID, the
+    /// Grant has to come back for that Endpoint, and a pairing that does not
+    /// is refused as a
+    /// [`PairedWithAnother`](isekai_p2p_core::proxy::PairedWithAnother) in
+    /// the error's chain (Proxy spec §8.6.6). A caller that takes the code
+    /// out first throws that ID away.
+    ///
+    /// The returned Grant's `owner_endpoint` is then the one the QR named,
+    /// which is what to record as paired with.
+    pub async fn pair(&self, input: &str, label: Option<&str>) -> anyhow::Result<Grant> {
+        let read = PairingInput::parse(input)?;
+        if read.code.is_empty() {
+            anyhow::bail!("no pairing code");
+        }
+        let grant = self.proxy.pair_with_code(&read.code, label).await?;
+        read.check(&grant.owner_endpoint)?;
+        Ok(grant)
     }
 
     /// Enrol on a listener of this Endpoint's own account (spec §8.9.3).
@@ -829,7 +853,7 @@ impl InitiatorSession {
             MasqueH3Transport::connect(&cfg.proxy_url).map_err(|e| {
                 SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT)
             })?,
-            cfg.key.clone(),
+            cfg.endpoint.clone(),
             endpoint_token,
         );
         Self::connect_over(
@@ -880,6 +904,7 @@ impl InitiatorSession {
             local_bind,
             opts.clone(),
             &ended,
+            None,
         )
         .await?;
         let renewal = renewal
@@ -1141,6 +1166,9 @@ async fn attach(
     local_bind: SocketAddr,
     opts: RelayOptions,
     ended: &CancellationToken,
+    // The relay the leg this replaces died on, if it was a registered one.
+    // `None` for a first connect.
+    gone: Option<&str>,
 ) -> Result<Attachment, SessionError> {
     // **Measured here, in front of the request that decides**
     // (the relay proximity plan §4). The relay is chosen once, during
@@ -1151,10 +1179,15 @@ async fn attach(
     // Bounded tightly and never fatal: this sits in front of a connection
     // somebody is waiting on. Measuring nothing means the target's
     // measurements decide alone, which is a worse relay and not a failure.
-    let (relay_rtt, relay_reach) = crate::relay_rtt::measure_for_connect(
+    // **A replacement says which relay just failed it**, because the round
+    // cannot: a silent relay is cut by its window before it is called
+    // unreachable. Without this the control plane can pick the dead relay
+    // again on the target's last report alone.
+    let (relay_rtt, relay_reach) = crate::relay_rtt::measure_for_replacement(
         proxy,
         &crate::relay_rtt::ProbeOptions::initiator_defaults(),
         listener_id,
+        gone,
     )
     .await;
     let connection = match auth {
@@ -1201,7 +1234,7 @@ async fn attach(
     let handle = open_connect_relay(
         &cfg.proxy_url,
         &proxy.endpoint_token(),
-        &cfg.key,
+        &cfg.endpoint,
         &connection.connection_id,
         &relay.masque_uri,
         local_bind,
@@ -1375,6 +1408,21 @@ async fn supervise(
         }
         let was = attachment.connection.connection_id.clone();
         let relay_origin = attachment.relay.relay_origin().to_owned();
+        // Which registered relay the dead leg was on, to report it unreachable
+        // when asking for the next one (`relay_rtt::measure_for_replacement`).
+        //
+        // **Only when the leg ended by itself.** A leg the control plane wound
+        // down -- its lease told `connection-not-found` after a proxy restart,
+        // or the far party's lease lapsing, or `relay-elsewhere` -- had its
+        // shutdown asked for, and the relay under it is as healthy as before.
+        let gone = match attachment.relay.shutdown_token().is_cancelled() {
+            true => None,
+            false => attachment
+                .connection
+                .relay
+                .as_ref()
+                .and_then(|relay| relay.dp_id.clone()),
+        };
         let age = stood_up.elapsed();
         if let Some(why) = inputs.refusal() {
             tracing::warn!(
@@ -1408,8 +1456,16 @@ async fn supervise(
         // against whatever an Endpoint may hold at once, and would cost both
         // of those for as long as the relay stayed down: if it never came
         // back, for the rest of the session.
-        let Some(replacement) =
-            stand_up_again(&inputs, &proxy, &ended, &shutdown, &no_replacing, age).await
+        let Some(replacement) = stand_up_again(
+            &inputs,
+            &proxy,
+            &ended,
+            &shutdown,
+            &no_replacing,
+            age,
+            gone.as_deref(),
+        )
+        .await
         else {
             // Nothing replaced it, or the session is being closed. Either way
             // this is where P1 left things: running on whatever path it has,
@@ -1453,6 +1509,7 @@ async fn stand_up_again(
     shutdown: &CancellationToken,
     no_replacing: &CancellationToken,
     age: Duration,
+    gone: Option<&str>,
 ) -> Option<Attachment> {
     // **Held rather than raised at each attempt.** A relay that is restarting
     // refuses in several different ways on the way back up, and reporting each
@@ -1511,6 +1568,10 @@ async fn stand_up_again(
                 inputs.local_bind,
                 inputs.opts.clone(),
                 ended,
+                // **Only for a while.** A relay that restarts comes back, and
+                // one too far to answer inside the connect window would stay
+                // condemned for every attempt left.
+                gone.filter(|_| started.elapsed() < CONDEMN_GONE_RELAY_FOR),
             ) => made,
         };
         match made {

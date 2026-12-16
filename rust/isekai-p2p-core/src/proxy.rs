@@ -17,7 +17,8 @@ use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
 
 use crate::attestation::Attestation;
-use crate::endpoint::EndpointKey;
+use crate::endpoint::{EndpointIdentity, is_full_endpoint_id};
+use crate::key_log::{KeyLogError, Statement};
 use crate::pop;
 
 /// A raw HTTP response from the control plane.
@@ -390,6 +391,19 @@ impl std::fmt::Display for PublicAddress {
     }
 }
 
+/// The answer to [`ProxyClient::publish_key_log`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct KeyLogPublished {
+    /// The seq of the head the Proxy holds now.
+    pub seq: u64,
+    /// How many statements this request added: 0 for a resend.
+    #[serde(default)]
+    pub appended: u64,
+    /// Whether an attestation by the head key is kept with the history.
+    #[serde(default)]
+    pub attested: bool,
+}
+
 #[cfg(test)]
 mod public_address_tests {
     use super::*;
@@ -467,26 +481,6 @@ pub struct RelayLease {
     /// When the leg now lapses.
     pub lease_expires_at: String,
 }
-
-/// A per-endpoint relay TLS certificate downloaded from the proxy
-/// (`GET /v1/peer/certificate`). The listener presents it on the video QUIC so
-/// the initiator, dialing the matching [`PeerConnection::video_host`] FQDN, can
-/// validate it instead of skipping certificate checks.
-#[derive(Clone, Serialize, Deserialize)]
-pub struct CertBundle {
-    /// The FQDN the certificate is issued for (resolves to loopback).
-    pub hostname: String,
-    /// PEM-encoded certificate chain.
-    pub cert_pem: String,
-    /// PEM-encoded private key.
-    pub key_pem: String,
-    /// Base64 (standard) PKCS#12 bundle, for platforms (Windows/Schannel) that
-    /// load credentials from a PKCS#12 blob rather than PEM. Empty when absent.
-    #[serde(default)]
-    pub pkcs12: String,
-}
-
-crate::redacted_debug!(CertBundle { hostname, cert_pem } redacting { key_pem, pkcs12 });
 
 /// What the proxy needs from a caller before it will issue a certificate, and
 /// what it currently holds for this Endpoint (spec §8.6.1).
@@ -1469,11 +1463,133 @@ pub struct TicketListener {
 /// it before the mobile QR capture exists to disagree.
 const PAIRING_SCHEME: &str = "isekai://pair?code=";
 
-/// What to put in a pairing QR for [`code`](PairingCode::code).
-pub fn pairing_uri(code: &str) -> String {
+/// The parameter a pairing QR names its owner's Endpoint ID in.
+const PAIRING_ENDPOINT_PARAM: &str = "ep";
+
+/// What to put in a pairing QR for [`code`](PairingCode::code), shown by the
+/// Endpoint `endpoint_id`: `isekai://pair?code=<code>&ep=<endpoint_id>`.
+///
+/// **The Endpoint ID in full** (Proxy spec §8.6.6, "起点の強化"). The code
+/// commits to nothing, and it is the proxy that says which Endpoint a code
+/// belongs to; the ID beside it is what the scanning side holds that answer
+/// to, so that the first pairing trusts neither the proxy nor Identity. A
+/// short fingerprint would not do: the proxy knows the real ID in advance and
+/// has all the time it likes to find a key whose ID starts the same way.
+///
+/// An ID that is not one in full is left out, and the QR is then the code
+/// alone: a reader refuses a cut-short one rather than pairing without it, so
+/// putting it in would make the QR unusable.
+pub fn pairing_uri(code: &str, endpoint_id: &str) -> String {
     // The code alphabet is digits and uppercase letters plus the display dash,
-    // so there is nothing here that needs escaping.
-    format!("{PAIRING_SCHEME}{code}")
+    // and an Endpoint ID is `ep:` and lowercase hex, so nothing here needs
+    // escaping.
+    if is_full_endpoint_id(endpoint_id) {
+        format!("{PAIRING_SCHEME}{code}&{PAIRING_ENDPOINT_PARAM}={endpoint_id}")
+    } else {
+        format!("{PAIRING_SCHEME}{code}")
+    }
+}
+
+/// What a scanned, pasted or typed pairing value carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingInput {
+    /// The code to redeem.
+    pub code: String,
+    /// The Endpoint ID the QR named beside the code — `None` for a code typed
+    /// in, or a QR from before IDs were put in it. **The pairing has to come
+    /// back with this Endpoint** ([`PairingInput::check`]).
+    pub endpoint: Option<String>,
+}
+
+/// Why a pairing value was refused before anything was sent.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PairingInputError {
+    /// The QR names an Endpoint, but not one in full.
+    #[error(
+        "the pairing QR names an Endpoint that is not one in full ({0}); refusing it rather \
+         than pairing without it"
+    )]
+    NotAnEndpointId(String),
+    /// The QR names more than one Endpoint.
+    #[error("the pairing QR names more than one Endpoint; refusing it")]
+    SeveralEndpoints,
+}
+
+/// A pairing made with an Endpoint other than the one its QR named.
+///
+/// **The proxy answered for somebody else**: the code was its to map to an
+/// Endpoint, and it mapped it elsewhere. Nothing is recorded and nothing should
+/// be connected to. The Grant it made stays at the proxy — only its owner may
+/// revoke one (spec §8.8.3) — and lets this device reach that Endpoint, which
+/// it will not.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the pairing QR named {scanned}, but the proxy paired this device with {answered}; \
+     not the Endpoint that showed the code, so the pairing is refused"
+)]
+pub struct PairedWithAnother {
+    /// The Endpoint the QR named.
+    pub scanned: String,
+    /// The Endpoint the proxy paired with.
+    pub answered: String,
+}
+
+impl PairingInput {
+    /// Read `input`: our pairing URI, with or without an Endpoint ID, or a bare
+    /// code as typed.
+    ///
+    /// A bare value is not validated, as for [`pairing_code_from_input`]: the
+    /// proxy decides whether a code is real. **An Endpoint ID is**, since it is
+    /// this side's to check, and one that is not in full is refused rather
+    /// than dropped — dropping it would turn a QR that was tampered with into
+    /// a pairing that trusts the proxy.
+    pub fn parse(input: &str) -> Result<Self, PairingInputError> {
+        let Some(code) = pairing_code_in_uri(input) else {
+            return Ok(Self {
+                code: input.trim().to_owned(),
+                endpoint: None,
+            });
+        };
+        let query = input
+            .trim()
+            .strip_prefix(PAIRING_SCHEME)
+            .unwrap_or_default()
+            .split('#')
+            .next()
+            .unwrap_or_default();
+        let mut named = query.split('&').skip(1).filter_map(|param| {
+            param
+                .strip_prefix(PAIRING_ENDPOINT_PARAM)
+                .and_then(|rest| rest.strip_prefix('='))
+        });
+        let endpoint = match (named.next(), named.next()) {
+            (None, _) => None,
+            (Some(_), Some(_)) => return Err(PairingInputError::SeveralEndpoints),
+            (Some(id), None) => {
+                let id = id.trim();
+                if !is_full_endpoint_id(id) {
+                    return Err(PairingInputError::NotAnEndpointId(id.to_owned()));
+                }
+                Some(id.to_owned())
+            }
+        };
+        Ok(Self {
+            code: code.to_owned(),
+            endpoint,
+        })
+    }
+
+    /// Hold the Endpoint a pairing made a Grant to reach, `answered`, to the
+    /// one the QR named. Nothing to hold it to for a code typed in.
+    pub fn check(&self, answered: &str) -> Result<(), PairedWithAnother> {
+        match &self.endpoint {
+            Some(scanned) if scanned != answered => Err(PairedWithAnother {
+                scanned: scanned.clone(),
+                answered: answered.to_owned(),
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 /// The pairing code inside a scanned value, or `None` when it is not one of
@@ -1873,6 +1989,17 @@ struct ReachableListenerList {
 }
 
 impl PeerConnection {
+    /// The statements in [`PeerConnection::video_key_log`]: none when the
+    /// field is absent or `null`, and an error for anything else that is not
+    /// a list of statements.
+    pub fn key_log(&self) -> Result<Vec<Statement>, KeyLogError> {
+        match &self.video_key_log {
+            serde_json::Value::Null => Ok(Vec::new()),
+            log => serde_json::from_value(log.clone())
+                .map_err(|e| KeyLogError::Unreadable(e.to_string())),
+        }
+    }
+
     /// Who is on the other end, from `caller`'s point of view.
     ///
     /// Which field carries it depends on which call produced this: the connect
@@ -1989,6 +2116,19 @@ pub struct PeerConnection {
     /// opposite of ordinary and must stop the connection.
     #[serde(default)]
     pub video_attestation: Option<Attestation>,
+    /// The target's key history after the `known_key_seq` the request gave
+    /// (Proxy spec §8.6.6) — all of it when none was given. Empty for a target
+    /// that has never rotated, and from a proxy that does not carry the field.
+    ///
+    /// **Not to be believed because the proxy sent it**: it is self-verifying,
+    /// and [`crate::key_log::KeyHistory::apply`] is what checks it.
+    ///
+    /// **Kept as it arrived and read by [`PeerConnection::key_log`]**, so that
+    /// a history this build cannot read — `null`, or a statement of a shape it
+    /// does not know — fails the pin it would have fed, and not the whole
+    /// connect response. A connection with nothing to pin does not need it.
+    #[serde(default)]
+    pub video_key_log: serde_json::Value,
     #[serde(default)]
     pub candidates: Vec<Candidate>,
     #[serde(default)]
@@ -2007,7 +2147,7 @@ pub struct PeerConnection {
 #[derive(Clone)]
 pub struct ProxyClient<T> {
     transport: T,
-    key: EndpointKey,
+    key: EndpointIdentity,
     /// Shared so it can be replaced under a live client.
     ///
     /// An Endpoint Token lasts minutes (spec §5.3 recommends 5–15), while the
@@ -2023,7 +2163,7 @@ pub struct ProxyClient<T> {
 impl<T: ControlPlaneTransport> ProxyClient<T> {
     /// Create a client with an HTTP/3 transport, the Endpoint key (for PoP) and
     /// the Endpoint Token obtained from the Identity API.
-    pub fn new(transport: T, key: EndpointKey, endpoint_token: impl Into<String>) -> Self {
+    pub fn new(transport: T, key: EndpointIdentity, endpoint_token: impl Into<String>) -> Self {
         Self {
             transport,
             key,
@@ -2904,26 +3044,12 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
             .await
     }
 
-    /// `GET /v1/peer/certificate` — download this Endpoint's per-endpoint relay
-    /// TLS certificate. Returns `Ok(None)` when the proxy has relay certificates
-    /// disabled (HTTP 404), so the caller can fall back to a dev certificate.
-    pub async fn get_certificate(&self) -> Result<Option<CertBundle>, ProxyError> {
-        let resp = self.send("GET", "/v1/peer/certificate", Vec::new()).await?;
-        match resp.status {
-            404 => Ok(None),
-            s if (200..300).contains(&s) => serde_json::from_slice(&resp.body)
-                .map(Some)
-                .map_err(ProxyError::Decode),
-            _ => Err(problem_error(&resp)),
-        }
-    }
-
     /// `GET /v1/peer/certificate/parameters` (spec §8.6.1).
     ///
     /// `None` when the proxy issues no certificates at all (no
     /// `--p2p-cert-domain`), and also what an older proxy answers by not
     /// knowing the route. Either way the caller falls back to a dev
-    /// certificate or to [`get_certificate`](Self::get_certificate).
+    /// certificate.
     ///
     /// Touches no CA, so it is cheap to call before every issuance.
     pub async fn certificate_parameters(
@@ -2965,6 +3091,51 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
         }
         let body = to_vec(&request);
         let resp = self.send("POST", "/v1/peer/certificate", body).await?;
+        match resp.status {
+            404 | 405 => Ok(None),
+            s if (200..300).contains(&s) => serde_json::from_slice(&resp.body)
+                .map(Some)
+                .map_err(ProxyError::Decode),
+            _ => Err(problem_error(&resp)),
+        }
+    }
+
+    /// `POST /v1/peer/key-log` (spec §8.6.6) — publish this Endpoint's key
+    /// history, for the Proxy to hand initiators in `video_key_log`.
+    ///
+    /// **Append only, and resending is a success.** `statements` is a run from
+    /// seq 1 or from just past what the Proxy holds; those it already holds
+    /// must be the same, and are then ignored (`appended: 0`). A different one
+    /// at a held seq is a fork: `409 key-log-conflict`, and the Proxy keeps the
+    /// first.
+    ///
+    /// **Each statement goes out as the bytes it was signed into.** They are
+    /// placed in the body as they are, never parsed and written again.
+    ///
+    /// `attestation` is the certificate attestation by the new head key, for a
+    /// rotation that changes the key. A rotation that keeps it (seq 1 setting
+    /// up the commitment) leaves it out, and the one being served carries
+    /// over.
+    ///
+    /// `Ok(None)` when this Proxy has no such route yet (`404`/`405`): the
+    /// statement is kept and sent again later.
+    pub async fn publish_key_log(
+        &self,
+        statements: &[&serde_json::value::RawValue],
+        attestation: Option<&Attestation>,
+    ) -> Result<Option<KeyLogPublished>, ProxyError> {
+        #[derive(Serialize)]
+        struct Body<'a> {
+            statements: &'a [&'a serde_json::value::RawValue],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            attestation: Option<&'a Attestation>,
+        }
+        let body = serde_json::to_vec(&Body {
+            statements,
+            attestation,
+        })
+        .expect("a key history is plain data and always serialises");
+        let resp = self.send("POST", "/v1/peer/key-log", body).await?;
         match resp.status {
             404 | 405 => Ok(None),
             s if (200..300).contains(&s) => serde_json::from_slice(&resp.body)
@@ -3301,8 +3472,8 @@ mod tests {
         }
     }
 
-    fn client(transport: MockTransport) -> (ProxyClient<MockTransport>, EndpointKey) {
-        let key = EndpointKey::generate();
+    fn client(transport: MockTransport) -> (ProxyClient<MockTransport>, EndpointIdentity) {
+        let key = EndpointIdentity::generate();
         (
             ProxyClient::new(transport, key.clone(), "ENDPOINT.TOKEN"),
             key,
@@ -3314,6 +3485,43 @@ mod tests {
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, v)| v.as_str())
+    }
+
+    /// **A statement goes out as the bytes it was signed into**: spacing and
+    /// member order survive, since the Proxy compares what it receives.
+    #[tokio::test]
+    async fn a_key_log_is_sent_as_its_bytes() {
+        let (client, _key) = client(MockTransport::with_response(
+            200,
+            r#"{"seq":1,"appended":1,"attested":true}"#,
+        ));
+        let kept = r#"{"seq": 1,  "new_jwk":{"y":"b","x":"a"}, "next_digest":"d"}"#;
+        let raw = serde_json::value::RawValue::from_string(kept.to_owned()).unwrap();
+        let published = client.publish_key_log(&[&raw], None).await.unwrap();
+        assert_eq!(
+            published,
+            Some(KeyLogPublished {
+                seq: 1,
+                appended: 1,
+                attested: true
+            })
+        );
+        let calls = client.transport.calls.lock().unwrap();
+        let (method, path, _, body) = &calls[0];
+        assert_eq!(
+            (method.as_str(), path.as_str()),
+            ("POST", "/v1/peer/key-log")
+        );
+        let body = String::from_utf8(body.clone()).unwrap();
+        assert_eq!(body, format!(r#"{{"statements":[{kept}]}}"#));
+    }
+
+    /// A Proxy without the route: kept for later, not an error.
+    #[tokio::test]
+    async fn a_proxy_without_the_key_log_route_is_not_an_error() {
+        let (client, _key) = client(MockTransport::with_response(404, ""));
+        let raw = serde_json::value::RawValue::from_string("{}".to_owned()).unwrap();
+        assert_eq!(client.publish_key_log(&[&raw], None).await.unwrap(), None);
     }
 
     /// The `connect` response carries the initiator's relay ticket, and the
@@ -3393,7 +3601,7 @@ mod tests {
         );
         assert_eq!(
             header(headers, pop::HEADER_ENDPOINT_ID),
-            Some(key.endpoint_id().as_str()),
+            Some(key.endpoint_id()),
         );
     }
 
@@ -3502,7 +3710,7 @@ mod tests {
             );
             assert_eq!(
                 header(headers, pop::HEADER_ENDPOINT_ID),
-                Some(key.endpoint_id().as_str())
+                Some(key.endpoint_id())
             );
             assert_eq!(body, b"{}");
         }
@@ -4340,41 +4548,19 @@ mod tests {
         assert_eq!(calls[0].1, "/v1/peer-listeners/pl_1");
     }
 
-    #[tokio::test]
-    async fn get_certificate_parses_bundle() {
-        let resp = r#"{"hostname":"e0123.relay.example","cert_pem":"-CERT-",
-            "key_pem":"-KEY-","pkcs12":"AAAA"}"#;
-        let (client, _key) = client(MockTransport::with_response(200, resp));
-        let bundle = client
-            .get_certificate()
-            .await
-            .unwrap()
-            .expect("Some bundle");
-        assert_eq!(bundle.hostname, "e0123.relay.example");
-        assert_eq!(bundle.cert_pem, "-CERT-");
-        assert_eq!(bundle.key_pem, "-KEY-");
-        let calls = client.transport.calls.lock().unwrap();
-        assert_eq!(calls[0].0, "GET");
-        assert_eq!(calls[0].1, "/v1/peer/certificate");
-    }
-
-    #[tokio::test]
-    async fn get_certificate_maps_404_to_none() {
-        let (client, _key) = client(MockTransport::with_response(
-            404,
-            "relay certificates not configured",
-        ));
-        assert!(client.get_certificate().await.unwrap().is_none());
-    }
-
     /// What a QR holds has to come back out of the field it is scanned into,
     /// and so does what someone reads off the screen instead.
     #[test]
     fn a_pairing_code_survives_the_uri_it_is_scanned_from() {
-        let uri = pairing_uri("K7M2-QX4P");
-        assert_eq!(uri, "isekai://pair?code=K7M2-QX4P");
+        let uri = pairing_uri("K7M2-QX4P", "ep:short");
+        assert_eq!(
+            uri, "isekai://pair?code=K7M2-QX4P",
+            "a cut-short ID is left out"
+        );
+        let with_id = pairing_uri("K7M2-QX4P", &format!("ep:{}", "a".repeat(64)));
         for input in [
             uri.as_str(),
+            with_id.as_str(),
             " isekai://pair?code=K7M2-QX4P ",
             "isekai://pair?code=K7M2-QX4P&v=1",
             "isekai://pair?code=K7M2-QX4P#x",
@@ -4588,10 +4774,63 @@ mod tests {
     /// A scanner sees whatever is in front of it. Only this project's own QR
     /// should turn into a request; everything else has to read as "keep
     /// looking" rather than as a code the proxy will refuse.
+    /// The Endpoint a QR names comes back out, a cut-short or doubled one is
+    /// refused rather than dropped, and the pairing is held to it.
+    #[test]
+    fn a_pairing_qr_names_its_endpoint() {
+        let id = format!("ep:{}", "0123456789abcdef".repeat(4));
+        let other = format!("ep:{}", "f".repeat(64));
+        let uri = pairing_uri("K7M2-QX4P", &id);
+        assert_eq!(uri, format!("isekai://pair?code=K7M2-QX4P&ep={id}"));
+        let read = PairingInput::parse(&format!(" {uri}#frag ")).unwrap();
+        assert_eq!(
+            read,
+            PairingInput {
+                code: "K7M2-QX4P".into(),
+                endpoint: Some(id.clone())
+            }
+        );
+        assert_eq!(read.check(&id), Ok(()));
+        assert_eq!(
+            read.check(&other),
+            Err(PairedWithAnother {
+                scanned: id.clone(),
+                answered: other.clone()
+            })
+        );
+        // Another parameter first, and the ID still counts.
+        let reordered = PairingInput::parse(&format!("isekai://pair?code=K7M2-QX4P&v=1&ep={id}"));
+        assert_eq!(reordered.unwrap().endpoint, Some(id.clone()));
+
+        // Typed, or a QR from before: nothing to hold it to.
+        for plain in ["K7M2-QX4P", "isekai://pair?code=K7M2-QX4P&v=1"] {
+            let read = PairingInput::parse(plain).unwrap();
+            assert_eq!(read.code, "K7M2-QX4P");
+            assert_eq!(read.endpoint, None);
+            assert_eq!(read.check(&other), Ok(()));
+        }
+
+        // Refused, not dropped.
+        let short = format!("isekai://pair?code=K7M2-QX4P&ep={}", &id[..20]);
+        assert!(matches!(
+            PairingInput::parse(&short),
+            Err(PairingInputError::NotAnEndpointId(_))
+        ));
+        let upper = format!("isekai://pair?code=K7M2-QX4P&ep={}", id.to_uppercase());
+        assert!(PairingInput::parse(&upper).is_err());
+        let empty = "isekai://pair?code=K7M2-QX4P&ep=";
+        assert!(PairingInput::parse(empty).is_err());
+        let doubled = format!("{uri}&ep={other}");
+        assert_eq!(
+            PairingInput::parse(&doubled),
+            Err(PairingInputError::SeveralEndpoints)
+        );
+    }
+
     #[test]
     fn only_our_own_uri_counts_as_a_scan() {
         assert_eq!(
-            pairing_code_in_uri(&pairing_uri("K7M2-QX4P")),
+            pairing_code_in_uri(&pairing_uri("K7M2-QX4P", "")),
             Some("K7M2-QX4P")
         );
         assert_eq!(

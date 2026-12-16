@@ -10,8 +10,10 @@ import SwiftUI
 /// core (`pairingCodeInScan`), so the app does not carry its own idea of the
 /// format.
 struct QRScannerView: View {
-    /// The pairing code, once one has been read. Called once; the sheet is
-    /// expected to dismiss.
+    /// What was scanned, once it holds a pairing code -- **the whole of it, not
+    /// the code**: the camera's QR names its Endpoint beside the code (`&ep=`),
+    /// and `pairWithCode` holds the pairing to it (Proxy spec §8.6.6). Called
+    /// once; the sheet is expected to dismiss.
     let onCode: (String) -> Void
     let onCancel: () -> Void
 
@@ -163,11 +165,11 @@ final class ScannerViewController: UIViewController, AVCaptureMetadataOutputObje
         for object in objects {
             guard let readable = object as? AVMetadataMachineReadableCodeObject,
                   let value = readable.stringValue,
-                  let code = pairingCodeInScan(scanned: value)
+                  pairingCodeInScan(scanned: value) != nil
             else { continue }
             handled = true
             UINotificationFeedbackGenerator().notificationOccurred(.success)
-            onCode?(code)
+            onCode?(value)
             return
         }
     }

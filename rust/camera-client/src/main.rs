@@ -77,6 +77,11 @@ fn show_rtt_plot(ui: &mut egui::Ui, rtt_history: &VecDeque<f64>) {
 /// listing, pairing and connecting runs next.
 struct ControlPlane {
     directory: camera_core::PeerDirectory,
+    /// The thumbprint of the key it was opened with. A key rotation changes
+    /// the key in use, and a plane opened with the old one is opened again
+    /// -- whichever task finds it first, so one that began before the
+    /// rotation cannot leave it on the retired key.
+    jkt: String,
     /// When to stop using it. Short of the token's real expiry, so a call does
     /// not start on a token that runs out partway through.
     good_until: Instant,
@@ -91,19 +96,28 @@ async fn control_plane<'a>(
     slot: &'a mut Option<ControlPlane>,
     cfg: &P2pConfig,
 ) -> anyhow::Result<&'a camera_core::PeerDirectory> {
+    let jkt = cfg.endpoint.jkt();
     if slot
         .as_ref()
-        .is_none_or(|held| held.good_until <= Instant::now())
+        .is_none_or(|held| held.good_until <= Instant::now() || held.jkt != jkt)
     {
         let token = camera_core::issue_endpoint_token(cfg).await?;
         let life = Duration::from_secs(token.expires_in.max(0) as u64);
         *slot = Some(ControlPlane {
             directory: camera_core::PeerDirectory::open_with_token(cfg, &token.endpoint_token)?,
             good_until: Instant::now() + life.saturating_sub(TOKEN_MARGIN),
+            jkt,
         });
     }
     Ok(&slot.as_ref().expect("just filled").directory)
 }
+
+/// What the key history's panel says about this app.
+const KEY_LOG_PROGRAM: camera_ui::key_log::Program = camera_ui::key_log::Program {
+    after_rotate: "The next connect hands it to the proxy and then Identity, and a connect \
+                   after the old key's tokens have run out puts the new key in place.",
+    issue_where: "Issue it under \"Key history\" in the window",
+};
 
 /// How long a disconnect waits for the connection task to report itself closed
 /// before killing it.
@@ -187,6 +201,13 @@ struct MyApp {
     /// The privacy policy, until it has been agreed to. Nothing else in the
     /// window is reachable while it has not been.
     consent: camera_ui::ConsentGate,
+    /// This Endpoint's own key history: where it stands, and what can be done
+    /// with it. Read once the policy has been agreed to.
+    key_log: camera_ui::key_log::KeyLogPanel,
+    /// The daily cross-check of the cameras' key histories with Identity
+    /// (`isekai_p2p::cross_check::keep_checking`). Started once the policy
+    /// has been agreed to, and aborted when the app is dropped.
+    cross_checking: Option<tokio::task::AbortHandle>,
 }
 
 impl MyApp {
@@ -226,6 +247,11 @@ impl MyApp {
             path_rx: None,
             migrate_tx: None,
             consent: camera_ui::ConsentGate::new("camera-client", japanese),
+            key_log: camera_ui::key_log::KeyLogPanel::new(
+                KEY_LOG_PROGRAM,
+                "camera-client-next-key.json",
+            ),
+            cross_checking: None,
         }
         .with_stored_auth0()
     }
@@ -266,8 +292,8 @@ impl MyApp {
     /// Load (or generate) the Endpoint key and show its id, so the operator can
     /// give it to the server before it issues a capability.
     fn load_endpoint_id(&mut self) {
-        match camera_core::load_or_generate_key(std::path::Path::new(&self.key_path)) {
-            Ok(key) => self.my_endpoint_id = Some(key.endpoint_id()),
+        match camera_core::load_or_generate_endpoint(std::path::Path::new(&self.key_path)) {
+            Ok(endpoint) => self.my_endpoint_id = Some(endpoint.endpoint_id().to_owned()),
             Err(e) => self.p2p_shared.lock().unwrap().status = format!("key error: {e:#}"),
         }
     }
@@ -305,8 +331,26 @@ impl MyApp {
         // listener: a listener is whichever one the camera started most
         // recently, but the Endpoint is what pairing recorded.
         let expected_endpoint = self.expected_endpoint.clone();
+        let key_path = self.key_path.clone();
+        let key_log = self.key_log.refresher();
 
         let handle = tokio::spawn(async move {
+            // **A key rotation goes on here**, before the connect uses the
+            // key: a connect is this viewer's "next start" ("Rotate key"
+            // starts one). Never fatal. No certificate key: a viewer holds
+            // no certificate, so its history goes to the proxy without an
+            // attestation.
+            // A control plane held open with the key this replaces is opened
+            // again with the one now in use ([`ControlPlane::jkt`]).
+            let cfg = camera_core::key_continuity::carry_rotation_on(
+                cfg,
+                std::path::Path::new(&key_path),
+                None,
+            )
+            .await;
+            // The panel, read now that the rotation is carried on: whether
+            // the connect goes on to work or not (#520).
+            key_log.clone().anew(key_path.clone()).await;
             // The relay leg goes on a shared, unconnected socket so a direct
             // path can be opened from its binding, and on the app's
             // registration so the video connection can share it.
@@ -392,20 +436,28 @@ impl MyApp {
                 Some(host) => (host.to_string(), true),
                 None => ("127.0.0.1".to_string(), false),
             };
-            // What the peer signed about its own key, if it has said anything.
-            // Absent is ordinary and changes nothing; present means the
-            // handshake has to produce that key (§8.6.5).
-            let pin = match camera_core::AttestedPeer::from_connection(&session.connection()) {
-                Ok(pin) => {
-                    tracing::info!(
-                        peer = %pin.peer_endpoint,
-                        "the peer signed for its video key; the handshake has to present it",
-                    );
-                    Some(pin)
-                }
-                Err(why) => {
-                    tracing::info!("{why}");
+            // What the peer signed about its own key, if it has said anything,
+            // held against what this device keeps about it: its key history
+            // and whether it has been pinned before (§8.6.5, §8.6.6). Absent
+            // is ordinary for a peer never pinned; for one that has been, it
+            // is refused.
+            let store = match camera_core::paired::store() {
+                Ok(store) => Some(store),
+                Err(e) => {
+                    // No configuration directory: nothing is kept, as before
+                    // P2b, and said so.
+                    tracing::warn!("{e:#}; no record of pinned peers is kept");
                     None
+                }
+            };
+            let pin = match camera_core::check_peer(&session.connection(), store.as_ref(), None) {
+                Ok(pin) => pin,
+                Err(e) => {
+                    shared.lock().unwrap().status = format!("refused: {e}");
+                    tracing::error!("{e}");
+                    // Closed for the same reason as a wrong peer above.
+                    session.close().await;
+                    return;
                 }
             };
             if let Err(e) = camera_core::require_something_to_check(verify, pin.is_some()) {
@@ -425,6 +477,9 @@ impl MyApp {
                     session.connection_id()
                 );
             }
+            // Where this viewer's key history stands, and handing it over:
+            // beside the connection, never in its way.
+            tokio::spawn(key_log.run(key_path, Some(cfg.clone())));
 
             // Receiving establishes once the server binds the relay for this
             // connection id. `receive_frames` retries the video handshake across
@@ -436,6 +491,7 @@ impl MyApp {
             // and one that is would go quiet and time out half a minute later
             // without ever saying why.
             let ended = session.ended();
+            let pinned = pin.is_some();
             tokio::select! {
                 received = camera_core::receive_frames_with(
                     &hostname,
@@ -453,7 +509,12 @@ impl MyApp {
                     },
                 ) => {
                     if let Err(e) = received {
-                        shared.lock().unwrap().status = format!("receive error: {e:#}");
+                        // A refused certificate says what to do about it:
+                        // connecting again is refused the same way (#517).
+                        shared.lock().unwrap().status = match camera_core::refused_for_good(&e, pinned) {
+                            Some(said) => format!("refused: {said}"),
+                            None => format!("receive error: {e:#}"),
+                        };
                     }
                 }
                 () = ended.cancelled() => {
@@ -551,8 +612,14 @@ impl MyApp {
     /// The config the control-plane calls need. Same values the connect uses;
     /// built here so listing and pairing do not have to wait for a connection.
     fn p2p_config(&self) -> anyhow::Result<P2pConfig> {
-        let key = camera_core::load_or_generate_key(std::path::Path::new(&self.key_path))?;
-        Ok(P2pConfig {
+        let endpoint =
+            camera_core::load_or_generate_endpoint(std::path::Path::new(&self.key_path))?;
+        Ok(self.config_for(endpoint))
+    }
+
+    /// [`Self::p2p_config`], for an Endpoint already loaded.
+    fn config_for(&self, endpoint: camera_core::EndpointIdentity) -> P2pConfig {
+        P2pConfig {
             narrowing: Default::default(),
             identity_url: self.identity_url.clone(),
             identity_http3: false,
@@ -571,8 +638,8 @@ impl MyApp {
             protocol: self.protocol.clone(),
             device_name: Some("camera-client".to_string()),
             token_ttl: None,
-            key,
-        })
+            endpoint,
+        }
     }
 
     /// Ask the proxy which cameras this device may connect to.
@@ -604,6 +671,31 @@ impl MyApp {
                 Err(e) => *status.lock().unwrap() = Some(format!("list failed: {e:#}")),
             }
         });
+    }
+
+    /// Start the daily cross-check of the paired and pinned cameras' key
+    /// histories with Identity, once (`isekai_p2p::cross_check`).
+    ///
+    /// **Only after the privacy policy has been agreed to**, like everything
+    /// else that reaches the service. The Identity URL is the one set when it
+    /// starts.
+    fn start_cross_checking(&mut self) {
+        if self.cross_checking.is_some() {
+            return;
+        }
+        let store = match camera_core::paired::store() {
+            Ok(store) => store,
+            Err(e) => {
+                tracing::warn!("{e:#}; the cameras' key histories are not cross-checked");
+                // Not tried again every frame.
+                self.cross_checking = Some(tokio::spawn(async {}).abort_handle());
+                return;
+            }
+        };
+        let identity = camera_core::Identity::new(self.identity_url.clone(), false);
+        self.cross_checking = Some(
+            tokio::spawn(camera_core::cross_check::keep_checking(identity, store)).abort_handle(),
+        );
     }
 
     /// Redeem a code the camera displayed. Nothing goes back the other way.
@@ -642,6 +734,18 @@ impl MyApp {
                             "paired, but could not remember which Endpoint: {e:#}; later \
                              connections to this camera cannot be checked against it",
                         );
+                    } else {
+                        // The camera's key history from Identity, straight
+                        // away: pairing has just started its record over. Not
+                        // fatal; the connect learns it from the proxy, and
+                        // the daily check asks again. **A task of its own**,
+                        // so that the pairing's status and the control plane
+                        // (held here) do not wait on Identity.
+                        let cfg = cfg.clone();
+                        let endpoint = grant.owner_endpoint.clone();
+                        tokio::spawn(async move {
+                            camera_core::paired::cross_check(&cfg, &endpoint).await;
+                        });
                     }
                     // Read the list back straight away rather than making the
                     // operator work out that a refresh is now needed — and it
@@ -708,10 +812,12 @@ impl MyApp {
             ui.text_edit_singleline(&mut self.pairing_code);
             if ui.button("Pair").clicked() {
                 // Whatever a scanner put in the field, or what someone read off
-                // the camera's screen — both arrive here.
-                let code = camera_core::pairing_code_from_input(&self.pairing_code);
-                if !code.is_empty() {
-                    self.pair(code);
+                // the camera's screen — both arrive here, and go on **as they
+                // are**: a scanned URI names the camera's Endpoint, which the
+                // pairing is held to.
+                let input = self.pairing_code.trim().to_owned();
+                if !input.is_empty() {
+                    self.pair(input);
                     self.pairing_code.clear();
                 }
             }
@@ -853,6 +959,24 @@ impl MyApp {
             });
     }
 
+    /// This Endpoint's own key history. Read from the files beside the key
+    /// the first time it is drawn; a connect hands it over and reads it
+    /// again.
+    fn key_log_ui(&mut self, ui: &mut egui::Ui) {
+        // Again when the key path names another key (#520).
+        self.key_log.read_for(&self.key_path);
+        if let Some(action) = self.key_log.ui(ui) {
+            // Issuing hands the history over with it, and sending again
+            // needs it. **Loaded, never generated**: the key path can have
+            // been changed since the panel was read, and a key made here
+            // would get a history nobody has paired with.
+            let cfg = camera_core::load_endpoint(std::path::Path::new(&self.key_path))
+                .ok()
+                .map(|endpoint| self.config_for(endpoint));
+            self.key_log.act(action, &self.key_path, cfg);
+        }
+    }
+
     /// Which path the traffic is on, and what it could move to.
     fn path_status_ui(&self, ui: &mut egui::Ui) {
         let show = |ui: &mut egui::Ui,
@@ -905,6 +1029,9 @@ impl Drop for MyApp {
         // the connection task. Without this its msquic handles stay open and
         // the drain in `main` times out.
         self.disconnect();
+        if let Some(task) = self.cross_checking.take() {
+            task.abort();
+        }
     }
 }
 
@@ -915,6 +1042,21 @@ impl eframe::App for MyApp {
         // first thing a new installation sees and the only thing it can act on.
         if !self.consent.show(ui) {
             return;
+        }
+        self.start_cross_checking();
+        // **The connection ended on its own** -- refused, timed out, the proxy
+        // let go: let go of it here too, keeping what it said, so the window
+        // offers Connect again rather than waiting for a feed that is not
+        // coming (#517).
+        if self.connected
+            && self
+                .p2p_task
+                .as_ref()
+                .is_some_and(|task| task.is_finished())
+        {
+            let said = self.p2p_shared.lock().unwrap().status.clone();
+            self.disconnect();
+            self.p2p_shared.lock().unwrap().status = said;
         }
         let ctx = ui.ctx().clone();
         // 新しいフレーム受信（最新のみ使う）
@@ -1026,6 +1168,10 @@ impl eframe::App for MyApp {
                     if self.connected {
                         self.path_status_ui(ui);
                     }
+
+                    egui::CollapsingHeader::new("Key history")
+                        .default_open(false)
+                        .show(ui, |ui| self.key_log_ui(ui));
 
                     ui.separator();
 

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use crate::endpoint::EndpointKey;
+use crate::endpoint::EndpointIdentity;
 
 /// Header names carrying the PoP proof (spec §8.0).
 pub const HEADER_ENDPOINT_ID: &str = "x-endpoint-id";
@@ -62,14 +62,18 @@ pub fn canonical_pop_string(
 }
 
 /// Produce PoP headers for a request, generating a fresh nonce and timestamp
-/// and signing the canonical string with the Endpoint key.
+/// and signing the canonical string with the Endpoint's current key.
+///
+/// `X-Endpoint-Id` is the Endpoint's stored ID, which after a key replacement
+/// is not the one the signing key derives to; the server finds the key by the
+/// ID (and `cnf.jkt`), not the other way round.
 pub fn sign_request(
-    key: &EndpointKey,
+    key: &EndpointIdentity,
     method: &str,
     path_with_query: &str,
     body: &[u8],
 ) -> PopHeaders {
-    let endpoint_id = key.endpoint_id();
+    let endpoint_id = key.endpoint_id().to_owned();
     let nonce = random_nonce();
     let timestamp = OffsetDateTime::now_utc()
         .format(&Rfc3339)
@@ -104,6 +108,39 @@ mod tests {
     use p256::ecdsa::Signature;
     use p256::ecdsa::signature::Verifier;
 
+    /// **An Endpoint whose key was rotated to ML-DSA-65 signs PoP with it**,
+    /// under the stored ID, and the signature verifies by its AKP JWK. The
+    /// header it travels in is about 4.4 KB -- under the 32 KiB Identity and
+    /// the Proxy take on every transport.
+    #[test]
+    fn an_ml_dsa_key_signs_pop_under_the_stored_name() {
+        let origin = EndpointIdentity::generate();
+        let key = crate::ml_dsa::MlDsaKey::generate();
+        let rotated = EndpointIdentity::new(origin.endpoint_id(), key.clone()).unwrap();
+        let pop = sign_request(&rotated, "POST", "/v1/peer/connect", b"{}");
+        assert_eq!(pop.endpoint_id, origin.endpoint_id());
+        let canonical = canonical_pop_string(
+            "POST",
+            "/v1/peer/connect",
+            &pop.endpoint_id,
+            &pop.timestamp,
+            &pop.nonce,
+            b"{}",
+        );
+        assert!(crate::endpoint::verify_b64url(
+            &key.public_jwk(),
+            canonical.as_bytes(),
+            &pop.signature
+        ));
+        assert!(!crate::endpoint::verify_b64url(
+            &origin.public_jwk(),
+            canonical.as_bytes(),
+            &pop.signature
+        ));
+        let headers: usize = pop.as_pairs().iter().map(|(n, v)| n.len() + v.len()).sum();
+        assert!((4_000..32 * 1024).contains(&headers), "{headers}");
+    }
+
     #[test]
     fn canonical_string_shape() {
         let s = canonical_pop_string("POST", "/v1/peer/connect", "ep:a", "t", "n", b"{}");
@@ -120,7 +157,7 @@ mod tests {
 
     #[test]
     fn sign_request_produces_verifiable_pop() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let body = br#"{"protocol":"isekai-camera-v1"}"#;
         let pop = sign_request(&key, "POST", "/v1/peer-listeners", body);
         assert_eq!(pop.endpoint_id, key.endpoint_id());
@@ -141,9 +178,36 @@ mod tests {
         assert!(vk.verify(canonical.as_bytes(), &sig).is_ok());
     }
 
+    /// The header names the Endpoint by its stored ID, which a replaced key
+    /// does not derive to; the signature is still the current key's.
+    #[test]
+    fn sign_request_names_the_stored_id_not_the_key() {
+        use crate::endpoint::EndpointKey;
+        let key = EndpointKey::generate();
+        let stored = EndpointKey::generate().derive_endpoint_id();
+        let endpoint = EndpointIdentity::new(stored.clone(), key.clone()).unwrap();
+        let pop = sign_request(&endpoint, "GET", "/v1/peer/x", b"");
+        assert_eq!(pop.endpoint_id, stored);
+        assert_ne!(pop.endpoint_id, key.derive_endpoint_id());
+
+        let canonical = canonical_pop_string(
+            "GET",
+            "/v1/peer/x",
+            &stored,
+            &pop.timestamp,
+            &pop.nonce,
+            b"",
+        );
+        assert!(crate::endpoint::verify_b64url(
+            &key.public_jwk(),
+            canonical.as_bytes(),
+            &pop.signature
+        ));
+    }
+
     #[test]
     fn as_pairs_yields_all_four_headers() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let pop = sign_request(&key, "GET", "/v1/peer/connections/x", b"");
         let names: Vec<&str> = pop.as_pairs().iter().map(|(n, _)| *n).collect();
         assert_eq!(

@@ -50,7 +50,7 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceBuilder;
 use tower_http::auth::AddAuthorizationLayer;
 
-use crate::endpoint::EndpointKey;
+use crate::endpoint::EndpointIdentity;
 use crate::observed::{ObservedAddressWatch, spawn_observed_address_watch};
 use crate::pop;
 use crate::transport::{AddressFamily, Liveness, make_client_config};
@@ -425,7 +425,7 @@ fn relay_connector(
 /// Signing once as the session is opened matches that request, since each
 /// session makes exactly one. The proxy allows ±60 s of timestamp skew, so the
 /// request must go out promptly after this.
-fn sign_connect_udp(key: &EndpointKey, path: &str) -> pop::PopHeaders {
+fn sign_connect_udp(key: &EndpointIdentity, path: &str) -> pop::PopHeaders {
     pop::sign_request(key, "CONNECT", path, b"")
 }
 
@@ -639,7 +639,7 @@ impl Drop for BindSession {
 pub async fn open_bind_session(
     target: &str,
     endpoint_token: &str,
-    key: &EndpointKey,
+    key: &EndpointIdentity,
     connection_id: &str,
     forward_to: SocketAddr,
     ticket: Option<&str>,
@@ -711,7 +711,7 @@ pub async fn open_bind_session(
 pub async fn open_public_bind_session(
     target: &str,
     endpoint_token: &str,
-    key: &EndpointKey,
+    key: &EndpointIdentity,
     forward_to: SocketAddr,
     ticket: Option<&str>,
     opts: RelayOptions,
@@ -778,7 +778,7 @@ enum BoundUdp<'a> {
 async fn open_bound_udp(
     target: &str,
     endpoint_token: &str,
-    key: &EndpointKey,
+    key: &EndpointIdentity,
     kind: BoundUdp<'_>,
     forward_to: SocketAddr,
     ticket: Option<&str>,
@@ -1037,7 +1037,7 @@ impl Drop for ConnectRelay {
 pub async fn open_connect_relay(
     proxy_url: &str,
     endpoint_token: &str,
-    key: &EndpointKey,
+    key: &EndpointIdentity,
     connection_id: &str,
     masque_uri: &str,
     local_bind: SocketAddr,
@@ -1310,7 +1310,7 @@ mod tests {
     }
 
     fn a_pop() -> pop::PopHeaders {
-        sign_connect_udp(&EndpointKey::generate(), CONNECT_UDP_BIND_PATH)
+        sign_connect_udp(&EndpointIdentity::generate(), CONNECT_UDP_BIND_PATH)
     }
 
     /// **The whole request, not the helpers.** Asserting each helper leaves the
@@ -1464,7 +1464,7 @@ mod tests {
     /// on the wire, and an empty body — never the capsule stream.
     #[test]
     fn connect_udp_pop_is_verifiable_over_an_empty_body() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let pop = sign_connect_udp(&key, CONNECT_UDP_BIND_PATH);
 
         assert_eq!(pop.endpoint_id, key.endpoint_id());
@@ -1516,7 +1516,7 @@ mod tests {
     /// Every PoP value must survive as an HTTP header value.
     #[test]
     fn pop_values_are_valid_header_values() {
-        let key = EndpointKey::generate();
+        let key = EndpointIdentity::generate();
         let pop = sign_connect_udp(&key, "/.well-known/masque/udp/127.0.0.1/30001/");
         for (_, value) in pop.as_pairs() {
             header_value(value).expect("PoP value is a valid header value");

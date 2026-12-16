@@ -66,7 +66,7 @@ fn deliver_frame(
     // Taken out of the lock before encoding, so the encode neither happens
     // under it nor happens at all while nobody is connected — which is most of
     // the time a camera is started, and was thirty discarded JPEGs a second.
-    let Some(sender) = mjpeg.lock().unwrap().clone() else {
+    let Some(sender) = open_sender(mjpeg) else {
         return Ok(std::ops::ControlFlow::Continue(()));
     };
 
@@ -84,10 +84,31 @@ fn deliver_frame(
             // Drop this frame under backpressure.
         }
         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
-            tracing::error!("mjpeg sender closed");
+            // Closed between the check above and now: the next frame lets go.
+            tracing::debug!("the stream's session ended while a frame was being encoded");
         }
     }
     Ok(std::ops::ControlFlow::Continue(()))
+}
+
+/// The stream's sender, while a session is taking frames.
+///
+/// **One whose session has ended is let go of here, and that is said once**
+/// (#519). The session ends without the window's Close -- an Open that fails
+/// at start-up, a refused attestation -- and its receiver goes with it. Kept,
+/// every frame after was encoded for nobody and logged at `error`, about
+/// thirty lines a second until the next Open.
+fn open_sender(
+    holder: &Mutex<Option<tokio::sync::mpsc::Sender<Bytes>>>,
+) -> Option<tokio::sync::mpsc::Sender<Bytes>> {
+    let mut held = holder.lock().unwrap();
+    let sender = held.as_ref()?;
+    if !sender.is_closed() {
+        return Some(sender.clone());
+    }
+    *held = None;
+    tracing::info!("the stream's session has ended; frames are not encoded until the next Open");
+    None
 }
 
 /// The name the privacy-policy agreement is recorded under — the window's
@@ -351,7 +372,16 @@ struct P2pShared {
     /// Under `--accept-privacy-policy` this ends the process (see
     /// [`MyApp::exit_when_stopped`]).
     stopped: Option<String>,
+    /// The running session's configuration, kept for handing the key history
+    /// over: the same credential, and the same Endpoint.
+    cfg: Option<P2pConfig>,
 }
+
+/// What the key history's panel says about this app.
+const KEY_LOG_PROGRAM: camera_ui::key_log::Program = camera_ui::key_log::Program {
+    after_rotate: "Stop and start the server to hand it to the proxy and then Identity.",
+    issue_where: "Issue it under \"Key history\" in the window",
+};
 
 /// How many lines of binding activity the UI keeps.
 const ACTIVITY_LINES: usize = 20;
@@ -494,6 +524,9 @@ struct MyApp {
     key_path: String,
     protocol: String,
     register: bool,
+    /// This Endpoint's key history: where it stands, and what can be done
+    /// with it.
+    key_log: camera_ui::key_log::KeyLogPanel,
     client_endpoint_id: String,
     client_connection_id: String,
 
@@ -586,6 +619,10 @@ impl MyApp {
             key_path: "camera-server-endpoint.pem".to_string(),
             protocol: camera_core::CAMERA_PROTOCOL.to_string(),
             register: true,
+            key_log: camera_ui::key_log::KeyLogPanel::new(
+                KEY_LOG_PROGRAM,
+                "camera-server-next-key.json",
+            ),
             client_endpoint_id: String::new(),
             client_connection_id: String::new(),
             open_task: None,
@@ -695,17 +732,23 @@ impl MyApp {
         let video_key_path = video_key_path_beside(&key_path);
         // To tell a session that ended on its own from one Close ended.
         let activity_shutdown = shutdown.clone();
+        // The key this Open is for is the one the panel shows: what a
+        // previous Open said or read about another key is gone, and any of
+        // its tasks still running writes nothing here (#520).
+        self.key_log.show(&key_path);
+        let key_log = self.key_log.refresher();
 
         let handle = tokio::spawn(async move {
-            let key = match camera_core::load_or_generate_key(std::path::Path::new(&key_path)) {
-                Ok(key) => key,
-                Err(e) => {
-                    let mut s = shared.lock().unwrap();
-                    s.status = format!("key error: {e:#}");
-                    s.stopped = Some(s.status.clone());
-                    return;
-                }
-            };
+            let endpoint =
+                match camera_core::load_or_generate_endpoint(std::path::Path::new(&key_path)) {
+                    Ok(endpoint) => endpoint,
+                    Err(e) => {
+                        let mut s = shared.lock().unwrap();
+                        s.status = format!("key error: {e:#}");
+                        s.stopped = Some(s.status.clone());
+                        return;
+                    }
+                };
             let cfg = P2pConfig {
                 narrowing: Default::default(),
                 identity_url,
@@ -715,11 +758,25 @@ impl MyApp {
                 protocol,
                 device_name: Some("camera-server".to_string()),
                 token_ttl: None,
-                key,
+                endpoint,
             };
+            // A key rotation goes on here, before the session stands up with
+            // the keys it leaves in use ("Rotate key" starts one). Never fatal.
+            let cfg = camera_core::key_continuity::carry_rotation_on(
+                cfg,
+                std::path::Path::new(&key_path),
+                Some(std::path::Path::new(&video_key_path)),
+            )
+            .await;
+            // The panel, read now that the rotation is carried on: whether
+            // the session goes on to stand up or not (#520).
+            key_log.clone().anew(key_path.clone()).await;
             // Automatic, since the proxy has already checked that a grant
             // authorizes the peer and this is what removes the operator from
             // the connection path. The UI shows who is connected.
+            // Kept for the key history, which hands itself over with the same
+            // credential.
+            let kept_cfg = cfg.clone();
             match camera_core::spawn_p2p_server(
                 Some(reg),
                 cfg,
@@ -738,8 +795,12 @@ impl MyApp {
                             server.info.listener_id, server.info.endpoint_id
                         );
                         s.info = Some(server.info);
+                        s.cfg = Some(kept_cfg.clone());
                         s.observed = Some(server.observed);
                     }
+                    // Where the key history stands, and handing it over: beside
+                    // the session, never in its way.
+                    tokio::spawn(key_log.run(key_path.clone(), Some(kept_cfg)));
                     // Follow what the automatic binding does, so the operator
                     // can see who connected without having done anything.
                     let activity_shared = Arc::clone(&shared);
@@ -1170,6 +1231,17 @@ impl MyApp {
         });
     }
 
+    /// This Endpoint's key history, while the session runs: issuing it and
+    /// sending it again use the session's configuration.
+    fn key_log_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(cfg) = self.p2p_shared.lock().unwrap().cfg.clone() else {
+            return;
+        };
+        if let Some(action) = self.key_log.ui(ui) {
+            self.key_log.act(action, &self.key_path, Some(cfg));
+        }
+    }
+
     fn p2p_status_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let (status, info, capability, observed) = {
@@ -1221,6 +1293,8 @@ impl MyApp {
         self.grants_ui(ui);
         ui.separator();
         self.activity_ui(ui);
+        ui.separator();
+        self.key_log_ui(ui);
 
         // The exchange this replaces. Kept for a proxy without grants, and for
         // when something in the automatic path needs to be worked around.
@@ -1261,7 +1335,18 @@ impl MyApp {
     /// way, which is what makes this one-directional exchange work.
     fn pairing_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Add a device");
-        let shown = self.p2p_shared.lock().unwrap().pairing_code.clone();
+        // The QR names this camera's Endpoint beside the code, which a viewer
+        // holds the pairing to (Proxy spec §8.6.6). Empty before the server
+        // has said who it is, and the QR is then the code alone.
+        let (shown, me) = {
+            let shared = self.p2p_shared.lock().unwrap();
+            let me = shared
+                .info
+                .as_ref()
+                .map(|info| info.endpoint_id.to_string())
+                .unwrap_or_default();
+            (shared.pairing_code.clone(), me)
+        };
         match shown {
             Some(code) => match code_remaining(&code.expires_at, OffsetDateTime::now_utc()) {
                 CodeLife::Expired => {
@@ -1275,7 +1360,7 @@ impl MyApp {
                     // the bare code shows a phone user some text and leaves them
                     // to find the app themselves.
                     if self.qr_texture.is_none()
-                        && let Some(image) = qr_image(&camera_core::pairing_uri(&code.code))
+                        && let Some(image) = qr_image(&camera_core::pairing_uri(&code.code, &me))
                     {
                         self.qr_texture = Some(ctx.load_texture(
                             "pairing-qr",
@@ -1632,7 +1717,11 @@ mod tests {
     /// its quiet zone intact — without one, scanners often will not see it.
     #[test]
     fn the_pairing_qr_is_square_and_bordered() {
-        let image = qr_image(&camera_core::pairing_uri("K7M2-QX4P")).expect("encodes");
+        let image = qr_image(&camera_core::pairing_uri(
+            "K7M2-QX4P",
+            &format!("ep:{}", "0123456789abcdef".repeat(4)),
+        ))
+        .expect("encodes");
         assert_eq!(image.size[0], image.size[1]);
         assert_eq!(image.pixels.len(), image.size[0] * image.size[1]);
         // Every corner is inside the quiet zone.

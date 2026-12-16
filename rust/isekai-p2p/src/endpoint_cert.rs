@@ -59,7 +59,8 @@ use anyhow::Context as _;
 // it: `agent` is where this crate gathers the `isekai-p2p-core` names its API
 // speaks in.
 use crate::agent::{
-    attest, Attestation, EndpointKey, IssuedCertificate, MasqueH3Transport, ProxyClient, ProxyError,
+    attest, Attestation, EndpointIdentity, IssuedCertificate, MasqueH3Transport, ProxyClient,
+    ProxyError,
 };
 use crate::secret::write_secret;
 use isekai_p2p_core::outcome::{Outcome, Reading};
@@ -141,6 +142,24 @@ pub enum CertificateError {
         explain: String,
     },
 
+    /// The proxy refused the attestation, which takes the certificate with it.
+    ///
+    /// **Most often this device does not hold the key the proxy pins.** The
+    /// proxy takes an attestation only by the head of the Endpoint's key
+    /// history, and the head moved on without this device: rotated by another
+    /// tool, or the rotation file that held the new key was lost. Nothing here
+    /// can mend that -- the key that would is not on this device -- so the
+    /// error says so, and what to do. Read like [`Self::Proxy`]: the words are
+    /// added, the outcome is the proxy's.
+    #[error("{answer}. {explain}")]
+    AttestationRefused {
+        /// What the proxy said. Boxed: it is the larger half, and this error
+        /// is in every `Result` of this module.
+        answer: Box<ProxyError>,
+        /// Which key this device attested with, and what to do.
+        explain: String,
+    },
+
     /// Something this host had to do first failed, so **nothing was sent**.
     ///
     /// Reading or generating the key, building the CSR, formatting the
@@ -172,6 +191,9 @@ impl CertificateError {
     pub fn outcome(&self) -> Outcome {
         match self {
             CertificateError::Proxy { answer, reading } => Outcome::of_proxy(answer, reading),
+            CertificateError::AttestationRefused { answer, .. } => {
+                Outcome::of_proxy(answer, &reading::CERTIFICATE_ISSUE)
+            }
             CertificateError::Malformed { explain } => Outcome::Malformed {
                 explain: explain.clone(),
             },
@@ -211,7 +233,7 @@ impl CertificateError {
 /// as it did before any of this existed.
 pub async fn issue(
     proxy: &ProxyClient<MasqueH3Transport>,
-    endpoint_key: &EndpointKey,
+    endpoint_key: &EndpointIdentity,
     key: &KeyPair,
 ) -> Result<Option<EndpointCert>, CertificateError> {
     let parameters =
@@ -294,13 +316,32 @@ pub async fn issue(
             step: "format the attestation's expiry",
             explain: e.to_string(),
         })?;
-    let attestation = attest(endpoint_key, &params.hostname, &local, &expires_at);
+    let attestation = match attestation_withheld(&proxy.endpoint_token()) {
+        None => Some(attest(endpoint_key, &params.hostname, &local, &expires_at)),
+        Some(why) => {
+            // Issued without one rather than not issued: the proxy refuses the
+            // whole request over an attestation it cannot store, and this
+            // Endpoint has no attestation obligation under such an ID either.
+            // What is lost is only what an initiator could have pinned.
+            tracing::warn!("issuing without an attestation: {why}");
+            None
+        }
+    };
 
-    let issued = issue_with_retries(proxy, &csr, Some(&attestation))
+    let issued = issue_with_retries(proxy, &csr, attestation.as_ref())
         .await
-        .map_err(|answer| CertificateError::Proxy {
-            answer,
-            reading: &reading::CERTIFICATE_ISSUE,
+        .map_err(|answer| {
+            if attestation_refused(&answer, attestation.is_some()) {
+                CertificateError::AttestationRefused {
+                    explain: not_the_head(endpoint_key),
+                    answer: Box::new(answer),
+                }
+            } else {
+                CertificateError::Proxy {
+                    answer,
+                    reading: &reading::CERTIFICATE_ISSUE,
+                }
+            }
         })?;
     let Some(issued) = issued else {
         // `parameters` answered and this did not. They arrived in the same
@@ -345,6 +386,51 @@ pub async fn issue(
         .map_err(|e| CertificateError::local("assemble the certificate bundle", e))
 }
 
+/// Whether the proxy refused the attestation this device sent (`400
+/// attestation-invalid`).
+fn attestation_refused(answer: &ProxyError, sent: bool) -> bool {
+    sent && matches!(answer, ProxyError::Problem { status: 400, .. })
+        && answer.kind() == Some("attestation-invalid")
+}
+
+/// What to say about [`CertificateError::AttestationRefused`]: which key this
+/// device attested with, and what to do about it.
+///
+/// - **The key file's own key**: the history has most likely moved on to a key
+///   this device does not hold (#470: a rotation by another tool, or a lost
+///   rotation file), and the way back is to put that key in the key file.
+/// - **The key a rotation of this device's moves to** (its rotation file
+///   says the proxy serves it, and Identity still takes the key file's): this
+///   device does hold the head, so that advice would be wrong -- the key file
+///   is what PoP still signs with, and replacing it would stop the start at
+///   Identity instead. The rotation is pointed at, and the key file is to be
+///   left alone.
+fn not_the_head(endpoint: &EndpointIdentity) -> String {
+    let key = endpoint.attesting_key();
+    if key.jkt() != endpoint.jkt() {
+        return format!(
+            "This device attested {} with the {} key {} that its own key rotation moves to, \
+             which the proxy should be serving as the head. Leave the key file as it is: it \
+             holds the key Identity still takes, and the rotation replaces it once Identity \
+             has switched. portal-server's `--key-log status` (camera-server's window) says \
+             where the rotation stands",
+            endpoint.endpoint_id(),
+            key.alg(),
+            key.jkt(),
+        );
+    }
+    format!(
+        "This device attested {} with its {} key {}. The proxy takes an attestation only by \
+         the head of the Endpoint's key history, so if the history has moved on to another \
+         key -- rotated without this device, by another tool or with its rotation file lost \
+         -- this device cannot attest until it holds that key: put it in the Endpoint's key \
+         file, with the Endpoint ID in the ID file beside it, and start again",
+        endpoint.endpoint_id(),
+        key.alg(),
+        key.jkt(),
+    )
+}
+
 /// How long a statement stands.
 ///
 /// It bounds the *statement*, not the certificate. What is vouched for is a
@@ -352,7 +438,7 @@ pub async fn issue(
 /// one certificate is not a statement about something that stopped being true.
 /// A fresh one goes out with every issuance, so this only has to outlast the
 /// gap between them.
-const ATTESTATION_LIFETIME: time::Duration = time::Duration::days(90);
+pub(crate) const ATTESTATION_LIFETIME: time::Duration = time::Duration::days(90);
 
 /// How long to wait between attempts when the proxy has nothing to say about it.
 ///
@@ -504,6 +590,32 @@ pub fn spki_sha256(key: &KeyPair) -> String {
     isekai_p2p_core::certificate::spki_sha256(key)
 }
 
+/// Why this Endpoint must not publish an attestation under `endpoint_token`,
+/// or `None` when it may.
+///
+/// **Only a positively truncated ID withholds.** The token names the ID the
+/// proxy acts under ([`isekai_p2p_core::identity::endpoint_id_claim`]), and the
+/// proxy refuses an attestation under anything but the full form, with `400
+/// attestation-invalid` -- and with it the certificate it was attached to
+/// (#470, Addendum 1). A token this side cannot read is left to the proxy
+/// rather than guessed at: the attestation is optional, and dropping it on a
+/// guess would silently give up the pin.
+///
+/// Public so a caller can show the same reason as a state, not only as a log
+/// line: an Endpoint in this position cannot attest or rotate until it is
+/// registered again under its full ID.
+pub fn attestation_withheld(endpoint_token: &str) -> Option<String> {
+    let id = isekai_p2p_core::identity::endpoint_id_claim(endpoint_token)?;
+    if isekai_p2p_core::endpoint::is_full_endpoint_id(&id) {
+        return None;
+    }
+    Some(format!(
+        "the Endpoint Token names {id}, not a full Endpoint ID (ep: and 64 hex digits). The \
+         proxy accepts an attestation or a key history only under the full ID, so this \
+         Endpoint cannot attest or rotate its key until it is registered again under it"
+    ))
+}
+
 /// The SPKI digest of a certificate, in the form the attestation names.
 ///
 /// The same value [`spki_sha256`] computes for a key, arrived at from the other
@@ -592,6 +704,112 @@ fn pkcs12_bundle(cert_pem: &str, key_pem: &str) -> anyhow::Result<Option<String>
 #[cfg(not(windows))]
 fn pkcs12_bundle(_cert_pem: &str, _key_pem: &str) -> anyhow::Result<Option<String>> {
     Ok(None)
+}
+
+#[cfg(test)]
+mod attestation_tests {
+    use super::{attestation_refused, attestation_withheld, not_the_head, CertificateError};
+    use base64::Engine as _;
+    use isekai_p2p_core::endpoint::EndpointIdentity;
+    use isekai_p2p_core::outcome::Outcome;
+    use isekai_p2p_core::proxy::{Problem, ProxyError};
+
+    fn jwt(claims: &str) -> String {
+        format!(
+            "header.{}.signature",
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims)
+        )
+    }
+
+    fn refused(status: u16, kind: &str) -> ProxyError {
+        ProxyError::Problem {
+            status,
+            problem: Some(Problem {
+                type_uri: format!("https://isekai.tools/problems/{kind}"),
+                title: String::new(),
+                status,
+                detail: Some("attestation jwk is not this endpoint's pin key".into()),
+            }),
+            retry_after: None,
+        }
+    }
+
+    /// **A refused attestation says which key this device signed with, and how
+    /// to get the one its history moved on to.** An Endpoint rotated without
+    /// this device -- by another tool, or with its rotation file lost --
+    /// otherwise stops at every start with the proxy's bare `400`.
+    #[test]
+    fn a_refused_attestation_names_the_key_and_the_way_back() {
+        assert!(attestation_refused(
+            &refused(400, "attestation-invalid"),
+            true
+        ));
+        // Not sent, so not this device's attestation that was refused.
+        assert!(!attestation_refused(
+            &refused(400, "attestation-invalid"),
+            false
+        ));
+        assert!(!attestation_refused(&refused(400, "csr-invalid"), true));
+        assert!(!attestation_refused(
+            &refused(429, "certificate-rate-limited"),
+            true
+        ));
+
+        let endpoint = EndpointIdentity::generate();
+        let error = CertificateError::AttestationRefused {
+            answer: Box::new(refused(400, "attestation-invalid")),
+            explain: not_the_head(&endpoint),
+        };
+        let text = error.to_string();
+        assert!(text.contains("not this endpoint's pin key"), "{text}");
+        assert!(text.contains(&endpoint.jkt()), "{text}");
+        assert!(text.contains("ES256"), "{text}");
+        assert!(text.contains("key file"), "{text}");
+        // **Not that advice mid-rotation**: there the device attests with the
+        // key its rotation moves to and signs PoP with the key file's, which
+        // Identity still takes. Replacing the key file would break that.
+        let rotating = endpoint
+            .clone()
+            .with_attesting_key(isekai_p2p_core::ml_dsa::MlDsaKey::generate());
+        let said = not_the_head(&rotating);
+        assert!(said.contains(&rotating.attesting_key().jkt()), "{said}");
+        assert!(said.contains("ML-DSA-65"), "{said}");
+        assert!(said.contains("Leave the key file"), "{said}");
+        assert!(!said.contains("put it in"), "{said}");
+        // Read as the proxy's answer -- a refusal -- not as a disagreement.
+        assert!(
+            matches!(error.outcome(), Outcome::Rejected { .. }),
+            "{:?}",
+            error.outcome()
+        );
+    }
+
+    /// A token for a row registered under a prefix of the ID: publishing would
+    /// cost the certificate it rides on (`400 attestation-invalid`).
+    #[test]
+    fn a_truncated_endpoint_id_withholds_the_attestation_and_says_why() {
+        let why = attestation_withheld(&jwt(r#"{"endpoint_id":"ep:f4d9c3"}"#))
+            .expect("a prefix is withheld");
+        assert!(why.contains("ep:f4d9c3"), "{why}");
+        assert!(why.contains("full Endpoint ID"), "{why}");
+    }
+
+    #[test]
+    fn a_full_endpoint_id_attests() {
+        let full = format!("ep:{}", "0123456789abcdef".repeat(4));
+        assert_eq!(
+            attestation_withheld(&jwt(&format!(r#"{{"endpoint_id":"{full}"}}"#))),
+            None
+        );
+    }
+
+    /// Not knowing is not the same as knowing it is truncated: the
+    /// attestation goes, and the proxy decides.
+    #[test]
+    fn a_token_without_a_readable_claim_attests() {
+        assert_eq!(attestation_withheld(&jwt(r#"{"sub":"x"}"#)), None);
+        assert_eq!(attestation_withheld("opaque"), None);
+    }
 }
 
 #[cfg(test)]
