@@ -112,8 +112,9 @@ ISEKAI link の各アプリ・ライブラリが自分の動作の統計を手�
     RELEASING.md の公開の順と、`Publishable` workflow に足す（S1）。名前が crates.io で
     空いていることは確かめた（2026-12-17）。
   - **`isekai-stats-report`（公開しない）:** 手元のファイル（増分・累計・同意）と送信を
-    持つ。`isekai-privacy::config_dir()` を使うが、`isekai-privacy` は公開していないので、
-    公開する crate からは依存できない。依存するのはアプリと FFI だけにする。
+    持つ。`isekai-privacy::config_dir()` を使うが、`isekai-privacy` は公開していない
+    ので、公開する crate からは依存できない。依存するのはアプリと FFI だけにする。
+    S2 で作り、今は `--metrics-addr` の HTTP の受け口（§4.2）だけを持つ。
 - **計測値は、プロセス全体で 1 つの `static` に持つ**（D5）。iroh は Endpoint ごとに
   持つが、ISEKAI link はアプリ単位で数えて送るため、Endpoint ごとに分ける理由がない。
 - **`isekai-sdk` の公開 API には、計測値の読み出しを出さない**（D6）。SDK を使う外部の
@@ -227,34 +228,66 @@ Counter には `_total` が付く（`iroh-metrics` と同じ）。
 - 直結から relay に戻った後で、もう一度直結に移った場合は、どの値にも数えない
   （`became_direct` は接続ごとに最初の 1 回だけ）。
 
-**`relay`** — relay（S2）
+**`relay`** — relay（S2、実装済み）
 
 | 計測値 | 型 | ラベル | 数えるとき | 場所 |
 | --- | --- | --- | --- | --- |
-| `rtt_ms` | Histogram（RTT） | `family` | relay の RTT を測って、答えがあったとき | `relay_rtt.rs` |
-| `unreachable` | Counter | `family` | 測って、答えがなかったとき（測らなかったものは数えない） | 同上 |
-| `lease_ended` | Counter | `reason`＝`refused`・`leg_gone`・`elsewhere`・`not_leased` | relay leg の lease が更新できずに終わったとき（`relay_lease::verdict`） | `relay_lease.rs` |
+| `rtt_ms` | Histogram（RTT） | — | relay の RTT を測って、答えがあったとき（その回の最も速い往復） | `relay_rtt.rs` の `measure_with` |
+| `unreachable` | Counter | — | 測って、relay ごとの制限時間の中で答えがなかったとき（全体の予算で打ち切られて測らなかったものは数えない） | 同上 |
+| `lease_ended` | Counter | `reason`＝`refused`・`leg_gone`・`elsewhere`・`not_leased`・`lapsed` | relay leg の lease が更新できずに終わったとき（`relay_lease::verdict`）。`lapsed` は、更新の失敗が続いたまま lease が切れたとき | `relay_lease.rs` |
+
+- **`family` のラベルは付けなかった**（S0 の案から変更）。RTT を測る接続
+  （`MasqueH3Transport::connect`）は、どちらの family に着いたかを報告しない
+  （`landing()` は `connect_unconnected` の接続にしか答えない）。family を知るには
+  測り方そのものを変えることになり、計測のために relay の選び方の入力を変えるのは
+  筋が違う。答えがなかった relay は、そもそも着いた family がない。
+- `lapsed` を足した。更新の失敗（`Verdict::Retry`）が lease の期限まで続いて終わる
+  のも「更新できずに終わった」の一つで、`refused` などと並べて見たいため。
+- listener は `REPORT_INTERVAL` ごとに測り直し、initiator は接続のたびに測る。
+  どちらも測った回ごとに、relay ごとに 1 回数える。
 
 当初の案にあった「failover の回数」は、コードにその事象がない（relay を別の relay に
 切り替える処理はない）ので外した。
 
-**`pairing`** — ペアリングと受け取り（S2）
+**`pairing`** — ペアリングと受け取り（S2、実装済み）
 
 | 計測値 | 型 | ラベル | 数えるとき | 場所 |
 | --- | --- | --- | --- | --- |
-| `code_shown` | Counter | — | listener がペアリングコードを発行したとき | `listener.rs` の `show_pairing_code` |
-| `redeemed` | Counter | `reason`＝`pairing_code`・`ticket`・`provisioning_key` | 受け取りが成功したとき（`Redeemed` の腕） | `isekai-sdk` の `Sdk::redeem`、`isekai-p2p` の `pair`・`redeem_*` |
+| `code_shown` | Counter | — | listener がペアリングコードを発行できたとき | `listener.rs` の `show_pairing_code`、`portal-server --pair`（proxy を直接呼ぶ） |
+| `redeemed` | Counter | `reason`＝`pairing_code`・`ticket`・`provisioning_key` | 受け取りが成功したとき | `isekai-sdk` の `Sdk::redeem`、`isekai-p2p` の `PeerDirectory::pair`・`redeem_ticket`・`redeem_provisioning_key` |
 | `redeem_failed` | Counter | `outcome` | 受け取りが失敗したとき | 同上 |
+
+- 受け取りの入口は 2 つある。`Sdk::redeem` は `isekai-p2p` を通らず、直接
+  `ProxyClient` を呼ぶ。そのため両方で数え、二重には数えない。`isekai-sdk` は
+  `isekai-stats` に依存せず、`isekai-p2p` の `#[doc(hidden)] pub mod counting` を通して
+  数える（公開 API には出さない。D6）。
+- 失敗の `outcome` は、どちらの入口でも同じ読み方にした。proxy の答えは
+  `Outcome::of_proxy`、QR の Endpoint と違う相手とのペアリングは `refused`、何も
+  送らずに断ったもの（読めない入力、Enrollment Key など）は `rejected`。
+- `portal_core::grant` が Provisioning Key を定期的に受け取り直して Grant を延ばす
+  処理は数えない。同じ許可を保つためのもので、`connect` で `supervise` を数えない
+  のと同じ考え方である。proxy への呼び出しは同じなので、数えない入口
+  `PeerDirectory::extend_provisioning_grant` を分けて、`keep_the_grant` はそれを呼ぶ。
 
 QR で読んだか、貼り付けたかは区別しない（D11）。ライブラリには、文字列がどこから来た
 かが分からないためである。
 
-**`key_continuity`** — 鍵の継続性（S2）
+**`key_continuity`** — 鍵の継続性（S2、実装済み）
 
 | 計測値 | 型 | ラベル | 数えるとき | 場所 |
 | --- | --- | --- | --- | --- |
-| `peer_checked` | Counter | `reason`＝`unchanged`・`advanced`・`fork`・`bad_history`・`unpinnable` | 接続のときに、相手の鍵の履歴を照合した結果 | `isekai-p2p/src/peer.rs` |
-| `rotation_reached` | Counter | `reason`＝`signed`・`published`・`unconfirmed`・`rotated`・`stuck` | 自分の鍵のローテーションがその段階に進んだとき（`rotation::Phase`） | `key_continuity/rotation.rs` |
+| `peer_checked` | Counter | `reason`＝`unchanged`・`advanced`・`fork`・`bad_history`・`unpinnable`・`stripped`・`wrong_peer` | 接続のときに、相手の鍵の履歴を照合した結果（`peer::check_peer`） | `isekai-p2p/src/peer.rs` |
+| `rotation_reached` | Counter | `reason`＝`signed`・`published`・`unconfirmed`・`rotated`・`stuck` | 自分の鍵のローテーションがその段階に入り、記録できたとき（`rotation::Phase`） | `key_continuity/rotation.rs` の `start_rotation` と `set_phase` |
+
+- `peer_checked` の値：署名があって履歴が進んでいなければ `unchanged`、進んでいれば
+  `advanced`、署名がなく固定もされていなかった（名前で確かめる）なら `unpinnable`。
+  `PinRefused` の `Fork`・`BadHistory`・`Stripped`（前に固定した相手に署名がない）・
+  `WrongPeer`（名指しした相手と違う Endpoint が応じた）は、それぞれその名前で数える。
+  `stripped` と `wrong_peer` は S0 の案になかったが、鍵の継続性が守ろうとしている
+  事象そのものなので足した。手元の記録が読めなかったもの（`Store`）は、相手の鍵では
+  なくこの機器の問題なので数えない。
+- `rotation_reached` は、段階に入るたびに数える。Identity が切り替えていなかったとき
+  は `published` に戻るので、もう一度数える。
 
 **入れないグループ:** 送受信のバイト数（当初の案の `traffic`）は、今は入れない（D12）。
 日ごとの合計バイト数は使った量そのもので、ほかの計測値より踏み込んだ情報になる。
@@ -289,7 +322,19 @@ relay 経由と直結に分けて取るのも簡単ではない。必要にな�
     ファイルは、S5 で増分のファイルと一緒に入れる。
 - **サーバー型のコマンド**（`portal-server`、`camera-server`）**:** `--metrics-addr` で、
   OpenMetrics のテキストを HTTP で公開する。iroh の Prometheus 出力にあたるもので、
-  既定では無効にする。有効にしたときも、既定のアドレスは `127.0.0.1` とする。
+  既定では無効にする。有効にしたときも、既定のアドレスは `127.0.0.1` とする（S2、
+  実装済み）。
+  - 値がポートだけ（`9464`）なら `127.0.0.1` で待ち受ける。ほかの機器に開くのは、
+    アドレスを書いたとき（`0.0.0.0:9464`）だけにした。
+  - `GET /metrics` に `isekai_stats::openmetrics` を返す。値が 0 の系列も含める
+    （収集する側は、系列がないことと 0 を区別するため）。Counter は
+    `{グループ}_{計測値}_total`、Histogram の区切りは累積で `+Inf` まで。
+  - HTTP は `isekai-stats-report` に手で書いた。1 接続 1 リクエスト、1 秒で届かない
+    もの・8 KiB を超えるものは答えずに閉じ、同時に 64 接続まで。HTTP の枠組みを
+    入れるほどのことではないため。何も送らない接続で収集を締め出すには、64 接続を
+    毎秒張り直す必要がある（ほかの機器に開いたポートなら、それでも締め出せる）。
+  - 待ち受けられないときは、起動を止める。監視する人が、空の収集に気づかないまま
+    になるのを避けるため。
 - **モバイルアプリ:** FFI に、今の値の一覧を返す関数を足す。設定画面に表示する。
 
 ### 4.3 送るもの
@@ -547,7 +592,7 @@ S0 の時点で、この計画の中に未決事項はない。k の値と保存
 | --- | --- | --- |
 | **S0** | §4.1 のグループと計測値を確定し、統計の説明文書の下書きを作る（D3〜D14、§8.1）。**済み。** | なし |
 | **S1** | `isekai-stats` crate（型・グループ・`stats` feature・一覧の取り出し）と、RELEASING.md・`Publishable` への追加。`connect` と `path`（`isekai-p2p` と `camera-core`）を計測する。`portal-client` と `portal-server` の `--stats`（その実行の分だけ）。説明文書の一覧とコードの一致をテストで確かめる。**済み。** | なし |
-| **S2** | 残りのグループ（`relay`、`pairing`、`key_continuity`）。`--metrics-addr`（OpenMetrics）。 | なし |
+| **S2** | 残りのグループ（`relay`、`pairing`、`key_continuity`）。`--metrics-addr`（OpenMetrics）。**済み。** | なし |
 | **S3** | サーバーの受け口（ISEKAI-link-server、§6）。テストベッドで受け付けと検証を確かめる。 | テストベッドのみ |
 | **S4** | プライバシーポリシーの改訂と `VERSION` の更新。統計の説明文書の公開。 | なし |
 | **S5** | CLI の送信（§4.4、§4.5）。`isekai-stats-report`。`--share-stats`、手元に残す増分と累計、日ごとの送信。 | **CLI で、有効にした人だけ** |

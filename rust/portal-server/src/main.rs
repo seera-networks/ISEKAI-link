@@ -172,6 +172,12 @@ struct Args {
     /// nothing is written or sent
     #[argh(switch)]
     stats: bool,
+    /// serve the same counts as OpenMetrics text at http://ADDR/metrics while
+    /// this runs, for Prometheus or similar. A port alone (9464) is on
+    /// 127.0.0.1; to open it to other machines, give the address
+    /// (0.0.0.0:9464). Off unless given
+    #[argh(option, from_str_fn(isekai_stats_report::metrics_addr))]
+    metrics_addr: Option<std::net::SocketAddr>,
     /// forget this program's recorded agreement to the privacy policy and exit
     #[argh(switch)]
     withdraw_privacy_consent: bool,
@@ -1621,6 +1627,9 @@ async fn grant_admin(
             .create_pairing_code(&cfg.protocol, args.pairing_ttl)
             .await
             .context("mint a pairing code")?;
+        // Straight to the proxy, past `ListenerSession::show_pairing_code`,
+        // so counted here as that method counts it.
+        isekai_stats::pairing().code_shown.inc(());
         // **This server's Endpoint ID goes with the code**, and the client
         // holds the pairing to it (Proxy spec §8.6.6). As `--peer` and not as
         // the URI on a command line: a URI's `&` ends the command in cmd.exe
@@ -1907,6 +1916,25 @@ async fn main() -> anyhow::Result<()> {
     // not depend on which way `run` left. The client does the same.
     let mut enrolled: Option<P2pConfig> = None;
     let stats = args.stats;
+    // **Before `run`, held until `leave`.** Bound here so that an address that
+    // cannot be had stops the start rather than leaving an operator scraping
+    // nothing; `leave` ends the process, and the listener with it.
+    let _metrics = match args.metrics_addr {
+        Some(addr) => match isekai_stats_report::serve(addr).await {
+            Ok(serving) => {
+                tracing::info!(
+                    "serving usage counters at http://{}/metrics",
+                    serving.local_addr()
+                );
+                Some(serving)
+            }
+            Err(e) => {
+                eprintln!("Error: --metrics-addr {addr}: {e}");
+                portal_core::shutdown::leave(1).await
+            }
+        },
+        None => None,
+    };
     let code = match run(args, &mut enrolled).await {
         Ok(()) => 0,
         Err(e) => {

@@ -707,7 +707,8 @@ which is a second door onto the server's services — do it deliberately.
 ### What a run counted
 
 Both programs count, in memory, how their connections went: whether they came
-up, how long that took, and whether they got off the relay onto a direct path.
+up, how long that took, whether they got off the relay onto a direct path, how
+far the relays were, and how pairing and the peers' key histories went.
 `--stats` prints this run's counts as the program exits (for the server, when it
 is stopped), on stderr:
 
@@ -729,8 +730,26 @@ path
 A histogram reads as its count, then each bucket that has anything in it:
 `≤250:1` is one observation above the bucket below and at most 250 ms.
 
+A server that runs for days can show the same counts while it runs, as
+OpenMetrics text for Prometheus or a similar scraper:
+
+```sh
+portal-server --metrics-addr 9464
+curl -s http://127.0.0.1:9464/metrics
+```
+
+A port alone listens on `127.0.0.1` only. To let a scraper on another machine
+read it, give the address yourself (`--metrics-addr 0.0.0.0:9464`), and keep
+the port out of reach of anyone who should not see how the server is used.
+Every value is there, zeros included; a counter is named
+`{group}_{value}_total` (`connect_attempted_total{role="listener"}`). It is off
+unless asked for, and an address that cannot be bound stops the start.
+`camera-server --metrics-addr ADDR` does the same.
+
 **Nothing is written or sent.** The counts go when the program exits, and
-nothing about them leaves the machine. What each value means is in
+nothing about them leaves the machine unless `--metrics-addr` is given an
+address that other machines can reach -- and then only to whoever asks it.
+What each value means is in
 [`usage-stats.en.md`](usage-stats.en.md); sharing them is planned to be
 opt-in, and is not implemented ([`usage_stats_plan.md`](usage_stats_plan.md),
 Japanese).

@@ -577,6 +577,16 @@ impl PeerDirectory {
     /// The returned Grant's `owner_endpoint` is then the one the QR named,
     /// which is what to record as paired with.
     pub async fn pair(&self, input: &str, label: Option<&str>) -> anyhow::Result<Grant> {
+        crate::stats::redeemed(
+            isekai_stats::labels::Redemption::PairingCode,
+            &isekai_p2p_core::proxy::reading::PAIRING_REDEEM,
+            self.pairing(input, label).await,
+        )
+    }
+
+    /// [`Self::pair`] without the counting, so that every way out is counted
+    /// in one place.
+    async fn pairing(&self, input: &str, label: Option<&str>) -> anyhow::Result<Grant> {
         let read = PairingInput::parse(input)?;
         if read.code.is_empty() {
             anyhow::bail!("no pairing code");
@@ -603,7 +613,14 @@ impl PeerDirectory {
         ticket: &str,
         label: Option<&str>,
     ) -> anyhow::Result<RedeemedTicket> {
-        Ok(self.proxy.redeem_ticket(ticket, label).await?)
+        crate::stats::redeemed(
+            isekai_stats::labels::Redemption::Ticket,
+            &isekai_p2p_core::proxy::reading::TICKET_REDEEM,
+            self.proxy
+                .redeem_ticket(ticket, label)
+                .await
+                .map_err(anyhow::Error::from),
+        )
     }
 
     /// Redeem a Provisioning Key, binding this Endpoint to it (spec §8.13.5).
@@ -617,6 +634,27 @@ impl PeerDirectory {
     /// and has to be **minted for this call** rather than reused: the proxy
     /// verifies it every time.
     pub async fn redeem_provisioning_key(
+        &self,
+        key: &str,
+        assertion: Option<&str>,
+        label: Option<&str>,
+    ) -> anyhow::Result<RedeemedProvisioningKey> {
+        crate::stats::redeemed(
+            isekai_stats::labels::Redemption::ProvisioningKey,
+            &isekai_p2p_core::proxy::reading::KEY_REDEEM,
+            self.extend_provisioning_grant(key, assertion, label).await,
+        )
+    }
+
+    /// [`Self::redeem_provisioning_key`] again, **to keep a Grant already
+    /// redeemed** rather than to redeem it: the same call to the proxy, which
+    /// moves `expires_at` on.
+    ///
+    /// **Not counted as a redemption** in the usage counters
+    /// (`docs/usage_stats_plan.md` §4.1, `pairing`): a job that keeps its Grant
+    /// for a day would otherwise count dozens from the one it made. This is
+    /// what `portal_core::grant::keep_the_grant` calls.
+    pub async fn extend_provisioning_grant(
         &self,
         key: &str,
         assertion: Option<&str>,

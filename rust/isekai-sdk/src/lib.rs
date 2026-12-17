@@ -635,9 +635,22 @@ impl Sdk {
     /// The whole call is bounded by [`Deadlines::redeem`], which is the one
     /// deadline this crate has a measured number for.
     pub async fn redeem(&self, input: &str, label: Option<&str>) -> Result<Redeemed, SdkError> {
-        isekai_p2p::with_deadline(self.deadlines.redeem, self.redeeming(input, label))
+        let result = isekai_p2p::with_deadline(self.deadlines.redeem, self.redeeming(input, label))
             .await
-            .unwrap_or_else(|isekai_p2p::Waited(waited)| Err(SdkError::Deadline { waited }))
+            .unwrap_or_else(|isekai_p2p::Waited(waited)| Err(SdkError::Deadline { waited }));
+        // **Counted here, every way out included**: the same counters
+        // `PeerDirectory::pair` and its siblings count into, since this is a
+        // second door to the same redemptions rather than a wrapper of them.
+        {
+            use isekai_p2p::counting::{self, Redemption};
+            match &result {
+                Ok(Redeemed::Paired(_)) => counting::redeemed(Redemption::PairingCode),
+                Ok(Redeemed::Ticket(_)) => counting::redeemed(Redemption::Ticket),
+                Ok(Redeemed::ProvisioningKey(_)) => counting::redeemed(Redemption::ProvisioningKey),
+                Err(error) => counting::redeem_failed(&error.outcome()),
+            }
+        }
+        result
     }
 
     /// [`Sdk::redeem`] without its deadline, so that the deadline is applied in
@@ -2456,6 +2469,23 @@ mod tests {
         // line gets copied into a bug report, and the thing that failed may
         // still be live.
         assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+
+    /// **A redemption refused before anything is sent is still counted**, the
+    /// way `PeerDirectory::pair` counts one: the usage counters cannot tell the
+    /// two doors apart, and should not have to.
+    #[tokio::test]
+    async fn a_refused_redemption_is_counted() {
+        use isekai_stats::labels::Outcome as Label;
+        let before = isekai_stats::pairing().redeem_failed.get(Label::Rejected);
+        let sdk = Sdk::open(config());
+        sdk.redeem("enr1_SECRET", None).await.expect_err("refused");
+        let after = isekai_stats::pairing().redeem_failed.get(Label::Rejected);
+        if isekai_stats::ENABLED {
+            assert!(after > before, "{before} -> {after}");
+        } else {
+            assert_eq!(after, 0);
+        }
     }
 
     /// **A relay that did not answer is a `None` against that relay**, not a

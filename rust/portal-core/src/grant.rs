@@ -93,8 +93,11 @@ pub fn keep_the_grant(
                 },
                 None => None,
             };
+            // **Extended, not redeemed**: the same call, but not counted as a
+            // redemption in the usage counters -- this keeps the one already
+            // made.
             match directory
-                .redeem_provisioning_key(&key, assertion.as_deref(), label.as_deref())
+                .extend_provisioning_grant(&key, assertion.as_deref(), label.as_deref())
                 .await
             {
                 Ok(redeemed) => {

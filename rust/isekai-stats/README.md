@@ -12,7 +12,9 @@ what is counted, and the list of every value counted.
   `default-features = false` on that crate.
 
 The names and the shape follow [`iroh-metrics`](https://docs.rs/iroh-metrics):
-groups whose fields are the values, named `{group}_{value}`.
+groups whose fields are the values, named `{group}_{value}`. `openmetrics()`
+writes them as OpenMetrics text, as `iroh-metrics` does, for an application to
+serve to Prometheus or a similar scraper; serving it is the application's.
 
 What is counted, and what is never counted, is written down for people in
 `docs/usage-stats.en.md` (and `.ja.md`) in the repository; a test keeps that

@@ -14,9 +14,9 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Groups the explainer already lists that this crate does not count yet.
-/// Stage S2 adds them (`docs/usage_stats_plan.md` §9); each one leaves this
-/// list as it lands.
-const PLANNED: &[&str] = &["relay", "pairing", "key_continuity"];
+/// Empty since stage S2 (`docs/usage_stats_plan.md` §9); a group drafted in
+/// the explainer ahead of its code goes here until it lands.
+const PLANNED: &[&str] = &[];
 
 /// Each group's values, in the order the document's tables list them.
 ///

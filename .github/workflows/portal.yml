@@ -79,6 +79,7 @@ on:
       - 'rust/privacy/**'
       # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
       - 'rust/isekai-stats/**'
+      - 'rust/isekai-stats-report/**'
       - 'submodules/tonic-h3'
       # **The manifest and the lock.** A release is cut from a commit that
       # moves `package.version` and nothing else, so without these a tag on it
@@ -140,6 +141,7 @@ on:
       - 'rust/privacy/**'
       # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
       - 'rust/isekai-stats/**'
+      - 'rust/isekai-stats-report/**'
       - 'submodules/tonic-h3'
       # **The manifest and the lock.** A release is cut from a commit that
       # moves `package.version` and nothing else, so without these a tag on it
@@ -202,6 +204,10 @@ jobs:
       # tests found — so the timeout above is the backstop, not the plan.
       - name: Test
         run: cargo test -p portal-core -- --nocapture
+      # `portal-server --metrics-addr`'s HTTP, against a real socket on each
+      # runner: the one piece of the usage counters that touches the network.
+      - name: Test the metrics endpoint
+        run: cargo test -p isekai-stats-report
       # The binaries are not covered by the tests -- there is nothing to test
       # about them without a proxy -- so this is what says they still build.
       - name: Build the binaries

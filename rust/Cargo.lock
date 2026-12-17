@@ -1115,6 +1115,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "isekai-link-utils",
+ "isekai-stats-report",
  "msquic-async",
  "opencv",
  "qrcode",
@@ -3182,12 +3183,22 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "isekai-p2p",
+ "isekai-stats",
  "tokio",
 ]
 
 [[package]]
 name = "isekai-stats"
 version = "0.11.0"
+
+[[package]]
+name = "isekai-stats-report"
+version = "0.11.0"
+dependencies = [
+ "isekai-stats",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "itoa"
@@ -4529,6 +4540,7 @@ dependencies = [
  "isekai-link-utils",
  "isekai-p2p",
  "isekai-stats",
+ "isekai-stats-report",
  "portal-core",
  "time",
  "tokio",
