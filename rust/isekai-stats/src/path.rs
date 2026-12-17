@@ -32,17 +32,24 @@ pub enum PathChange {
     FellBack,
 }
 
+/// A path, as `(local, remote)`.
+///
+/// **The whole pair, not the remote alone**: a move from Wi-Fi to Ethernet
+/// keeps the peer's address and changes this side's, and is a switch all the
+/// same.
+pub type Pair = (SocketAddr, SocketAddr);
+
 /// Where one connection's traffic goes.
 ///
 /// Made when the connection comes up on the relay, told every move with
-/// [`moved`](PathTally::moved), and dropped when the connection ends -- which
-/// is when a connection that never moved is counted as `relay_only`.
+/// [`moved`](PathTally::moved) and every loss of the path carrying traffic with
+/// [`lost`](PathTally::lost), and dropped when the connection ends -- which is
+/// when a connection that never moved is counted as `relay_only`.
 #[derive(Debug)]
 pub struct PathTally {
     started: Instant,
-    /// The direct path carrying traffic, by its remote address. `None` is the
-    /// relay.
-    carrying: Option<SocketAddr>,
+    /// The direct path carrying traffic. `None` is the relay.
+    carrying: Option<Pair>,
     went_direct: bool,
 }
 
@@ -56,9 +63,9 @@ impl PathTally {
         }
     }
 
-    /// Traffic now goes over `to`: a direct path by its remote address, or
-    /// `None` for the relay. Counts the move, and says what it was.
-    pub fn moved(&mut self, to: Option<SocketAddr>) -> PathChange {
+    /// Traffic now goes over `to`: a direct path, or `None` for the relay.
+    /// Counts the move, and says what it was.
+    pub fn moved(&mut self, to: Option<Pair>) -> PathChange {
         let change = self.classify(to);
         let group = crate::path();
         match change {
@@ -73,11 +80,25 @@ impl PathTally {
         change
     }
 
-    fn classify(&mut self, to: Option<SocketAddr>) -> PathChange {
+    /// `pair` has gone. If it was carrying traffic, the traffic is back on the
+    /// relay, and that is counted as falling back; any other path going is
+    /// nothing to count.
+    ///
+    /// **For a loop that learns of the loss rather than making the move** --
+    /// msquic sends what a removed path carried over what is left, so nothing
+    /// else would tell this.
+    pub fn lost(&mut self, pair: Pair) -> PathChange {
+        match self.carrying == Some(pair) {
+            true => self.moved(None),
+            false => PathChange::None,
+        }
+    }
+
+    fn classify(&mut self, to: Option<Pair>) -> PathChange {
         let from = std::mem::replace(&mut self.carrying, to);
         match (from, to) {
             (a, b) if a == b => PathChange::None,
-            (None, Some(remote)) if !self.went_direct => {
+            (None, Some((_, remote))) if !self.went_direct => {
                 self.went_direct = true;
                 PathChange::BecameDirect {
                     family: Family::of(remote),
@@ -110,34 +131,49 @@ impl Drop for PathTally {
 mod tests {
     use super::*;
 
-    fn addr(s: &str) -> Option<SocketAddr> {
-        Some(s.parse().unwrap())
+    fn pair(local: &str, remote: &str) -> Option<Pair> {
+        Some((local.parse().unwrap(), remote.parse().unwrap()))
     }
 
     #[test]
     fn each_move_is_read_the_same_way_whichever_loop_reports_it() {
+        let wifi = pair("[::ffff:192.168.1.5]:50000", "[::ffff:192.0.2.1]:4433");
+        let v6 = pair("[2001:db8::5]:50000", "[2001:db8::1]:4433");
         let mut tally = PathTally::new();
         assert_eq!(tally.classify(None), PathChange::None);
         assert!(matches!(
-            tally.classify(addr("[::ffff:192.0.2.1]:4433")),
+            tally.classify(wifi),
             PathChange::BecameDirect {
                 family: Family::Ipv4,
                 ..
             }
         ));
-        assert_eq!(
-            tally.classify(addr("[::ffff:192.0.2.1]:4433")),
-            PathChange::None
-        );
-        assert_eq!(
-            tally.classify(addr("[2001:db8::1]:4433")),
-            PathChange::Switched
-        );
+        assert_eq!(tally.classify(wifi), PathChange::None);
+        assert_eq!(tally.classify(v6), PathChange::Switched);
         assert_eq!(tally.classify(None), PathChange::FellBack);
-        assert_eq!(
-            tally.classify(addr("[2001:db8::1]:4433")),
-            PathChange::DirectAgain
-        );
+        assert_eq!(tally.classify(v6), PathChange::DirectAgain);
         assert!(tally.went_direct);
+    }
+
+    #[test]
+    fn a_new_local_address_to_the_same_peer_is_a_switch() {
+        let wifi = pair("192.168.1.5:50000", "192.0.2.1:4433");
+        let ethernet = pair("10.0.0.7:50000", "192.0.2.1:4433");
+        let mut tally = PathTally::new();
+        tally.classify(wifi);
+        assert_eq!(tally.classify(ethernet), PathChange::Switched);
+    }
+
+    #[test]
+    fn losing_the_path_carrying_traffic_is_falling_back_and_no_other_is() {
+        let a = pair("192.168.1.5:50000", "192.0.2.1:4433");
+        let b = pair("192.168.1.5:50001", "192.0.2.2:4433");
+        let mut tally = PathTally::new();
+        tally.classify(a);
+        assert_eq!(tally.lost(b.unwrap()), PathChange::None);
+        assert_eq!(tally.lost(a.unwrap()), PathChange::FellBack);
+        assert_eq!(tally.carrying, None);
+        // Back on a direct path after the loss: already counted as direct.
+        assert_eq!(tally.classify(b), PathChange::DirectAgain);
     }
 }

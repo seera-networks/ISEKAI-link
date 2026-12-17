@@ -411,7 +411,7 @@ impl Paths {
     /// `None` is the relay.
     fn set_preferred(&mut self, pair: Option<Pair>) {
         self.preferred = pair;
-        self.tally.moved(pair.map(|(_, remote)| remote));
+        self.tally.moved(pair);
     }
 
     /// Where to send traffic when there is nowhere better, or `None`.

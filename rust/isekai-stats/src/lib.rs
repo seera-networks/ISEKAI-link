@@ -25,7 +25,7 @@ pub use group::{MetricInfo, MetricSnapshot};
 pub use metric::{
     Buckets, Counter, DurationMs, ENABLED, Histogram, Kind, Metric, RttMs, Series, Value,
 };
-pub use path::{PathChange, PathTally};
+pub use path::{Pair, PathChange, PathTally};
 
 use group::group;
 use labels::{ConnectFailure, Family, Outcome, Role};

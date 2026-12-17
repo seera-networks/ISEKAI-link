@@ -192,6 +192,9 @@ Counter には `_total` が付く（`iroh-metrics` と同じ）。
   数える。attach の前のトークンの発行の失敗と、停止による中断は、どれにも数えない。
 - 失った leg の付け直し（`supervise`）は、同じ接続の続きなので数えない。listener の
   bind は失敗すると次の poll で試し直すので、試すたびに 1 回と数える。
+- `isekai-sdk` に `stats` feature を足すのは公開 API の変更なので、その版を 0.2.1 に
+  上げた。公開済みの 0.2.0 にはこの feature がなく、次の `isekai-p2p` と組み合わさると
+  計測を外す手段がないためである。
 - 当初の案の `pin_refused` は `certificate_refused` に改めた。同じ拒否の経路で、名前の
   不一致も返るためである（`peer::dial`）。
 
@@ -213,7 +216,11 @@ Counter には `_total` が付く（`iroh-metrics` と同じ）。
 - `isekai_p2p::path`：`Paths::preferred` が変わる箇所をすべて `Paths::set_preferred`
   に通し、そこで伝える。
 - `camera_core::video`：`PathEvent::Activated` を報告する 2 か所（直結への移動の要求と、
-  フレームが来ないための relay への戻り）で伝える。
+  フレームが来ないための relay への戻り）で伝える。加えて、通信している直結の経路が
+  `PathRemoved` で消えたときは `PathTally::lost` で伝える（msquic が残る relay に移す
+  ため、`isekai_p2p::path` の `Paths::removed` と同じく fall back として数える）。
+- 経路は `(ローカル, 相手)` の組で追う。相手のアドレスが同じでも、ローカル側が
+  変われば（Wi-Fi から有線へ、など）張り替えとして数える。
 - S0 では「`camera_core` には fall back と張り替えがない」と書いたが、誤りだった。
   受信のループには relay への戻りも、別の直結への移動もある。そのため、
   `fell_back_to_relay` と `switched` はカメラでも数える。

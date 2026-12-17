@@ -39,10 +39,11 @@ tokio = { version = "1", features = ["full"] }
 **Usage counters, in memory only.** The layers below count connections and
 whether they went direct (the `stats` feature, on by default). Nothing in this
 crate writes those counts anywhere or sends them. To leave the counting out of
-your build altogether, turn the default off:
+your build altogether, turn the default off -- from `0.2.1`, the first version
+with the switch:
 
 ```toml
-isekai-sdk = { version = "0.2", default-features = false }
+isekai-sdk = { version = "0.2.1", default-features = false }
 ```
 
 **The first build is slow, and that is msquic.** A dependency
