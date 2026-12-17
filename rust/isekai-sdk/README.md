@@ -36,6 +36,15 @@ tokio = { version = "1", features = ["full"] }
 
 `tokio` is yours either way: this crate brings no runtime of its own.
 
+**Usage counters, in memory only.** The layers below count connections and
+whether they went direct (the `stats` feature, on by default). Nothing in this
+crate writes those counts anywhere or sends them. To leave the counting out of
+your build altogether, turn the default off:
+
+```toml
+isekai-sdk = { version = "0.2", default-features = false }
+```
+
 **The first build is slow, and that is msquic.** A dependency
 (`seera-msquic`) builds MsQuic and its TLS library from vendored sources with
 `cmake`, so you need, besides a Rust toolchain of **1.88 or newer**:

@@ -26,15 +26,17 @@ went out with the manifests still at 0.10.2, and 0.10.5 (#435) caught up. The
   `android-portal-release.yml` (#426). It has already fired on a real case.
 - Check: `cargo metadata --locked` passes in `rust/` and in
   `rust/portal-client-ffi/`, and `cargo publish --dry-run -p channel-masque`
-  succeeds. It is the only crate a dry run can cover *at this point*, because
-  each of the others needs the one before it on crates.io at the new version.
+  succeeds. It and `isekai-stats` are the only crates a dry run can cover *at
+  this point*, because neither depends on another crate of this repository,
+  and each of the others needs the one before it on crates.io at the new
+  version.
 
-  **The `Publishable` workflow (#442) asks the same question of all five** on
+  **The `Publishable` workflow (#442) asks the same question of all six** on
   every push to `main`, and reports exactly that: between the bump landing and
-  step 3 finishing, it says `channel-masque would publish` and skips the rest
-  with "a crate it depends on is not published at this version yet". Four skips
-  there are the release in progress, not a fault. After step 3 it should read
-  `5 would publish, 0 skipped, 0 broken`.
+  step 3 finishing, it says `channel-masque` and `isekai-stats` would publish
+  and skips the rest with "a crate it depends on is not published at this
+  version yet". Four skips there are the release in progress, not a fault.
+  After step 3 it should read `6 would publish, 0 skipped, 0 broken`.
 
 ## 2. Tag
 
@@ -62,10 +64,14 @@ Needs a crates.io owner (today `masa-koz`). Bottom-up, waiting for each one to
 reach the index before the next:
 
 1. `channel-masque`
-2. `isekai-p2p-core`
-3. `isekai-link-utils`
-4. `isekai-p2p`
-5. `isekai-sdk`, if its version moved
+2. `isekai-stats` -- the usage counters, which `isekai-p2p` depends on. **New
+   in the release after v0.11.0**: its first publish creates the crate on
+   crates.io, owned by whoever publishes it, so it has to be a crates.io owner
+   of the others too.
+3. `isekai-p2p-core`
+4. `isekai-link-utils`
+5. `isekai-p2p`
+6. `isekai-sdk`, if its version moved
 
 ```sh
 cd rust && cargo publish -p <crate>
@@ -126,7 +132,7 @@ and spending the time on a release you think is broken.
   in CI and needs the five `MACOS_SIGNING_*` / `APPLE_NOTARY_*` secrets; without
   them the tag's macOS jobs fail rather than ship unsigned.
 - crates.io lists the new versions, and the `Publishable` run on the publishing
-  commit reads `5 would publish, 0 skipped, 0 broken`.
+  commit reads `6 would publish, 0 skipped, 0 broken`.
 - **A new crate works from outside this repository**, which is the one thing
   none of the above covers: in an empty directory, `cargo add isekai-sdk` and
   build something that names a type from it. That is what catches a published

@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{issue_endpoint_token, spawn_token_renewal, P2pConfig, TokenRenewal};
 use crate::relay_lease::RelayLegLease;
 use crate::session::SessionError;
+use isekai_stats::labels::Role;
 
 /// An initiator-side P2P session. Holds a relay connect leg open until dropped
 /// or [`close`](InitiatorSession::close)d.
@@ -850,9 +851,16 @@ impl InitiatorSession {
         opts: RelayOptions,
     ) -> Result<Self, SessionError> {
         let proxy = ProxyClient::new(
-            MasqueH3Transport::connect(&cfg.proxy_url).map_err(|e| {
-                SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT)
-            })?,
+            MasqueH3Transport::connect(&cfg.proxy_url)
+                .map_err(|e| {
+                    SessionError::proxy_transport(e, &isekai_p2p_core::proxy::reading::PEER_CONNECT)
+                })
+                // Never reaches `connect_over`, which counts the rest, so the
+                // attempt is counted with its failure here.
+                .inspect_err(|e| {
+                    isekai_stats::connect().attempted.inc(Role::Initiator);
+                    crate::stats::connect_failed(Role::Initiator, e);
+                })?,
             cfg.endpoint.clone(),
             endpoint_token,
         );
@@ -895,6 +903,11 @@ impl InitiatorSession {
             Authorization::Grant => OwnedAuthorization::Grant,
         };
         let ended = CancellationToken::new();
+        // **Counted here and not in every `connect*`**: they all come through
+        // this one, and a reattach after a lost leg (`supervise`) does not,
+        // which is right -- that is the same connection, not another one.
+        // `established` is counted by the handshake that follows (`peer::dial`).
+        isekai_stats::connect().attempted.inc(Role::Initiator);
         let attachment = attach(
             cfg,
             proxy,
@@ -906,7 +919,8 @@ impl InitiatorSession {
             &ended,
             None,
         )
-        .await?;
+        .await
+        .inspect_err(|e| crate::stats::connect_failed(Role::Initiator, e))?;
         let renewal = renewal
             .unwrap_or_else(|| Arc::new(spawn_token_renewal(cfg.clone(), proxy.clone(), None)));
         let (facts, watching) = watch::channel(Facts::of(&attachment));

@@ -448,6 +448,33 @@ async fn bytes_reach_the_service_and_come_back() {
     drain(halves).await;
 }
 
+/// **A real handshake is counted** (`docs/usage_stats_plan.md` §10): the dial
+/// that brought these halves up is `connect`'s `established` for the
+/// initiator, with its time in the histogram.
+///
+/// **Before and after, and `>`**: the counters are the process's, and the other
+/// tests in this binary dial in parallel, so all that can be said is that this
+/// dial moved them. Nothing else here counts them down, so it cannot pass by a
+/// coincidence of two moves cancelling.
+#[tokio::test]
+async fn a_handshake_is_counted() {
+    use isekai_stats::labels::Role;
+    let connect = isekai_stats::connect();
+    let established = connect.established.get(Role::Initiator);
+    let timed = connect.time_to_established_ms.count(Role::Initiator);
+
+    let target = shouting_service().await;
+    let halves = connected(Catalogue::new().with("db", Protocol::Tcp, target)).await;
+
+    assert!(
+        isekai_stats::ENABLED,
+        "portal-core's default `stats` feature is on"
+    );
+    assert!(connect.established.get(Role::Initiator) > established);
+    assert!(connect.time_to_established_ms.count(Role::Initiator) > timed);
+    drain(halves).await;
+}
+
 /// **A service offered over the other protocol is refused the same way** as one
 /// that does not exist (plan §4.3). The unit test in `config` checks the
 /// catalogue's answer; this checks the byte, because the property is about what

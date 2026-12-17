@@ -30,6 +30,15 @@ path = "src/lib.rs"
 [dependencies]
 isekai-p2p = { workspace = true }
 
+[features]
+# **Usage counters, in memory only** (`docs/usage_stats_plan.md` §4.1). Nothing
+# this crate does writes them anywhere or sends them; an application that does
+# not want them counted at all depends on this crate with
+# `default-features = false`. `isekai-p2p` is taken without its defaults (the
+# workspace entry says so), so this is the only place it is turned on.
+default = ["stats"]
+stats = ["isekai-p2p/stats"]
+
 # **Only to await an `async fn` in a test.** Building the facade needs no
 # runtime — the two `async fn`s forward a future and `Duration` is `std` — so a
 # consumer pulls no runtime through this crate, which is the point of the line

@@ -75,7 +75,7 @@ cd "$(dirname "$0")/../../rust" || exit 1
 
 # Bottom-up, the order they are published in: a skip early on explains the
 # skips after it.
-crates=(channel-masque isekai-p2p-core isekai-link-utils isekai-p2p isekai-sdk)
+crates=(channel-masque isekai-stats isekai-p2p-core isekai-link-utils isekai-p2p isekai-sdk)
 failed=0
 skipped=0
 

@@ -78,6 +78,18 @@ tracing-subscriber = { workspace = true }
 # installed on the machine. Off Windows the PEM path is used and OpenSSL is
 # never linked -- which is the point of confining this to a target-specific
 # dependency.
+# The usage counters, and nothing else of them: no file, no sending.
+# `default-features = false` (from the workspace), so the `stats` feature
+# below is what decides.
+isekai-stats = { workspace = true }
+
+[features]
+# **What is counted, through `isekai-stats`** (`docs/usage_stats_plan.md`
+# §4.1). On by default; `isekai-sdk` forwards its own `stats` here, which is
+# how an application turns counting off without naming this crate.
+default = ["stats"]
+stats = ["isekai-stats/stats"]
+
 [target.'cfg(windows)'.dependencies]
 openssl = { version = "0.10.66", features = ["vendored"] }
 

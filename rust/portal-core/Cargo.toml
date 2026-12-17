@@ -45,6 +45,12 @@ zeroize = { workspace = true, optional = true }
 [features]
 # `key_log`: this Endpoint's own key history, for the two desktop binaries.
 key-log = ["dep:rpassword", "dep:zeroize"]
+# Usage counters (`docs/usage_stats_plan.md` §4.1), on by default. Forwarded to
+# `isekai-p2p`, whose workspace entry takes it without its defaults.
+default = ["stats"]
+stats = ["isekai-p2p/stats"]
 
 [dev-dependencies]
+# Reading what a real handshake counted (`tests/loopback.rs`).
+isekai-stats = { workspace = true }
 tracing-subscriber = { workspace = true }

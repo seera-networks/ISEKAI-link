@@ -1,6 +1,6 @@
 name: Publishable
 
-# **Would the five crates still publish?** `cargo publish` strips the `path`
+# **Would the six crates still publish?** `cargo publish` strips the `path`
 # from a dependency and keeps the version, so a crate that builds here against
 # a submodule's newer code can be published against an older release of the
 # same crate from crates.io. Nothing else notices: the workspace build is green

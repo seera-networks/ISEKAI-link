@@ -116,6 +116,11 @@ struct Args {
     /// print the privacy policy and exit
     #[argh(switch)]
     show_privacy_policy: bool,
+    /// print what this run counted as it exits -- connections, and whether
+    /// they went direct (docs/usage-stats.en.md). It stays on this machine:
+    /// nothing is written or sent
+    #[argh(switch)]
+    stats: bool,
     /// forget this program's recorded agreement to the privacy policy and exit
     #[argh(switch)]
     withdraw_privacy_consent: bool,
@@ -459,6 +464,7 @@ async fn main() -> anyhow::Result<()> {
     // **Taken by `run` when it revokes**, which it does before folding the
     // connection. What stays here is every way out that never got that far.
     let mut task: Option<P2pConfig> = None;
+    let stats = args.stats;
     let mut code = match run(args, &mut enrolled, &mut task).await {
         Ok(()) => 0,
         Err(e) => {
@@ -481,7 +487,22 @@ async fn main() -> anyhow::Result<()> {
     if let Some(cfg) = task {
         code = revoke_or_report(&cfg, code).await;
     }
+    if stats {
+        print_stats();
+    }
     portal_core::shutdown::leave(code).await
+}
+
+/// `--stats`: what this run counted, on stderr, where the rest of what these
+/// programs say to a person goes. Only this run's: nothing is kept between runs
+/// yet (`docs/usage_stats_plan.md` §4.2, D13).
+fn print_stats() {
+    let shown = isekai_stats::render(&isekai_stats::snapshot());
+    if shown.is_empty() {
+        eprintln!("Counted this run: nothing.");
+    } else {
+        eprint!("Counted this run:\n{shown}");
+    }
 }
 
 /// A task that is aborted when this is dropped.

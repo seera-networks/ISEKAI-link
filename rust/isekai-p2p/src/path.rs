@@ -386,6 +386,11 @@ struct Paths {
     /// declares a dead path available, takes the live one down to backup, and
     /// the connection stops.
     relay_usable: bool,
+    /// Where traffic goes, for the `path` group. **Every change of
+    /// `preferred` goes through [`Paths::set_preferred`]** so that this sees
+    /// it; dropped with the loop, which is when a connection that never left
+    /// the relay is counted.
+    tally: isekai_stats::PathTally,
 }
 
 impl Paths {
@@ -398,7 +403,15 @@ impl Paths {
             awaiting_relay: None,
             relay_remotes: BTreeSet::new(),
             relay_usable: true,
+            tally: isekai_stats::PathTally::new(),
         }
+    }
+
+    /// The one place `preferred` changes, so the `path` group sees every move.
+    /// `None` is the relay.
+    fn set_preferred(&mut self, pair: Option<Pair>) {
+        self.preferred = pair;
+        self.tally.moved(pair.map(|(_, remote)| remote));
     }
 
     /// Where to send traffic when there is nowhere better, or `None`.
@@ -519,7 +532,7 @@ impl Paths {
         self.stop_waiting_for(pair);
         let was_carrying = self.preferred == Some(pair);
         if was_carrying {
-            self.preferred = None;
+            self.set_preferred(None);
         }
         match was_carrying {
             true => Removed::WeWereOnIt,
@@ -546,14 +559,14 @@ impl Paths {
     fn status_changed(&mut self, pair: Pair, is_active: bool) -> bool {
         let demoted = !is_active && self.preferred == Some(pair);
         if demoted {
-            self.preferred = None;
+            self.set_preferred(None);
         }
         demoted
     }
 
     /// Record that a path is now carrying traffic.
     fn now_carrying(&mut self, pair: Pair) {
-        self.preferred = Some(pair);
+        self.set_preferred(Some(pair));
     }
 
     /// What a caller that shows the route needs, taken whole.
@@ -992,7 +1005,7 @@ pub async fn keep_on_the_best_path(
                             // believes is preferred, so there would be no
                             // second attempt.
                             if prefer_path(&conn, relay.pair, relay, &paths.direct) {
-                                paths.preferred = None;
+                                paths.set_preferred(None);
                                 stalled.reset();
                             }
                         }

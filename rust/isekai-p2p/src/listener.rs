@@ -17,6 +17,7 @@
 //! 3. the initiator connects and reveals its `connection_id`;
 //! 4. this side [`bind`](ListenerSession::bind)s that `connection_id`.
 
+use isekai_stats::labels::Role;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -563,6 +564,35 @@ impl ListenerSession {
         if self.binds.contains_key(connection_id) {
             return Ok(());
         }
+        // **Counted around the whole of it**, so every way out below is one
+        // of the two. A failed bind is tried again on the next poll, and each
+        // try is an attempt of its own -- which is what the listener did.
+        let connect = isekai_stats::connect();
+        connect.attempted.inc(Role::Listener);
+        let began = std::time::Instant::now();
+        let bound = self
+            .bind_leg(connection_id, relay_base_url, relay_family, info_family)
+            .await;
+        match &bound {
+            Ok(()) => {
+                connect.established.inc(Role::Listener);
+                connect
+                    .time_to_established_ms
+                    .observe_duration(Role::Listener, began.elapsed());
+            }
+            Err(e) => crate::stats::connect_failed(Role::Listener, e),
+        }
+        bound
+    }
+
+    /// [`bind`](Self::bind) for a connection that has no leg yet.
+    async fn bind_leg(
+        &mut self,
+        connection_id: &str,
+        relay_base_url: Option<&str>,
+        relay_family: Option<&str>,
+        info_family: Option<&str>,
+    ) -> Result<(), crate::SessionError> {
         // **The target's only way to get a ticket** (proxy spec §8.14.2). The
         // `connect` response that carries the initiator's goes to the initiator,
         // and the event that told this listener about the connection carries

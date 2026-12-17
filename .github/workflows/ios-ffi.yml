@@ -36,6 +36,8 @@ on:
       # this list had still not reached. Checked now rather than remembered:
       # `.github/scripts/check-workflow-paths.py`.
       - 'rust/privacy/**'
+      # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
+      - 'rust/isekai-stats/**'
       - 'rust/Cargo.lock'
       - 'submodules/tonic-h3'
       - 'rust/Cargo.toml'
@@ -72,6 +74,8 @@ on:
       # this list had still not reached. Checked now rather than remembered:
       # `.github/scripts/check-workflow-paths.py`.
       - 'rust/privacy/**'
+      # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
+      - 'rust/isekai-stats/**'
       - 'rust/Cargo.lock'
       - 'submodules/tonic-h3'
       - 'rust/Cargo.toml'
