@@ -201,12 +201,19 @@ where
             let best = Arc::new(AtomicU32::new(NOTHING_YET));
             let _ = tokio::time::timeout(per_relay, prober(base_url, probes, best.clone())).await;
             let landed = best.load(Ordering::Relaxed);
-            RelayRttSample {
-                dp_id,
-                // Nothing at all — not even the warm-up — is the verdict the
-                // per-relay limit is for.
-                rtt_ms: (landed != NOTHING_YET).then_some(landed),
+            // Nothing at all — not even the warm-up — is the verdict the
+            // per-relay limit is for.
+            let rtt_ms = (landed != NOTHING_YET).then_some(landed);
+            // **Counted here, where the verdict is made**, and only for a
+            // relay that got one: one the budget cut short below is absent
+            // from the result, and absent from the counts too. By no family:
+            // the probe's transport does not say which one it landed in.
+            let relay = isekai_stats::relay();
+            match rtt_ms {
+                Some(ms) => relay.rtt_ms.observe((), u64::from(ms)),
+                None => relay.unreachable.inc(()),
             }
+            RelayRttSample { dp_id, rtt_ms }
         });
     }
 
@@ -1263,6 +1270,35 @@ mod tests {
         })
         .await;
         assert_eq!(samples.first().map(|s| s.rtt_ms), Some(None));
+    }
+
+    /// **Each verdict is counted once**: an answer into `rtt_ms`, silence into
+    /// `unreachable` -- the usage counters `docs/usage-stats.en.md` lists.
+    #[tokio::test]
+    async fn each_verdict_is_counted() {
+        let relay = isekai_stats::relay();
+        let (answered, silent) = (relay.rtt_ms.count(()), relay.unreachable.get(()));
+        let opts = ProbeOptions {
+            probes: 1,
+            per_relay: Duration::from_millis(30),
+            budget: Duration::from_secs(5),
+        };
+        let samples = measure_with(
+            &[candidate("dp1_near"), candidate("dp1_slow")],
+            &opts,
+            |base_url, _, best| async move {
+                if base_url.contains("dp1_slow") {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+                best.fetch_min(7, Ordering::Relaxed);
+            },
+        )
+        .await;
+        assert_eq!(samples.len(), 2, "{samples:?}");
+        // Other tests count into the same process-wide values meanwhile, so
+        // this asks for at least one more, not exactly one.
+        assert!(relay.rtt_ms.count(()) > answered);
+        assert!(relay.unreachable.get(()) > silent);
     }
 
     #[tokio::test]

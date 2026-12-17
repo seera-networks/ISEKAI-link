@@ -47,6 +47,8 @@ pub mod secret;
 pub mod session;
 // Translating this crate's answers into `isekai-stats`' labels.
 mod stats;
+#[doc(hidden)]
+pub use stats::counting;
 /// Why no Endpoint Token came back (`docs/p2p_sdk_design.md` D14).
 pub mod token;
 

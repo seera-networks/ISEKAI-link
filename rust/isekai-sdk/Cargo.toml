@@ -50,4 +50,7 @@ stats = ["isekai-p2p/stats"]
 # that a cause chain is printed through `anyhow::Error` is what the report test
 # checks.
 anyhow = { workspace = true }
+# To read the usage counters `Sdk::redeem` counts into, which the facade
+# deliberately does not expose (`docs/usage_stats_plan.md` D6).
+isekai-stats = { workspace = true }
 tokio = { workspace = true }

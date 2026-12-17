@@ -173,6 +173,32 @@ pub(crate) fn verdict(error: &ProxyError) -> Verdict {
     }
 }
 
+/// `verdict`, counted when it ends the lease: the one usage counter of this
+/// loop (`relay.lease_ended`), by why.
+///
+/// [`Verdict::Retry`] does not end it, and is not counted here; the loop counts
+/// [`LeaseEnd::Lapsed`](isekai_stats::labels::LeaseEnd::Lapsed) itself once
+/// retrying has run the lease out.
+fn counted(verdict: Verdict) -> Verdict {
+    use isekai_stats::labels::LeaseEnd;
+    let reason = match verdict {
+        Verdict::Retry => return verdict,
+        Verdict::Refused => LeaseEnd::Refused,
+        Verdict::LegGone => LeaseEnd::LegGone,
+        Verdict::Elsewhere => LeaseEnd::Elsewhere,
+        Verdict::NotLeased => LeaseEnd::NotLeased,
+    };
+    isekai_stats::relay().lease_ended.inc(reason);
+    verdict
+}
+
+/// Count a lease that ran out while renewing it kept failing.
+fn count_lapsed() {
+    isekai_stats::relay()
+        .lease_ended
+        .inc(isekai_stats::labels::LeaseEnd::Lapsed);
+}
+
 /// Whether the lease this loop is carrying has already run out.
 ///
 /// `None` — a leg opened without a ticket, so its length was never known — is
@@ -291,7 +317,7 @@ impl RelayLegLease {
                 // only bookkeeping.
                 let ticket = match proxy.issue_relay_ticket(&connection_id).await {
                     Ok(ticket) => ticket,
-                    Err(e) => match verdict(&e) {
+                    Err(e) => match counted(verdict(&e)) {
                         Verdict::Refused => {
                             tracing::info!(
                                 connection_id = %connection_id,
@@ -329,6 +355,7 @@ impl RelayLegLease {
                         }
                         Verdict::Retry => {
                             if lapsed(lapses_at) {
+                                count_lapsed();
                                 tracing::warn!(
                                     connection_id = %connection_id,
                                     "gave up renewing a relay leg that has lapsed: {e}",
@@ -367,7 +394,7 @@ impl RelayLegLease {
                             "renewed the relay leg's lease",
                         );
                     }
-                    Err(e) => match verdict(&e) {
+                    Err(e) => match counted(verdict(&e)) {
                         // **The relay's answer, and it ends the relay only.**
                         // Whether this Endpoint may hold the connection at all
                         // was settled a moment ago by `/ticket`, which said
@@ -427,6 +454,7 @@ impl RelayLegLease {
                         }
                         Verdict::Retry => {
                             if lapsed(lapses_at) {
+                                count_lapsed();
                                 tracing::warn!(
                                     connection_id = %connection_id,
                                     "gave up renewing a relay leg that has lapsed: {e}",
@@ -670,5 +698,25 @@ mod tests {
             verdict(&ProxyError::Transport(anyhow::anyhow!("no route to host"))),
             Verdict::Retry,
         );
+    }
+
+    /// **Each ending is counted by why**, under the names the explainer lists.
+    #[test]
+    fn an_ending_is_counted_by_why() {
+        use isekai_stats::labels::LeaseEnd;
+        let ended = &isekai_stats::relay().lease_ended;
+        for (verdict, label) in [
+            (Verdict::Refused, LeaseEnd::Refused),
+            (Verdict::LegGone, LeaseEnd::LegGone),
+            (Verdict::Elsewhere, LeaseEnd::Elsewhere),
+            (Verdict::NotLeased, LeaseEnd::NotLeased),
+        ] {
+            let before = ended.get(label);
+            assert_eq!(counted(verdict), verdict);
+            assert!(ended.get(label) > before, "{verdict:?}");
+        }
+        let before = ended.get(LeaseEnd::Lapsed);
+        count_lapsed();
+        assert!(ended.get(LeaseEnd::Lapsed) > before);
     }
 }

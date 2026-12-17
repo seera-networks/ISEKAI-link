@@ -131,6 +131,22 @@ pub enum Phase {
     },
 }
 
+/// Count a step the rotation has reached and recorded
+/// (`key_continuity.rotation_reached`). Every time it is entered: a rotation
+/// that Identity has not switched goes back to `Published`, and that is
+/// counted again.
+fn count_step(phase: &Phase) {
+    use isekai_stats::labels::RotationStep;
+    let step = match phase {
+        Phase::Signed => RotationStep::Signed,
+        Phase::Published => RotationStep::Published,
+        Phase::Unconfirmed => RotationStep::Unconfirmed,
+        Phase::Rotated { .. } => RotationStep::Rotated,
+        Phase::Stuck { .. } => RotationStep::Stuck,
+    };
+    isekai_stats::key_continuity().rotation_reached.inc(step);
+}
+
 impl std::fmt::Display for Phase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -510,6 +526,7 @@ impl KeyContinuity {
             return Err(ContinuityError::RotationKept { seq });
         }
         self.settle_locally(&file)?;
+        count_step(&Phase::Signed);
         Ok(Rotation {
             seq,
             phase: Phase::Signed,
@@ -927,6 +944,7 @@ impl KeyContinuity {
         }
         file.phase = phase.clone();
         write_secret(&self.rotation, &serialize(&file)).map_err(ContinuityError::Write)?;
+        count_step(&phase);
         advanced.rotation.phase = phase;
         Ok(())
     }

@@ -4,8 +4,8 @@
 > application sends statistics. Counting on the device has begun (`--stats`
 > shows what one run counted). The plan is in `docs/usage_stats_plan.md`
 > (Japanese). The names under "What is counted" are checked against the code
-> by a test (`rust/isekai-stats/tests/explainer.rs`). Only `connect` and `path`
-> are counted so far; the other groups join in the next stage. Places marked
+> by a test (`rust/isekai-stats/tests/explainer.rs`). Every group below is
+> counted. Places marked
 > "(to be decided)", such as how long reports are kept, depend on the server's
 > design.
 
@@ -69,9 +69,9 @@ individual connection is sent.
 
 | Value | Meaning |
 | --- | --- |
-| `rtt_ms` | Round trip to a relay, counted in fixed buckets (10 ms or less, 25 ms or less, …), for IPv4 and IPv6 separately |
-| `unreachable` | Times a relay did not answer (IPv4 and IPv6 separately) |
-| `lease_ended` | Times a path through a relay ended because it could not be renewed, by reason (4 kinds) |
+| `rtt_ms` | Round trip to a relay, counted in fixed buckets (10 ms or less, 25 ms or less, …) |
+| `unreachable` | Times a relay did not answer |
+| `lease_ended` | Times a path through a relay ended because it could not be renewed, by reason (5 kinds) |
 
 ### Pairing (`pairing`)
 
@@ -85,7 +85,7 @@ individual connection is sent.
 
 | Value | Meaning |
 | --- | --- |
-| `peer_checked` | Times a peer's key history was checked on connecting, by result (unchanged, moved on, conflicting, unreadable, could not be checked) |
+| `peer_checked` | Times a peer's key history was checked on connecting, by result (unchanged, moved on, conflicting, unreadable, could not be checked, missing what it had before, another device answered) |
 | `rotation_reached` | Times this device's own key rotation reached each step |
 
 ## 4. What is never sent
@@ -112,7 +112,10 @@ combinations with few reports out of what we view (§6).
 - **Command-line applications:** `--share-stats on` turns sharing on and `off`
   turns it off. `status` shows the current choice, and `show` prints the next
   report exactly as it would be sent. `--stats` shows the totals counted on your
-  device.
+  device, and the servers (`portal-server`, `camera-server`) can also serve
+  them to a scraper such as Prometheus with `--metrics-addr`, on this machine
+  only unless you give an address that says otherwise. Neither sends anything
+  to us.
 - **Applications with a window** (the camera application, Android, iOS):
   a switch in Settings. They ask once, on first start, and the default is not
   to share.

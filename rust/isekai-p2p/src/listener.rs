@@ -756,10 +756,13 @@ impl ListenerSession {
     /// What it hands out is access to this Endpoint, not to this listener, so
     /// it keeps working across a restart that replaces the listener.
     pub async fn show_pairing_code(&self, ttl: Option<u64>) -> Result<PairingCode, SessionError> {
-        self.proxy
+        let code = self
+            .proxy
             .create_pairing_code(&self.protocol, ttl)
             .await
-            .map_err(|answer| SessionError::proxy(answer, &reading::PAIRING_CREATE))
+            .map_err(|answer| SessionError::proxy(answer, &reading::PAIRING_CREATE))?;
+        isekai_stats::pairing().code_shown.inc(());
+        Ok(code)
     }
 
     /// Who is currently allowed to connect to this Endpoint (spec §8.8.2).

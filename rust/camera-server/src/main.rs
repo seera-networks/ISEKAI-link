@@ -115,35 +115,67 @@ fn open_sender(
 /// `ConsentGate` and `--accept-privacy-policy` read and write the same record.
 const APP: &str = "camera-server";
 
-/// The one flag: `--accept-privacy-policy`, for a camera started by a
-/// supervisor rather than by a person (see [`ACCEPT_FLAG`]).
+/// `--accept-privacy-policy`, for a camera started by a supervisor rather
+/// than by a person.
 const ACCEPT_FLAG: &str = "--accept-privacy-policy";
 
-/// Read the command line: whether `--accept-privacy-policy` was passed.
+/// `--metrics-addr ADDR`: the usage counters as OpenMetrics text, for a
+/// scraper (`docs/usage_stats_plan.md` §4.2).
+const METRICS_FLAG: &str = "--metrics-addr";
+
+/// What the command line asked for.
+#[derive(Debug, Default, PartialEq)]
+struct Flags {
+    /// [`ACCEPT_FLAG`] was passed.
+    accept: bool,
+    /// Where [`METRICS_FLAG`] asked the counters to be served.
+    metrics_addr: Option<std::net::SocketAddr>,
+}
+
+/// Read the command line, or exit with the usage.
 ///
-/// **Anything else is refused**, not ignored. There is one flag, and a typo in
-/// it that started the window as if nothing had been agreed — under a
-/// supervisor, with nobody to see the consent screen — would look exactly like
-/// a camera that came up and never opened.
-fn accepts_privacy_policy() -> bool {
-    let mut accept = false;
-    for arg in std::env::args().skip(1) {
-        if arg == ACCEPT_FLAG {
-            accept = true;
-        } else {
+/// **Anything else is refused**, not ignored. A typo in
+/// `--accept-privacy-policy` that started the window as if nothing had been
+/// agreed -- under a supervisor, with nobody to see the consent screen --
+/// would look exactly like a camera that came up and never opened.
+fn read_flags() -> Flags {
+    match parse_flags(std::env::args().skip(1)) {
+        Ok(flags) => flags,
+        Err(why) => {
             // `--version` is not in the list because it is not parsed here:
             // `version_if_asked!` answers it above, and only as the *first*
             // argument -- a restriction `print_version_if_asked` writes down
             // its reasons for. Listing it beside a flag that can go anywhere
             // would promise `{ACCEPT_FLAG} --version`, which lands in this
             // branch.
-            eprintln!("usage: camera-server [{ACCEPT_FLAG}]");
+            eprintln!("usage: camera-server [{ACCEPT_FLAG}] [{METRICS_FLAG} ADDR]");
             eprintln!("       camera-server --version");
-            eprintln!("unknown argument: {arg}");
+            eprintln!("{why}");
             std::process::exit(2);
         }
     }
-    accept
+}
+
+/// [`read_flags`] without the exit, for the tests.
+fn parse_flags(args: impl IntoIterator<Item = String>) -> Result<Flags, String> {
+    let mut flags = Flags::default();
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        if arg == ACCEPT_FLAG {
+            flags.accept = true;
+        } else if arg == METRICS_FLAG {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("{METRICS_FLAG} needs an address, or a port"))?;
+            flags.metrics_addr = Some(
+                isekai_stats_report::metrics_addr(&value)
+                    .map_err(|why| format!("{METRICS_FLAG}: {why}"))?,
+            );
+        } else {
+            return Err(format!("unknown argument: {arg}"));
+        }
+    }
+    Ok(flags)
 }
 
 #[tokio::main]
@@ -166,7 +198,8 @@ async fn main() -> eframe::Result<()> {
     // This is what `P2P_AUTOSTART` (#151) got wrong: it opened before the
     // consent gate had been answered at all. Here nothing opens unless the
     // agreement to this version of the policy is on record.
-    let accepted = accepts_privacy_policy();
+    let flags = read_flags();
+    let accepted = flags.accept;
     if accepted {
         // **Fatal, and that is not what this first said.** It read "not fatal:
         // the open below goes ahead on the flag either way", which the code
@@ -193,6 +226,27 @@ async fn main() -> eframe::Result<()> {
             std::process::exit(1);
         }
     }
+
+    // **Bound before the window, and fatal if it cannot be**, for the reason
+    // the agreement above is: under a supervisor, an operator who asked for
+    // the counters should find the failure in the journal, not an empty
+    // scrape. Before the msquic registration, so there is nothing to drain.
+    let _metrics = match flags.metrics_addr {
+        Some(addr) => match isekai_stats_report::serve(addr).await {
+            Ok(serving) => {
+                tracing::info!(
+                    "serving usage counters at http://{}/metrics",
+                    serving.local_addr()
+                );
+                Some(serving)
+            }
+            Err(e) => {
+                eprintln!("camera-server: {METRICS_FLAG} {addr}: {e}");
+                std::process::exit(1);
+            }
+        },
+        None => None,
+    };
 
     let reg = camera_core::new_registration().expect("open the msquic registration");
 
@@ -1680,6 +1734,35 @@ fn repaint_interval() -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn flags(args: &[&str]) -> Result<Flags, String> {
+        parse_flags(args.iter().map(|a| a.to_string()))
+    }
+
+    /// **Either flag, in either order, and nothing else.** A port alone stays
+    /// on this machine, as `portal-server`'s does.
+    #[test]
+    fn the_command_line_takes_its_two_flags_and_refuses_the_rest() {
+        assert_eq!(flags(&[]), Ok(Flags::default()));
+        assert_eq!(
+            flags(&[METRICS_FLAG, "9464", ACCEPT_FLAG]),
+            Ok(Flags {
+                accept: true,
+                metrics_addr: Some("127.0.0.1:9464".parse().unwrap()),
+            })
+        );
+        assert!(
+            flags(&[METRICS_FLAG])
+                .unwrap_err()
+                .contains("needs an address")
+        );
+        assert!(flags(&[METRICS_FLAG, "nowhere"]).is_err());
+        assert!(
+            flags(&["--accept-privacy-polcy"])
+                .unwrap_err()
+                .contains("unknown argument")
+        );
+    }
 
     fn at(rfc3339: &str) -> OffsetDateTime {
         OffsetDateTime::parse(rfc3339, &Rfc3339).expect("test timestamp")

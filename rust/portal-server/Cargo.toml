@@ -15,6 +15,7 @@ isekai-p2p = { workspace = true }
 # `--stats`: what this run counted, printed as it exits. Counting itself is on
 # through `portal-core`'s default `stats` feature.
 isekai-stats = { workspace = true }
+isekai-stats-report = { workspace = true }
 anyhow = { workspace = true }
 argh = { workspace = true }
 tokio = { workspace = true }

@@ -1,0 +1,19 @@
+[package]
+name = "isekai-stats-report"
+version.workspace = true
+# The repository is MIT; inherited so there is one copy of the name.
+license.workspace = true
+edition = "2024"
+# **Not published** (`docs/usage_stats_plan.md` §4.1, D4): only the
+# applications depend on it. What is counted, and the list of it, is
+# `isekai-stats`, which is; what an application does with the counts -- show
+# them to a scraper now, keep and send them later (S5) -- is here.
+publish = false
+
+[dependencies]
+# `default-features = false` as the workspace has it: this crate only reads the
+# counts, and whether anything is counted is the application's to decide
+# through the crates that count.
+isekai-stats = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

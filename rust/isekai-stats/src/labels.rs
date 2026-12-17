@@ -150,3 +150,70 @@ label! {
         CertificateRefused = "certificate_refused",
     }
 }
+
+label! {
+    /// Why a relay leg's lease ended without being renewed.
+    LeaseEnd as "reason" {
+        /// Permission is gone: the connection closed, the grant withdrawn, or
+        /// the Endpoint revoked.
+        Refused = "refused",
+        /// The relay no longer holds the leg; the connection may go on over a
+        /// direct path.
+        LegGone = "leg_gone",
+        /// The session moved to another relay.
+        Elsewhere = "elsewhere",
+        /// The proxy or the relay does not lease legs.
+        NotLeased = "not_leased",
+        /// Renewing kept failing until the lease ran out.
+        Lapsed = "lapsed",
+    }
+}
+
+label! {
+    /// What was redeemed.
+    Redemption as "reason" {
+        /// A pairing code, typed, pasted or scanned.
+        PairingCode = "pairing_code",
+        /// A ticket, bare or as a transfer link.
+        Ticket = "ticket",
+        /// A provisioning key.
+        ProvisioningKey = "provisioning_key",
+    }
+}
+
+label! {
+    /// What checking a peer's key history on connecting found.
+    PeerCheck as "reason" {
+        /// The peer signed for its key, and its history had not moved.
+        Unchanged = "unchanged",
+        /// The peer signed for its key, and its history had moved on.
+        Advanced = "advanced",
+        /// The history has two different statements for one step.
+        Fork = "fork",
+        /// The history does not verify.
+        BadHistory = "bad_history",
+        /// The peer did not sign for its key, and was never pinned, so it is
+        /// validated by name.
+        Unpinnable = "unpinnable",
+        /// A peer pinned before came without what pins it.
+        Stripped = "stripped",
+        /// The proxy answered with another Endpoint than the one named.
+        WrongPeer = "wrong_peer",
+    }
+}
+
+label! {
+    /// A step of this device's own key rotation.
+    RotationStep as "reason" {
+        /// The new key is signed for and kept here.
+        Signed = "signed",
+        /// The proxy serves the statement.
+        Published = "published",
+        /// Identity was asked, and its answer is not known yet.
+        Unconfirmed = "unconfirmed",
+        /// Identity holds the new key.
+        Rotated = "rotated",
+        /// Identity refused for good.
+        Stuck = "stuck",
+    }
+}

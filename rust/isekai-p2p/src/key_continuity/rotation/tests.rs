@@ -917,3 +917,34 @@ async fn what_a_crash_leaves_is_tidied() {
     assert!(std::path::Path::new(&other).exists());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// **Each step reached is counted** (`key_continuity.rotation_reached`), by
+/// the names the explainer lists: a whole rotation passes through four.
+#[tokio::test]
+async fn each_step_reached_is_counted() {
+    use isekai_stats::labels::RotationStep;
+    let reached = &isekai_stats::key_continuity().rotation_reached;
+    let steps = [
+        RotationStep::Signed,
+        RotationStep::Published,
+        RotationStep::Unconfirmed,
+        RotationStep::Rotated,
+    ];
+    let before: Vec<u64> = steps.iter().map(|s| reached.get(*s)).collect();
+
+    let (dir, kept, endpoint) = issued("counted");
+    let id = endpoint.endpoint_id();
+    kept.start_rotation(id, PASSWORD, CHEAP).unwrap();
+    let carriers = Played::new(id).identity([rotated("2026-12-12T10:15:00Z")]);
+    kept.advance_rotation(id, &carriers, now())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Other tests rotate meanwhile, into the same process-wide values, so
+    // this asks for at least one more of each, not exactly one.
+    for (step, before) in steps.iter().zip(before) {
+        assert!(reached.get(*step) > before, "{step:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -218,12 +218,17 @@ jobs:
         # stopped resolving the feature at all cannot pass by printing nothing.
         # Then the crate's own tests with counting off: every counter a no-op.
         #
+        # `-e normal,features`: what an application gets. `isekai-sdk`'s own
+        # tests read the counters through a dev-dependency, which an
+        # application never builds, and which otherwise adds a
+        # `[dev-dependencies]` line to both answers.
+        #
         # `shell: bash` because the Windows runner's default is PowerShell,
         # which reads `off=$(…)` as the name of a command.
         shell: bash
         run: |
-          off=$(cargo tree -p isekai-sdk --no-default-features -e features -f '{f}' -i isekai-stats --depth 0)
-          on=$(cargo tree -p isekai-sdk -e features -f '{f}' -i isekai-stats --depth 0)
+          off=$(cargo tree -p isekai-sdk --no-default-features -e normal,features -f '{f}' -i isekai-stats --depth 0)
+          on=$(cargo tree -p isekai-sdk -e normal,features -f '{f}' -i isekai-stats --depth 0)
           echo "without defaults: '$off'; with them: '$on'"
           test -z "$off" && test "$on" = stats
           cargo test -p isekai-stats --no-default-features

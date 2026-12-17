@@ -1,5 +1,5 @@
 [workspace]
-members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "isekai-sdk", "isekai-stats", "privacy", "utils", "webrtc-app",
+members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "isekai-sdk", "isekai-stats", "isekai-stats-report", "privacy", "utils", "webrtc-app",
     "portal-core", "portal-server", "portal-client",
     # Applications written against `isekai-sdk` alone -- see its own manifest.
     "examples",
@@ -64,6 +64,7 @@ isekai-privacy = { version = "0.11.0", path = "privacy" }
 # crate that counts forwards a `stats` feature of its own to this one
 # (`docs/usage_stats_plan.md` §4.1).
 isekai-stats = { version = "0.11.0", path = "isekai-stats", default-features = false }
+isekai-stats-report = { path = "isekai-stats-report" }
 portal-core = { version = "0.11.0", path = "portal-core" }
 
 anyhow = "1"

@@ -621,6 +621,43 @@ pub fn check_peer(
     store: Option<&PeerStore>,
     expected: Option<&str>,
 ) -> Result<Option<AttestedPeer>, PinRefused> {
+    let mut advanced = false;
+    let checked = checking(connection, store, expected, &mut advanced);
+    count_check(&checked, advanced);
+    checked
+}
+
+/// Count what [`check_peer`] found (`key_continuity.peer_checked`).
+///
+/// **A store that could not be read is not counted**: it says something about
+/// this device's disk, not about the peer's keys. Nor are `NameThePeer` and
+/// `Certificate`, which are not [`check_peer`]'s to return (the handshake's
+/// refusal is `connect.failed_other`).
+fn count_check(checked: &Result<Option<AttestedPeer>, PinRefused>, advanced: bool) {
+    use isekai_stats::labels::PeerCheck;
+    let found = match checked {
+        Ok(Some(_)) if advanced => PeerCheck::Advanced,
+        Ok(Some(_)) => PeerCheck::Unchanged,
+        Ok(None) => PeerCheck::Unpinnable,
+        Err(PinRefused::Fork { .. }) => PeerCheck::Fork,
+        Err(PinRefused::BadHistory { .. }) => PeerCheck::BadHistory,
+        Err(PinRefused::Stripped { .. }) => PeerCheck::Stripped,
+        Err(PinRefused::WrongPeer { .. }) => PeerCheck::WrongPeer,
+        Err(PinRefused::Store(_) | PinRefused::NameThePeer { .. } | PinRefused::Certificate(_)) => {
+            return
+        }
+    };
+    isekai_stats::key_continuity().peer_checked.inc(found);
+}
+
+/// [`check_peer`] without the counting; `advanced` is set when the peer's
+/// history moved on past what was kept.
+fn checking(
+    connection: &PeerConnection,
+    store: Option<&PeerStore>,
+    expected: Option<&str>,
+    advanced: &mut bool,
+) -> Result<Option<AttestedPeer>, PinRefused> {
     let answered = connection
         .peer_endpoint
         .as_deref()
@@ -688,6 +725,7 @@ pub fn check_peer(
         }
     };
     if history.head().seq > kept.head().seq {
+        *advanced = true;
         tracing::info!(peer, seq = history.head().seq, "the peer's key moved on");
         if let Err(e) = store.save_history(&kept, &history) {
             // Not fatal: the next connect walks the steps again from the
@@ -1825,6 +1863,42 @@ mod tests {
                 matches!(stripped, PinRefused::Stripped { .. }),
                 "{stripped}"
             );
+            let _ = std::fs::remove_dir_all(store.path().parent().unwrap());
+        }
+
+        /// **What each check found is counted** (`key_continuity.peer_checked`),
+        /// by the names the explainer lists.
+        #[test]
+        fn each_finding_is_counted() {
+            use isekai_stats::labels::PeerCheck;
+            let checked = &isekai_stats::key_continuity().peer_checked;
+            // Other tests count into the same process-wide values meanwhile, so
+            // each step asks for at least one more, not exactly one.
+            let counts = |found: PeerCheck, step: &dyn Fn()| {
+                let before = checked.get(found);
+                step();
+                assert!(checked.get(found) > before, "{found:?}");
+            };
+            let p = peer();
+            let store = scratch("counted");
+            let signed = response(&p.id, serde_json::json!([p.s1]), Some(&p.statement));
+            counts(PeerCheck::Advanced, &|| {
+                check_peer(&signed, Some(&store), None)
+                    .unwrap()
+                    .expect("a pin");
+            });
+            counts(PeerCheck::Unchanged, &|| {
+                check_peer(&signed, Some(&store), None)
+                    .unwrap()
+                    .expect("a pin");
+            });
+            counts(PeerCheck::Unpinnable, &|| {
+                let unsigned = response(&p.id, serde_json::json!([]), None);
+                assert!(check_peer(&unsigned, None, None).unwrap().is_none());
+            });
+            counts(PeerCheck::WrongPeer, &|| {
+                check_peer(&signed, None, Some("ep:someone-else")).unwrap_err();
+            });
             let _ = std::fs::remove_dir_all(store.path().parent().unwrap());
         }
 
