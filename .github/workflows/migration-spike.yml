@@ -217,6 +217,10 @@ jobs:
         # (`docs/usage_stats_plan.md` §4.1). Both directions, so a check that
         # stopped resolving the feature at all cannot pass by printing nothing.
         # Then the crate's own tests with counting off: every counter a no-op.
+        #
+        # `shell: bash` because the Windows runner's default is PowerShell,
+        # which reads `off=$(…)` as the name of a command.
+        shell: bash
         run: |
           off=$(cargo tree -p isekai-sdk --no-default-features -e features -f '{f}' -i isekai-stats --depth 0)
           on=$(cargo tree -p isekai-sdk -e features -f '{f}' -i isekai-stats --depth 0)
