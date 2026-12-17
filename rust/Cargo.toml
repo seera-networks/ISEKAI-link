@@ -64,7 +64,7 @@ isekai-privacy = { version = "0.11.0", path = "privacy" }
 # crate that counts forwards a `stats` feature of its own to this one
 # (`docs/usage_stats_plan.md` §4.1).
 isekai-stats = { version = "0.11.0", path = "isekai-stats", default-features = false }
-isekai-stats-report = { path = "isekai-stats-report" }
+isekai-stats-report = { version = "0.11.0", path = "isekai-stats-report" }
 portal-core = { version = "0.11.0", path = "portal-core" }
 
 anyhow = "1"
