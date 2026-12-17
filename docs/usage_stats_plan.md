@@ -253,7 +253,7 @@ Counter には `_total` が付く（`iroh-metrics` と同じ）。
 
 | 計測値 | 型 | ラベル | 数えるとき | 場所 |
 | --- | --- | --- | --- | --- |
-| `code_shown` | Counter | — | listener がペアリングコードを発行できたとき | `listener.rs` の `show_pairing_code` |
+| `code_shown` | Counter | — | listener がペアリングコードを発行できたとき | `listener.rs` の `show_pairing_code`、`portal-server --pair`（proxy を直接呼ぶ） |
 | `redeemed` | Counter | `reason`＝`pairing_code`・`ticket`・`provisioning_key` | 受け取りが成功したとき | `isekai-sdk` の `Sdk::redeem`、`isekai-p2p` の `PeerDirectory::pair`・`redeem_ticket`・`redeem_provisioning_key` |
 | `redeem_failed` | Counter | `outcome` | 受け取りが失敗したとき | 同上 |
 
@@ -266,7 +266,8 @@ Counter には `_total` が付く（`iroh-metrics` と同じ）。
   送らずに断ったもの（読めない入力、Enrollment Key など）は `rejected`。
 - `portal_core::grant` が Provisioning Key を定期的に受け取り直して Grant を延ばす
   処理は数えない。同じ許可を保つためのもので、`connect` で `supervise` を数えない
-  のと同じ考え方である。
+  のと同じ考え方である。proxy への呼び出しは同じなので、数えない入口
+  `PeerDirectory::extend_provisioning_grant` を分けて、`keep_the_grant` はそれを呼ぶ。
 
 QR で読んだか、貼り付けたかは区別しない（D11）。ライブラリには、文字列がどこから来た
 かが分からないためである。
@@ -328,9 +329,10 @@ relay 経由と直結に分けて取るのも簡単ではない。必要にな�
   - `GET /metrics` に `isekai_stats::openmetrics` を返す。値が 0 の系列も含める
     （収集する側は、系列がないことと 0 を区別するため）。Counter は
     `{グループ}_{計測値}_total`、Histogram の区切りは累積で `+Inf` まで。
-  - HTTP は `isekai-stats-report` に手で書いた。1 接続 1 リクエスト、5 秒で届かない
-    もの・8 KiB を超えるものは答えずに閉じ、同時に 8 つまで。HTTP の枠組みを入れる
-    ほどのことではないため。
+  - HTTP は `isekai-stats-report` に手で書いた。1 接続 1 リクエスト、1 秒で届かない
+    もの・8 KiB を超えるものは答えずに閉じ、同時に 64 接続まで。HTTP の枠組みを
+    入れるほどのことではないため。何も送らない接続で収集を締め出すには、64 接続を
+    毎秒張り直す必要がある（ほかの機器に開いたポートなら、それでも締め出せる）。
   - 待ち受けられないときは、起動を止める。監視する人が、空の収集に気づかないまま
     になるのを避けるため。
 - **モバイルアプリ:** FFI に、今の値の一覧を返す関数を足す。設定画面に表示する。

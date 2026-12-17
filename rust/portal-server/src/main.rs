@@ -1627,6 +1627,9 @@ async fn grant_admin(
             .create_pairing_code(&cfg.protocol, args.pairing_ttl)
             .await
             .context("mint a pairing code")?;
+        // Straight to the proxy, past `ListenerSession::show_pairing_code`,
+        // so counted here as that method counts it.
+        isekai_stats::pairing().code_shown.inc(());
         // **This server's Endpoint ID goes with the code**, and the client
         // holds the pairing to it (Proxy spec §8.6.6). As `--peer` and not as
         // the URI on a command line: a URI's `&` ends the command in cmd.exe

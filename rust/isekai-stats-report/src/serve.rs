@@ -10,6 +10,13 @@
 //! - a request that does not arrive whole within [`READ_WITHIN`], or is longer
 //!   than [`MAX_REQUEST`]: the connection is closed without an answer.
 //!
+//! **Connections that send nothing cannot crowd a scraper out cheaply.** Up to
+//! [`AT_ONCE`] are open at once, each for at most [`READ_WITHIN`], so keeping a
+//! scrape from being answered takes that many connections renewed every
+//! second -- not eight every five seconds, which is what a limit of 8 and a
+//! 5 s read allowed. A port reachable by anyone is still theirs to fill; the
+//! counters are on `127.0.0.1` unless an address says otherwise.
+//!
 //! **Nothing in it is personal** -- the counters hold no address, ID or name
 //! (plan §4.1) -- but it does say how this process has been used, which is
 //! why it is off unless asked for, and on `127.0.0.1` unless an address says
@@ -23,14 +30,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-/// How long a request has to arrive in.
-const READ_WITHIN: Duration = Duration::from_secs(5);
+/// How long a request has to arrive in. A scraper sends its request at once.
+const READ_WITHIN: Duration = Duration::from_secs(1);
 
 /// The longest request read. A scraper's is a few hundred bytes.
 const MAX_REQUEST: usize = 8 * 1024;
 
-/// Requests answered at once; one more is closed straight away.
-const AT_ONCE: usize = 8;
+/// Connections served at once; one more is closed straight away.
+const AT_ONCE: usize = 64;
 
 /// Read `--metrics-addr`'s value: an address with its port, or a port alone,
 /// which is on `127.0.0.1`.

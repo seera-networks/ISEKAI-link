@@ -642,11 +642,28 @@ impl PeerDirectory {
         crate::stats::redeemed(
             isekai_stats::labels::Redemption::ProvisioningKey,
             &isekai_p2p_core::proxy::reading::KEY_REDEEM,
-            self.proxy
-                .redeem_provisioning_key(key, assertion, label)
-                .await
-                .map_err(anyhow::Error::from),
+            self.extend_provisioning_grant(key, assertion, label).await,
         )
+    }
+
+    /// [`Self::redeem_provisioning_key`] again, **to keep a Grant already
+    /// redeemed** rather than to redeem it: the same call to the proxy, which
+    /// moves `expires_at` on.
+    ///
+    /// **Not counted as a redemption** in the usage counters
+    /// (`docs/usage_stats_plan.md` §4.1, `pairing`): a job that keeps its Grant
+    /// for a day would otherwise count dozens from the one it made. This is
+    /// what `portal_core::grant::keep_the_grant` calls.
+    pub async fn extend_provisioning_grant(
+        &self,
+        key: &str,
+        assertion: Option<&str>,
+        label: Option<&str>,
+    ) -> anyhow::Result<RedeemedProvisioningKey> {
+        Ok(self
+            .proxy
+            .redeem_provisioning_key(key, assertion, label)
+            .await?)
     }
 
     /// Connect to one of these listeners on a grant, over the control-plane
