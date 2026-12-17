@@ -704,6 +704,37 @@ the same answer as a name that does not exist.
 Forwarded ports bind to loopback. `--bind 0.0.0.0` opens them to your network,
 which is a second door onto the server's services — do it deliberately.
 
+### What a run counted
+
+Both programs count, in memory, how their connections went: whether they came
+up, how long that took, and whether they got off the relay onto a direct path.
+`--stats` prints this run's counts as the program exits (for the server, when it
+is stopped), on stderr:
+
+```sh
+portal-client --stats --map 5432:db
+```
+
+```
+Counted this run:
+connect
+  attempted{role=initiator} 1
+  established{role=initiator} 1
+  time_to_established_ms{role=initiator} 1 (≤250:1)
+path
+  became_direct{family=ipv4} 1
+  time_to_direct_ms 1 (≤2000:1)
+```
+
+A histogram reads as its count, then each bucket that has anything in it:
+`≤250:1` is one observation above the bucket below and at most 250 ms.
+
+**Nothing is written or sent.** The counts go when the program exits, and
+nothing about them leaves the machine. What each value means is in
+[`usage-stats.en.md`](usage-stats.en.md); sharing them is planned to be
+opt-in, and is not implemented ([`usage_stats_plan.md`](usage_stats_plan.md),
+Japanese).
+
 ### The client's own key history
 
 The client's key has a history too, kept and rotated the same way as the

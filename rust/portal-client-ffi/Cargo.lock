@@ -1480,6 +1480,7 @@ dependencies = [
  "base64 0.22.1",
  "isekai-link-utils",
  "isekai-p2p-core",
+ "isekai-stats",
  "msquic-async",
  "openssl",
  "rand 0.8.8",
@@ -1543,10 +1544,14 @@ dependencies = [
 
 [[package]]
 name = "isekai-sdk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "isekai-p2p",
 ]
+
+[[package]]
+name = "isekai-stats"
+version = "0.11.0"
 
 [[package]]
 name = "itoa"

@@ -167,6 +167,11 @@ struct Args {
     /// print the privacy policy and exit
     #[argh(switch)]
     show_privacy_policy: bool,
+    /// print what this run counted as it exits -- connections, and whether
+    /// they went direct (docs/usage-stats.en.md). It stays on this machine:
+    /// nothing is written or sent
+    #[argh(switch)]
+    stats: bool,
     /// forget this program's recorded agreement to the privacy policy and exit
     #[argh(switch)]
     withdraw_privacy_consent: bool,
@@ -1901,6 +1906,7 @@ async fn main() -> anyhow::Result<()> {
     // **Filled in by `run` once an Endpoint exists**, so returning the slot does
     // not depend on which way `run` left. The client does the same.
     let mut enrolled: Option<P2pConfig> = None;
+    let stats = args.stats;
     let code = match run(args, &mut enrolled).await {
         Ok(()) => 0,
         Err(e) => {
@@ -1916,7 +1922,22 @@ async fn main() -> anyhow::Result<()> {
     if let Some(cfg) = enrolled {
         portal_core::ci::release_the_slot(&cfg).await;
     }
+    if stats {
+        print_stats();
+    }
     portal_core::shutdown::leave(code).await
+}
+
+/// `--stats`: what this run counted, on stderr, where the rest of what these
+/// programs say to a person goes. Only this run's: nothing is kept between runs
+/// yet (`docs/usage_stats_plan.md` §4.2, D13).
+fn print_stats() {
+    let shown = isekai_stats::render(&isekai_stats::snapshot());
+    if shown.is_empty() {
+        eprintln!("Counted this run: nothing.");
+    } else {
+        eprint!("Counted this run:\n{shown}");
+    }
 }
 
 /// SIGTERM on Unix, and a future that never completes elsewhere.

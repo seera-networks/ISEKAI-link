@@ -7,7 +7,7 @@ name = "isekai-sdk"
 #
 # `0.1.0` rather than `0.10.x`: a line of its own makes the exception visible,
 # and the surface is not settled — no `1.0` is promised until it is.
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 # The crate's front page, and `tests/readme_snippets.rs` keeps its code compiling.
 readme = "README.md"
@@ -29,6 +29,15 @@ path = "src/lib.rs"
 # A dependency a vendored consumer pulls for nothing is worth deleting.
 [dependencies]
 isekai-p2p = { workspace = true }
+
+[features]
+# **Usage counters, in memory only** (`docs/usage_stats_plan.md` §4.1). Nothing
+# this crate does writes them anywhere or sends them; an application that does
+# not want them counted at all depends on this crate with
+# `default-features = false`. `isekai-p2p` is taken without its defaults (the
+# workspace entry says so), so this is the only place it is turned on.
+default = ["stats"]
+stats = ["isekai-p2p/stats"]
 
 # **Only to await an `async fn` in a test.** Building the facade needs no
 # runtime — the two `async fn`s forward a future and `Duration` is `std` — so a

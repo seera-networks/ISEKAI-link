@@ -539,6 +539,9 @@ pub async fn receive_frames_with(
         },
     )
     .await;
+    // Where traffic goes, for the `path` group: told at the same two places
+    // `PathEvent::Activated` is reported, and dropped when this loop ends.
+    let mut tally = isekai_stats::PathTally::new();
 
     // Sampled from its own task, not from the loop below. The loop reads one
     // stream to completion at a time, so a read that never finishes takes the
@@ -590,6 +593,7 @@ pub async fn receive_frames_with(
                         );
                         migrated_since = None;
                         if prefer_path(&conn, relay_path, RelayPath::first(relay_path), &direct_paths) {
+                            tally.moved(None);
                             report_path(&path_events, PathEvent::Activated {
                                 local: relay_path.0,
                                 remote: relay_path.1,
@@ -648,6 +652,11 @@ pub async fn receive_frames_with(
                     // keep waiting on.
                     if (local_address, peer_address) != relay_path {
                         migrated_since = None;
+                        // msquic moves what it carried onto what is left, which
+                        // is the relay here: a fall back nobody asked for, and
+                        // one portal's loop counts the same way
+                        // (`Paths::removed`).
+                        tally.lost((local_address, peer_address));
                     }
                 }
                 // The peer's own view of a path, which is the only way to read
@@ -676,6 +685,7 @@ pub async fn receive_frames_with(
                             // Watch a move *away* from the relay; a move back to
                             // it is the recovery, not something to time out.
                             migrated_since = ((local, remote) != relay_path).then(Instant::now);
+                            tally.moved(((local, remote) != relay_path).then_some((local, remote)));
                             // A snapshot on each side is what tells a stalled
                             // move apart from a broken one: whether packets
                             // still leave, whether any arrive, and what MTU the

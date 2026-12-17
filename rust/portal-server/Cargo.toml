@@ -12,6 +12,9 @@ edition = "2021"
 isekai-link-utils = { workspace = true }
 portal-core = { workspace = true, features = ["key-log"] }
 isekai-p2p = { workspace = true }
+# `--stats`: what this run counted, printed as it exits. Counting itself is on
+# through `portal-core`'s default `stats` feature.
+isekai-stats = { workspace = true }
 anyhow = { workspace = true }
 argh = { workspace = true }
 tokio = { workspace = true }

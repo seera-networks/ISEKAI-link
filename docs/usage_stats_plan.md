@@ -177,32 +177,55 @@ ISEKAI link の各アプリ・ライブラリが自分の動作の統計を手�
 計測する場所がすでにコードにある。OpenMetrics での名前は `{グループ}_{計測値}` で、
 Counter には `_total` が付く（`iroh-metrics` と同じ）。
 
-**`connect`** — 接続（S1）
+**`connect`** — 接続（S1、実装済み）
 
 | 計測値 | 型 | ラベル | 数えるとき | 場所 |
 | --- | --- | --- | --- | --- |
-| `attempted` | Counter | `role` | 接続を始めたとき（initiator は `connect*` の呼び出し、listener は接続の受け付け） | `isekai-p2p` の `initiator.rs`、`listener.rs` |
-| `established` | Counter | `role` | 接続が使えるようになったとき | 同上 |
-| `failed` | Counter | `role`、`outcome` | 制御面の要求が `Outcome` で失敗したとき | 同上 |
-| `failed_other` | Counter | `role`、`reason`＝`timed_out`・`handshake`・`pin_refused` | 締め切りの超過、QUIC／TLS のハンドシェイクの失敗、鍵の固定（pin）による拒否 | 同上、`peer.rs` |
-| `time_to_established_ms` | Histogram（所要時間） | `role` | 成立したときに、開始からの時間 | 同上 |
+| `attempted` | Counter | `role` | initiator：relay leg の attach を始めたとき（`InitiatorSession::connect_over`。制御面への接続を開けなかった場合は `connect_inner`）。listener：まだ leg のない接続の bind を始めたとき | `initiator.rs`、`listener.rs` の `ListenerSession::bind` |
+| `established` | Counter | `role` | initiator：相手との QUIC ハンドシェイクが済んだとき（`peer::dial`）。listener：bind が済んだとき | `peer.rs`、`listener.rs` |
+| `failed` | Counter | `role`、`outcome` | attach か bind が `SessionError` で失敗したとき（`SessionError::outcome` の腕） | `initiator.rs`、`listener.rs` |
+| `failed_other` | Counter | `role`、`reason`＝`timed_out`・`handshake`・`certificate_refused` | `peer::dial` が締め切り（`CONNECT_DEADLINE`）を超えたとき、トランスポートが毎回同じ答えで拒んだとき（`permanent_verdict`）、証明書を拒んだとき（名前の不一致か、鍵の固定） | `peer.rs` |
+| `time_to_established_ms` | Histogram（所要時間） | `role` | initiator はハンドシェイクにかかった時間、listener は bind にかかった時間 | `peer.rs`、`listener.rs` |
 
-**`path`** — 経路（S1）
+- 1 回の接続は、initiator では「attach（`failed` で終わりうる）→ ハンドシェイク
+  （`established` か `failed_other` で終わる）」の 2 段で、`attempted` は最初の段で
+  数える。attach の前のトークンの発行の失敗と、停止による中断は、どれにも数えない。
+- 失った leg の付け直し（`supervise`）は、同じ接続の続きなので数えない。listener の
+  bind は失敗すると次の poll で試し直すので、試すたびに 1 回と数える。
+- `isekai-sdk` に `stats` feature を足すのは公開 API の変更なので、その版を 0.2.1 に
+  上げた。公開済みの 0.2.0 にはこの feature がなく、次の `isekai-p2p` と組み合わさると
+  計測を外す手段がないためである。
+- 当初の案の `pin_refused` は `certificate_refused` に改めた。同じ拒否の経路で、名前の
+  不一致も返るためである（`peer::dial`）。
+
+**`path`** — 経路（S1、実装済み）
 
 | 計測値 | 型 | ラベル | 数えるとき | 場所 |
 | --- | --- | --- | --- | --- |
-| `became_direct` | Counter | `family` | 直結の経路で通信を始めたとき（接続ごとに最初の 1 回） | `isekai-p2p/src/path.rs`、`camera-core` の `PathEvent::Activated` |
-| `time_to_direct_ms` | Histogram（所要時間） | — | 同上のときに、接続の成立からの時間 | 同上 |
-| `fell_back_to_relay` | Counter | — | 直結から relay の経路に戻ったとき | `isekai-p2p/src/path.rs` |
+| `became_direct` | Counter | `family` | 直結の経路で通信を始めたとき（接続ごとに最初の 1 回） | `isekai_stats::PathTally` |
+| `time_to_direct_ms` | Histogram（所要時間） | — | 同上のときに、経路の追跡を始めてからの時間 | 同上 |
+| `fell_back_to_relay` | Counter | — | 直結から relay の経路に戻ったとき | 同上 |
 | `switched` | Counter | — | 直結の経路どうしで張り替えたとき | 同上 |
-| `relay_only` | Counter | — | 直結にならないまま接続が終わったとき | 同上、`camera-core` |
+| `relay_only` | Counter | — | 直結にならないまま接続が終わったとき（`PathTally` が drop されたとき） | 同上 |
 
-カメラの経路は `isekai_p2p::path` のループを通らず、`camera_core` の `PathEvent` で
-扱われている（D10）。そのため、両方で計測する。どちらで数えても同じ意味になるよう、
-「直結で通信を始めた」は `isekai_p2p::path` では経路を優先したとき、`camera_core` では
-`PathEvent::Activated` とする。`camera_core` には fall back と張り替えにあたる事象が
-ないので、`fell_back_to_relay` と `switched` は portal だけの値になる。説明文書（§7）に
-そう書く。
+カメラの経路は `isekai_p2p::path` のループを通らず、`camera_core::video` の受信の
+ループで扱われている（D10）。そのため、両方で計測する。どちらで数えても同じ意味に
+なるよう、数え方は `isekai_stats::PathTally` に一つにまとめ、二つのループはどちらも
+「今どの経路で送っているか」をそれに伝えるだけにした。
+
+- `isekai_p2p::path`：`Paths::preferred` が変わる箇所をすべて `Paths::set_preferred`
+  に通し、そこで伝える。
+- `camera_core::video`：`PathEvent::Activated` を報告する 2 か所（直結への移動の要求と、
+  フレームが来ないための relay への戻り）で伝える。加えて、通信している直結の経路が
+  `PathRemoved` で消えたときは `PathTally::lost` で伝える（msquic が残る relay に移す
+  ため、`isekai_p2p::path` の `Paths::removed` と同じく fall back として数える）。
+- 経路は `(ローカル, 相手)` の組で追う。相手のアドレスが同じでも、ローカル側が
+  変われば（Wi-Fi から有線へ、など）張り替えとして数える。
+- S0 では「`camera_core` には fall back と張り替えがない」と書いたが、誤りだった。
+  受信のループには relay への戻りも、別の直結への移動もある。そのため、
+  `fell_back_to_relay` と `switched` はカメラでも数える。
+- 直結から relay に戻った後で、もう一度直結に移った場合は、どの値にも数えない
+  （`became_direct` は接続ごとに最初の 1 回だけ）。
 
 **`relay`** — relay（S2）
 
@@ -454,15 +477,18 @@ HTTP/3 で送る以上、サーバーには送り手の IP アドレスが届く
     日ごとのレポートが一続きに見えうることを書く（§4.3）。
   - `VERSION` を上げる。
 - **統計の説明文書**（新規、`docs/usage-stats.ja.md`、`docs/usage-stats.en.md`）
-  - 送るグループと計測値を、すべて一覧にする。この一覧は §4.1 の定義から生成し、
-    テストで両者が一致することを確かめる。ポリシーの文書と `VERSION` の関係と同じ
+  - 送るグループと計測値を、すべて一覧にする。一覧は手で書き、§4.1 の定義（
+    `isekai_stats::describe()`）と名前・順序が一致することをテストで確かめる
+    （`rust/isekai-stats/tests/explainer.rs`）。ポリシーの文書と `VERSION` の関係と同じ
     やり方である。
+  - 当初は一覧をコードから生成するつもりだったが、S1 でやめた。各計測値の意味は
+    日本語と英語で人に向けて書くもので、コードの doc コメント（英語、実装者向け）
+    からは作れない。ずれて困るのは名前の一覧なので、それをテストで縛る。
   - 有効にする前に、この文書を表示する（§4.5）。
   - **版は、プライバシーポリシーの `VERSION` とは別の定数で持つ**（D14）。統計の同意
     （§4.5）が記録するのはこの版である。計測値を足すと版が上がり、統計の同意だけを
     取り直す。ポリシーへの同意は取り直さない。
-  - 日本語版と英語版を作る。下書きは S0 で置いた。一覧の部分は、S1 でコードから生成
-    するものに置き換える。
+  - 日本語版と英語版を作る。下書きは S0 で置いた。
 - **`docs/portal.md`、`docs/camera.md`:** `--stats`、`--metrics-addr`、
   `--share-stats` の使い方を書く。
 
@@ -498,8 +524,9 @@ S0 で次を決めた（2026-12-17）。
 - **D12. 送受信のバイト数（`traffic`）は、今は入れない**（§4.1）。
 - **D13. S1・S2 では、手元に累計のファイルを書かない。** ポリシーの改訂は S4 で
   1 回にまとめる（§4.2）。
-- **D14. 統計の説明文書は、ポリシーとは別の版の定数を持つ。** 一覧はコードから生成し、
-  テストで一致を確かめる。日本語版と英語版を作る（§7）。
+- **D14. 統計の説明文書は、ポリシーとは別の版の定数を持つ。** 一覧は手で書き、
+  テストでコードとの一致を確かめる（S1 で「生成する」から改めた）。日本語版と英語版を
+  作る（§7）。
 - **§8.2 の 3 件は、次のように片付けた。**
   - ポリシーの `VERSION` を上げる負担：D13 で、改訂を S4 の 1 回にまとめる。
   - `portal-server` と `camera-server` の同意：運用者が `--share-stats` で同意する形で
@@ -519,7 +546,7 @@ S0 の時点で、この計画の中に未決事項はない。k の値と保存
 | 段階 | 内容 | 送信 |
 | --- | --- | --- |
 | **S0** | §4.1 のグループと計測値を確定し、統計の説明文書の下書きを作る（D3〜D14、§8.1）。**済み。** | なし |
-| **S1** | `isekai-stats` crate（型・グループ・`stats` feature・一覧の取り出し）と、RELEASING.md・`Publishable` への追加。`connect` と `path`（`isekai-p2p` と `camera-core`）を計測する。CLI の `--stats`（その実行の分だけ）。説明文書の一覧をコードから生成する。 | なし |
+| **S1** | `isekai-stats` crate（型・グループ・`stats` feature・一覧の取り出し）と、RELEASING.md・`Publishable` への追加。`connect` と `path`（`isekai-p2p` と `camera-core`）を計測する。`portal-client` と `portal-server` の `--stats`（その実行の分だけ）。説明文書の一覧とコードの一致をテストで確かめる。**済み。** | なし |
 | **S2** | 残りのグループ（`relay`、`pairing`、`key_continuity`）。`--metrics-addr`（OpenMetrics）。 | なし |
 | **S3** | サーバーの受け口（ISEKAI-link-server、§6）。テストベッドで受け付けと検証を確かめる。 | テストベッドのみ |
 | **S4** | プライバシーポリシーの改訂と `VERSION` の更新。統計の説明文書の公開。 | なし |

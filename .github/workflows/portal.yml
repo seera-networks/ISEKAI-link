@@ -77,6 +77,8 @@ on:
       # `.github/scripts/check-workflow-paths.py`.
       - 'rust/channel-masque/**'
       - 'rust/privacy/**'
+      # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
+      - 'rust/isekai-stats/**'
       - 'submodules/tonic-h3'
       # **The manifest and the lock.** A release is cut from a commit that
       # moves `package.version` and nothing else, so without these a tag on it
@@ -136,6 +138,8 @@ on:
       # `.github/scripts/check-workflow-paths.py`.
       - 'rust/channel-masque/**'
       - 'rust/privacy/**'
+      # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
+      - 'rust/isekai-stats/**'
       - 'submodules/tonic-h3'
       # **The manifest and the lock.** A release is cut from a commit that
       # moves `package.version` and nothing else, so without these a tag on it

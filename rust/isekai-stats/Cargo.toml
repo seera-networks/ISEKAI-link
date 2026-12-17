@@ -1,0 +1,29 @@
+[package]
+name = "isekai-stats"
+version.workspace = true
+edition = "2024"
+readme = "README.md"
+description = "Usage counters for ISEKAI link: what is counted, held in memory, with the list of every value. It neither writes nor sends anything."
+# The repository's own MIT name and URL, inherited so there is one copy of
+# each. Its text is the `LICENSE` symlink beside this file.
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "isekai_stats"
+path = "src/lib.rs"
+
+# **No dependencies, and it should stay that way.** This is the bottom of the
+# graph (`docs/usage_stats_plan.md` §4.1): `isekai-p2p` and `camera-core` count
+# through it, and a dependency here is one every application inherits. Files
+# and sending are another crate's, which is what keeps this one publishable.
+[dependencies]
+
+[features]
+# **On by default, and the only switch.** Off, every counter is a no-op and
+# holds no storage, so a build without it records nothing at all. Crates that
+# depend on this one take it with `default-features = false` and forward a
+# `stats` feature of their own -- otherwise Cargo's feature unification would
+# leave it on for anyone who turned it off one level up (plan §4.1).
+default = ["stats"]
+stats = []

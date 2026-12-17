@@ -22,6 +22,15 @@ isekai-p2p = { workspace = true }
 isekai-privacy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The `path` group: the receive loop reports its moves the same way portal's
+# does (`isekai_stats::PathTally`).
+isekai-stats = { workspace = true }
+
+[features]
+# Usage counters (`docs/usage_stats_plan.md` §4.1), on by default. Forwarded to
+# `isekai-p2p`, whose workspace entry takes it without its defaults.
+default = ["stats"]
+stats = ["isekai-p2p/stats"]
 
 [dev-dependencies]
 serde_json = { workspace = true }

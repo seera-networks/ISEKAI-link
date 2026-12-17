@@ -58,6 +58,11 @@ on:
       # `.github/scripts/check-workflow-paths.py`.
       - 'rust/channel-masque/**'
       - 'rust/privacy/**'
+      # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
+      - 'rust/isekai-stats/**'
+      # Checked against `isekai-stats`' list by its `tests/explainer.rs`, which
+      # the test step below runs.
+      - 'docs/usage-stats.*.md'
       - 'submodules/tonic-h3'
       # **Where those crates' dependency versions actually come from.** Every
       # one of them inherits from `[workspace.dependencies]` -- `privacy`'s
@@ -114,6 +119,11 @@ on:
       # `.github/scripts/check-workflow-paths.py`.
       - 'rust/channel-masque/**'
       - 'rust/privacy/**'
+      # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
+      - 'rust/isekai-stats/**'
+      # Checked against `isekai-stats`' list by its `tests/explainer.rs`, which
+      # the test step below runs.
+      - 'docs/usage-stats.*.md'
       - 'submodules/tonic-h3'
       # **Where those crates' dependency versions actually come from.** Every
       # one of them inherits from `[workspace.dependencies]` -- `privacy`'s
@@ -193,7 +203,30 @@ jobs:
         # `--features isekai-p2p-core/msquic` because the transport tests are behind
         # it, and those are the ones about the QUIC stack this job exists to
         # exercise across platforms.
-        run: cargo test -p camera-core -p isekai-p2p -p isekai-p2p-core -p isekai-sdk --features isekai-p2p-core/msquic
+        #
+        # `isekai-stats` because this is where what it counts is: its own tests
+        # include the one holding `docs/usage-stats.*.md` to its list.
+        run: cargo test -p camera-core -p isekai-p2p -p isekai-p2p-core -p isekai-sdk -p isekai-stats --features isekai-p2p-core/msquic
+
+      - name: The facade without its default features counts nothing
+        # **The promise in `isekai-sdk`'s manifest, checked where it can break.**
+        # An application turns counting off with `default-features = false` on
+        # the facade, and that only holds while every edge below it takes
+        # `isekai-stats` and `isekai-p2p` without their defaults -- one entry
+        # that forgets turns it back on through feature unification, silently
+        # (`docs/usage_stats_plan.md` §4.1). Both directions, so a check that
+        # stopped resolving the feature at all cannot pass by printing nothing.
+        # Then the crate's own tests with counting off: every counter a no-op.
+        #
+        # `shell: bash` because the Windows runner's default is PowerShell,
+        # which reads `off=$(…)` as the name of a command.
+        shell: bash
+        run: |
+          off=$(cargo tree -p isekai-sdk --no-default-features -e features -f '{f}' -i isekai-stats --depth 0)
+          on=$(cargo tree -p isekai-sdk -e features -f '{f}' -i isekai-stats --depth 0)
+          echo "without defaults: '$off'; with them: '$on'"
+          test -z "$off" && test "$on" = stats
+          cargo test -p isekai-stats --no-default-features
 
       - name: Build the examples written against the facade
         # **Nothing else in CI compiled these.** Every cargo invocation in these

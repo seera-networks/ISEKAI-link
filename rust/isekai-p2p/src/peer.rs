@@ -39,6 +39,7 @@ use isekai_p2p_core::key_log::{KeyHistory, KeyLogError};
 use isekai_p2p_core::proxy::PeerConnection;
 
 use crate::peer_store::PeerStore;
+use isekai_stats::labels::{ConnectFailure, Role};
 use time::OffsetDateTime;
 use tokio::time::{sleep, Instant};
 use tokio_util::sync::CancellationToken;
@@ -1138,8 +1139,18 @@ pub async fn dial(
             datagrams,
         },
     )?;
-    let deadline = Instant::now() + CONNECT_DEADLINE;
+    let began = Instant::now();
+    let deadline = began + CONNECT_DEADLINE;
     let mut attempt = 0u32;
+    // **What this counts is the handshake's own ending**: whether it came up,
+    // and if not, which of the three ways it gave up. Shutting down is none of
+    // them and is not counted. The attempt itself was counted when the relay
+    // leg was attached (`InitiatorSession`), which every dial follows.
+    let failed = |reason: ConnectFailure| {
+        isekai_stats::connect()
+            .failed_other
+            .inc((Role::Initiator, reason));
+    };
     loop {
         attempt += 1;
         let conn = Connection::new(&reg)?;
@@ -1199,6 +1210,7 @@ pub async fn dial(
             // Deliberately not naming the attestation: the same slot carries a
             // name mismatch, and pointing an operator at a statement the peer
             // never published sends them to the wrong problem.
+            failed(ConnectFailure::CertificateRefused);
             return Err(PinRefused::Certificate(reason).into());
         }
         match result {
@@ -1206,6 +1218,11 @@ pub async fn dial(
                 if let Some(pin) = &pin {
                     pin.pinned();
                 }
+                let connect = isekai_stats::connect();
+                connect.established.inc(Role::Initiator);
+                connect
+                    .time_to_established_ms
+                    .observe_duration(Role::Initiator, began.elapsed());
                 return Ok(PeerSession::new(conn, config, reg));
             }
             Err(e) => {
@@ -1222,12 +1239,14 @@ pub async fn dial(
                 // like a peer that has not bound its leg and was asked again
                 // 1,766 times before the deadline reported a timeout.
                 if let Some(code) = permanent_verdict(&e) {
+                    failed(ConnectFailure::Handshake);
                     return Err(anyhow::Error::new(e).context(format!(
                         "the transport refused the handshake to {host}:{port} with \
                          {code}, which is its answer on every attempt"
                     )));
                 }
                 if Instant::now() >= deadline {
+                    failed(ConnectFailure::TimedOut);
                     // Say what was seen, not what it might mean. The old wording
                     // asserted the peer had not bound its leg, and a day went
                     // into chasing that assertion while it was wrong; the packet

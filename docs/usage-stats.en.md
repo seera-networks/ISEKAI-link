@@ -1,10 +1,13 @@
 # ISEKAI link usage statistics
 
-> **Draft (2026-12-17). Not in effect.** This feature is not implemented yet, and
-> no application sends statistics. The plan is in `docs/usage_stats_plan.md`
-> (Japanese). The list under "What is counted" will be replaced by one
-> generated from the code when it is implemented. Places marked "(to be
-> decided)", such as how long reports are kept, depend on the server's design.
+> **Draft (2026-12-17). Not in effect.** Sending is not implemented yet, and no
+> application sends statistics. Counting on the device has begun (`--stats`
+> shows what one run counted). The plan is in `docs/usage_stats_plan.md`
+> (Japanese). The names under "What is counted" are checked against the code
+> by a test (`rust/isekai-stats/tests/explainer.rs`). Only `connect` and `path`
+> are counted so far; the other groups join in the next stage. Places marked
+> "(to be decided)", such as how long reports are kept, depend on the server's
+> design.
 
 Version: (to be decided when this is published)
 
@@ -46,20 +49,20 @@ individual connection is sent.
 
 | Value | Meaning |
 | --- | --- |
-| `attempted` | Connections started (by the side connecting and the side accepting, separately) |
-| `established` | Connections that succeeded (likewise) |
-| `failed` | Connections that failed, by kind of failure (refused, no answer, and so on: 8 kinds) |
-| `failed_other` | Connections that failed by timing out, in the cryptographic handshake, or because the peer's key could not be confirmed |
-| `time_to_established_ms` | How long connecting took, counted in fixed buckets (100 ms or less, 250 ms or less, …) |
+| `attempted` | Connections started: by the side connecting when it starts to reach the other, and by the side accepting when it starts to set up its path through the relay |
+| `established` | Connections that came up: for the side connecting, when the cryptographic handshake with the other side completed; for the side accepting, when its path through the relay was set up |
+| `failed` | Connections that failed talking to the server or on the path through the relay, by kind of failure (refused, no answer, and so on: 8 kinds) |
+| `failed_other` | Handshakes with the other side that failed by timing out, by being refused at the transport, or by a certificate this side refused |
+| `time_to_established_ms` | How long coming up took (the handshake for the side connecting, setting up the relay path for the side accepting), counted in fixed buckets (100 ms or less, 250 ms or less, …) |
 
 ### Paths (`path`)
 
 | Value | Meaning |
 | --- | --- |
-| `became_direct` | Connections that moved onto a direct path, not through a relay (IPv4 and IPv6 separately) |
-| `time_to_direct_ms` | How long that took, counted in fixed buckets |
-| `fell_back_to_relay` | Times a direct path was given up for the relay (portal only) |
-| `switched` | Times one direct path was replaced by another (portal only) |
+| `became_direct` | Connections that moved onto a direct path, not through a relay (IPv4 and IPv6 separately). Each connection is counted once, the first time |
+| `time_to_direct_ms` | How long after connecting that took, counted in fixed buckets |
+| `fell_back_to_relay` | Times a direct path was given up for the relay |
+| `switched` | Times one direct path was replaced by another |
 | `relay_only` | Connections that ended without a direct path |
 
 ### Relays (`relay`)

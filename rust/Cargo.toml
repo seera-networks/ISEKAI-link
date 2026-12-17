@@ -1,5 +1,5 @@
 [workspace]
-members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "isekai-sdk", "privacy", "utils", "webrtc-app",
+members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "isekai-sdk", "isekai-stats", "privacy", "utils", "webrtc-app",
     "portal-core", "portal-server", "portal-client",
     # Applications written against `isekai-sdk` alone -- see its own manifest.
     "examples",
@@ -51,9 +51,19 @@ channel-masque = { version = "0.11.0", path = "channel-masque" }
 camera-core = { version = "0.11.0", path = "camera-core" }
 camera-ui = { version = "0.11.0", path = "camera-ui" }
 isekai-link-utils = { version = "0.11.0", path = "utils" }
-isekai-p2p = { version = "0.11.0", path = "isekai-p2p" }
+# **`default-features = false`, for the `stats` feature alone** (it is the
+# only default this crate has). `isekai-sdk` forwards its own `stats` to it, and
+# with the default on here a consumer turning the facade's off would find it on
+# anyway -- Cargo ignores a member's `default-features = false` when the
+# workspace entry leaves defaults on. Members that count turn it on through
+# `portal-core`, `camera-core` or a `stats` feature of their own.
+isekai-p2p = { version = "0.11.0", path = "isekai-p2p", default-features = false }
 isekai-p2p-core = { version = "0.11.0", path = "isekai-p2p-core" }
 isekai-privacy = { version = "0.11.0", path = "privacy" }
+# **`default-features = false` for the same reason as `isekai-p2p`:** every
+# crate that counts forwards a `stats` feature of its own to this one
+# (`docs/usage_stats_plan.md` §4.1).
+isekai-stats = { version = "0.11.0", path = "isekai-stats", default-features = false }
 portal-core = { version = "0.11.0", path = "portal-core" }
 
 anyhow = "1"

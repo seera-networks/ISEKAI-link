@@ -62,6 +62,8 @@ on:
       # cross-compile, which is where a dependency that will not build for the
       # NDK shows up and nowhere else.
       - 'rust/privacy/**'
+      # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
+      - 'rust/isekai-stats/**'
       - 'submodules/msquic-async-rs'
       # **The composite action these steps call.** `submodules` decides what a
       # job fetches, and it was not watched, so a change to it would have run
@@ -112,6 +114,8 @@ on:
       # cross-compile, which is where a dependency that will not build for the
       # NDK shows up and nowhere else.
       - 'rust/privacy/**'
+      # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
+      - 'rust/isekai-stats/**'
       - 'submodules/msquic-async-rs'
       # **The composite action these steps call.** `submodules` decides what a
       # job fetches, and it was not watched, so a change to it would have run
