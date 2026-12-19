@@ -9,6 +9,11 @@ import SwiftUI
 /// gets wrong.
 struct ContentView: View {
     @StateObject private var model = ViewerModel()
+    /// The usage statistics' question and section (S6c).
+    @StateObject private var usage = UsageStatsStore()
+    /// Whether the privacy policy is agreed to: the usage statistics start
+    /// only then.
+    @EnvironmentObject private var consent: PrivacyConsentStore
     @Environment(\.scenePhase) private var scenePhase
     @State private var signInError: String?
     @State private var pairingCode = ""
@@ -25,13 +30,26 @@ struct ContentView: View {
                 serverSection
                 authSection
                 KeyHistorySection(model: model)
+                UsageStatsSection(store: usage)
                 manualTokenSection
                 developmentSection
                 logSection
             }
             .navigationTitle("ISEKAI Viewer")
+            // Swiping it away records nothing; it comes back at the next start.
+            .sheet(isPresented: $usage.asking) {
+                UsageStatsQuestion(store: usage)
+            }
         }
         .task { model.prepare() }
+        // **Not before the privacy policy is agreed to** -- the consent cover
+        // is up over this view, and `.task` runs whether or not it is. Runs
+        // again when the cover closes, and when the Proxy URL changes, which
+        // only moves where reports go.
+        .task(id: UsageStart(agreed: !consent.needsAgreement, proxyURL: model.settings.proxyURL.trimmed)) {
+            guard !consent.needsAgreement else { return }
+            await usage.start(proxyURL: model.settings.proxyURL)
+        }
         // A connection does not survive the app being suspended, and the app is
         // not told so on the way back — `willEnterForeground` is where it works
         // that out for itself. `.inactive` is deliberately not treated as
@@ -39,7 +57,11 @@ struct ContentView: View {
         // app switcher, and so does the connection.
         .onChange(of: scenePhase) { phase in
             switch phase {
-            case .background: model.didEnterBackground()
+            case .background:
+                model.didEnterBackground()
+                // What was counted since the last time goes to the files: a
+                // suspended app can be ended without being told.
+                UsageStatsStore.flush()
             case .active: model.willEnterForeground()
             default: break
             }
@@ -324,6 +346,12 @@ struct ContentView: View {
             }
         }
     }
+}
+
+/// What starts the usage statistics again: the agreement, and where reports go.
+private struct UsageStart: Hashable {
+    let agreed: Bool
+    let proxyURL: String
 }
 
 /// A monospaced, selectable value with a copy button — for the ids that have to
