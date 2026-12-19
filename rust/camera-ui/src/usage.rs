@@ -17,7 +17,7 @@ use camera_core::privacy::{self, Language};
 use isekai_p2p_core::transport::MasqueH3Transport;
 use isekai_stats_report::local::Totals;
 use isekai_stats_report::session::WAIT_AT_EXIT;
-use isekai_stats_report::{Choice, Preview, Session};
+use isekai_stats_report::{Choice, Session};
 
 /// How often the section reads the files again: another run of the same app
 /// may change them, and reading them every frame is for nothing.
@@ -419,18 +419,10 @@ impl UsagePanel {
 
 /// What [`Session::preview`] found, as text for the preview's window.
 fn preview_text(session: &Session) -> String {
-    let pretty = |report| serde_json::to_string_pretty(report).unwrap_or_else(|e| e.to_string());
-    match session.preview() {
-        Ok(Preview::Waiting(reports)) => {
-            reports.iter().map(pretty).collect::<Vec<_>>().join("\n\n")
-        }
-        Ok(Preview::Example(report)) => format!(
-            "# Nothing waits to be sent. An example: what this run counted so far,\n\
-             # as it would be sent for today.\n{}",
-            pretty(&report)
-        ),
-        Err(e) => format!("{e:#}"),
-    }
+    session
+        .preview()
+        .and_then(|preview| isekai_stats_report::embedded::preview_text(&preview))
+        .unwrap_or_else(|e| format!("{e:#}"))
 }
 
 #[cfg(test)]

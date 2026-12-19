@@ -64,6 +64,8 @@ on:
       - 'rust/privacy/**'
       # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
       - 'rust/isekai-stats/**'
+      # The usage statistics' files and sending, which both FFIs carry (S6b).
+      - 'rust/isekai-stats-report/**'
       - 'submodules/msquic-async-rs'
       # **The composite action these steps call.** `submodules` decides what a
       # job fetches, and it was not watched, so a change to it would have run
@@ -116,6 +118,8 @@ on:
       - 'rust/privacy/**'
       # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
       - 'rust/isekai-stats/**'
+      # The usage statistics' files and sending, which both FFIs carry (S6b).
+      - 'rust/isekai-stats-report/**'
       - 'submodules/msquic-async-rs'
       # **The composite action these steps call.** `submodules` decides what a
       # job fetches, and it was not watched, so a change to it would have run

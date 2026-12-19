@@ -38,6 +38,8 @@ on:
       - 'rust/privacy/**'
       # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
       - 'rust/isekai-stats/**'
+      # The usage statistics' files and sending, which both FFIs carry (S6b).
+      - 'rust/isekai-stats-report/**'
       - 'rust/Cargo.lock'
       - 'submodules/tonic-h3'
       - 'rust/Cargo.toml'
@@ -76,6 +78,8 @@ on:
       - 'rust/privacy/**'
       # The usage counters, under `isekai-p2p` (`docs/usage_stats_plan.md`).
       - 'rust/isekai-stats/**'
+      # The usage statistics' files and sending, which both FFIs carry (S6b).
+      - 'rust/isekai-stats-report/**'
       - 'rust/Cargo.lock'
       - 'submodules/tonic-h3'
       - 'rust/Cargo.toml'

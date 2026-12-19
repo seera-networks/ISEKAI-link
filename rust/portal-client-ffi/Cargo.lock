@@ -1554,6 +1554,22 @@ name = "isekai-stats"
 version = "0.11.0"
 
 [[package]]
+name = "isekai-stats-report"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "isekai-p2p-core",
+ "isekai-privacy",
+ "isekai-stats",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1991,8 +2007,10 @@ name = "portal-client-ffi"
 version = "0.11.0"
 dependencies = [
  "anyhow",
+ "isekai-p2p-core",
  "isekai-privacy",
  "isekai-sdk",
+ "isekai-stats-report",
  "msquic-async",
  "portal-core",
  "thiserror 2.0.21",

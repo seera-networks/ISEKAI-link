@@ -45,6 +45,12 @@ portal-core = { path = "../portal-core" }
 # The privacy policy the app asks agreement to before anything else, shared
 # with the camera apps and the CLIs so they all show the same text.
 isekai-privacy = { path = "../privacy" }
+# The usage statistics (S6b): the files, the question's answer and the sending
+# are `isekai-stats-report`'s (`embedded`); each round of sending makes its own
+# `MasqueH3Transport`, which is `isekai-p2p-core`'s (with msquic, as the SDK
+# already builds it).
+isekai-stats-report = { path = "../isekai-stats-report" }
+isekai-p2p-core = { path = "../isekai-p2p-core", features = ["msquic"] }
 # Wiping the key-history password once it has been used.
 zeroize = "1"
 uniffi = { version = "0.28", features = ["cli"] }
