@@ -34,6 +34,10 @@ pub struct Embedded {
     runtime: OnceLock<tokio::runtime::Runtime>,
     /// Where reports go, as the app said last.
     proxy_url: Arc<Mutex<String>>,
+    /// Held while a start makes the run, so two starts at once -- an app's
+    /// screen restarting its effect while the last call still runs -- make
+    /// one run, not two that each add the same counts.
+    starting: Mutex<()>,
 }
 
 /// What the settings show, read from the files.
@@ -65,6 +69,7 @@ impl Embedded {
             session: OnceLock::new(),
             runtime: OnceLock::new(),
             proxy_url: Arc::new(Mutex::new(String::new())),
+            starting: Mutex::new(()),
         }
     }
 
@@ -98,7 +103,12 @@ impl Embedded {
         T: ControlPlaneTransport + Send + Sync + 'static,
         F: Fn(&str) -> anyhow::Result<T> + Send + Sync + 'static,
     {
-        proxy_url.clone_into(&mut self.proxy_url.lock().unwrap_or_else(|e| e.into_inner()));
+        // Trimmed, as the apps trim it for their own connections: a stray
+        // space from a pasted field would otherwise fail every round, quietly.
+        proxy_url
+            .trim()
+            .clone_into(&mut self.proxy_url.lock().unwrap_or_else(|e| e.into_inner()));
+        let _one_at_a_time = self.starting.lock().unwrap_or_else(|e| e.into_inner());
         if self.session.get().is_some() {
             return Ok(());
         }
@@ -111,7 +121,7 @@ impl Embedded {
                     .enable_all()
                     .build()
                     .context("failed to start the usage statistics' runtime")?;
-                // Another thread may have got there first; either is fine.
+                // Under `starting`, so nothing else sets it.
                 let _ = self.runtime.set(made);
                 self.runtime.get().expect("set above")
             }
@@ -248,6 +258,37 @@ mod tests {
         assert!(usage.status().is_err());
         assert!(usage.answer(true, Language::English).is_err());
         usage.flush();
+    }
+
+    /// **Starts at once make one run**, and the URL is kept trimmed.
+    #[test]
+    fn starts_at_once_make_one_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = Embedded::new("camera-client", "0.11.0");
+        let made = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    usage
+                        .start_with(
+                            || {
+                                made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(20));
+                                Session::with(
+                                    Some(Local::at(dir.path(), "camera-client")),
+                                    "camera-client",
+                                    "0.11.0",
+                                )
+                            },
+                            " https://127.0.0.1:9 ",
+                            |_| Ok::<_, anyhow::Error>(Never),
+                        )
+                        .unwrap();
+                });
+            }
+        });
+        assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(*usage.proxy_url.lock().unwrap(), "https://127.0.0.1:9");
     }
 
     /// **The whole round, from a phone's point of view**: asked once,

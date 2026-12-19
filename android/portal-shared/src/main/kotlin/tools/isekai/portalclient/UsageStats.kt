@@ -52,6 +52,17 @@ import uniffi.portal_client_ffi.usageStatus
  */
 
 /**
+ * What the start and the section share, for the life of the process: the
+ * section reads nothing before the start has made the run (`started`), and
+ * reads again whenever an answer was recorded anywhere (`changes`) -- the
+ * start's question included, so the switch below it follows.
+ */
+private object UsageStatsShared {
+    var started by mutableStateOf(false)
+    var changes by mutableStateOf(0)
+}
+
+/**
  * Starts the usage statistics -- **only past the privacy policy**, which is
  * where this is placed -- and asks the question once if it is due.
  */
@@ -64,7 +75,8 @@ fun UsageStatsStart(proxyUrl: String) {
     LaunchedEffect(proxyUrl) {
         val due = withContext(Dispatchers.IO) {
             try {
-                usageStart(proxyUrl)
+                usageStart(proxyUrl.trim())
+                UsageStatsShared.started = true
                 !checked && usageNeedsAsking()
             } catch (e: Exception) {
                 android.util.Log.w("PortalFFI", "usage statistics: ${e.message}")
@@ -101,7 +113,12 @@ fun UsageStatsQuestion(onDone: () -> Unit) {
                     e.message ?: e.toString()
                 }
             }
-            if (failed == null) onDone() else error = failed
+            if (failed == null) {
+                UsageStatsShared.changes++
+                onDone()
+            } else {
+                error = failed
+            }
         }
     }
 
@@ -190,10 +207,14 @@ fun UsageStatsSection() {
     var error by remember { mutableStateOf<String?>(null) }
     var asking by remember { mutableStateOf(false) }
     var preview by remember { mutableStateOf<String?>(null) }
-    var reads by remember { mutableStateOf(0) }
     val scope = rememberCoroutineScope()
+    val started = UsageStatsShared.started
+    val changes = UsageStatsShared.changes
 
-    LaunchedEffect(reads) {
+    LaunchedEffect(started, changes) {
+        // Before the start has made the run there is nothing to read; this
+        // runs again once it has.
+        if (!started) return@LaunchedEffect
         withContext(Dispatchers.IO) {
             try {
                 status = usageStatus()
@@ -212,7 +233,7 @@ fun UsageStatsSection() {
                     error = e.message ?: e.toString()
                 }
             }
-            reads++
+            UsageStatsShared.changes++
         }
     }
 
@@ -267,7 +288,7 @@ fun UsageStatsSection() {
     }
 
     if (asking) {
-        UsageStatsQuestion(onDone = { asking = false; reads++ })
+        UsageStatsQuestion(onDone = { asking = false })
     }
     preview?.let { text -> UsageStatsPreview(text, onClose = { preview = null }) }
 }
