@@ -25,47 +25,63 @@ final class UsageStatsStore: ObservableObject {
     @Published private(set) var error: String?
     /// The question is up -- from the start, or from the section's switch.
     @Published var asking = false
+    /// Moves at each re-read, so a preview on screen, which was what would
+    /// have been sent then, is put away rather than left out of date.
+    @Published private(set) var revision = 0
 
     let explainer = usageExplainer()
 
     /// Asked about once per run: a later change of the Proxy URL only moves
     /// where reports go.
     private var checked = false
+    /// The Proxy URL the next `usage_start` is to take, while one is running.
+    private var wanted: String?
+    private var starting = false
 
     /// Starts the usage statistics, and asks the question if it is due.
-    /// **Only once the privacy policy is agreed to**; the caller sees to that.
+    /// **Only once the privacy policy is agreed to, and its cover has
+    /// closed**; the caller sees to that.
+    ///
+    /// **One `usage_start` at a time, and the last URL asked for wins.** It
+    /// is called at each edit of the Proxy URL, and a cancelled `.task` does
+    /// not stop the call it was waiting on: run side by side, an earlier,
+    /// half-typed URL could finish last and stay where reports go.
     func start(proxyURL: String) async {
-        let url = proxyURL.trimmed
-        // Settled before the wait, so two starts in flight (the Proxy URL
-        // edited while the first runs) cannot both ask.
-        let check = !checked
-        checked = true
-        let due: Bool
-        do {
-            due = try await Task.detached(priority: .utility) {
-                try usageStart(proxyUrl: url)
-                return check && usageNeedsAsking()
-            }.value
-        } catch {
-            self.error = error.shownMessage
-            return
-        }
-        started = true
-        await refresh()
-        if due {
-            // Straight after the consent cover closes, a sheet asked for in
-            // the same moment can be dropped while the cover is still going.
-            try? await Task.sleep(nanoseconds: 600_000_000)
-            asking = true
+        wanted = proxyURL.trimmed
+        guard !starting else { return }
+        starting = true
+        defer { starting = false }
+        while let url = wanted {
+            wanted = nil
+            let check = !checked
+            let due: Bool
+            do {
+                due = try await Task.detached(priority: .utility) {
+                    try usageStart(proxyUrl: url)
+                    return check && usageNeedsAsking()
+                }.value
+            } catch {
+                self.error = error.shownMessage
+                continue
+            }
+            checked = true
+            started = true
+            // What an earlier, failed start said no longer holds.
+            error = nil
+            await refresh()
+            if due {
+                asking = true
+            }
         }
     }
 
-    /// Reads the status from the files again.
+    /// Reads the status from the files again. Leaves `error` alone when it
+    /// works: what an action said must stay on screen after the re-read.
     func refresh() async {
         guard started else { return }
         do {
             status = try await Task.detached(priority: .utility) { try usageStatus() }.value
-            error = nil
+            revision += 1
         } catch {
             self.error = error.shownMessage
         }
@@ -75,6 +91,7 @@ final class UsageStatsStore: ObservableObject {
     /// only from the question, which shows the explainer.
     func answer(share: Bool, japanese: Bool) async {
         let language = japanese ? "ja" : "en"
+        error = nil
         do {
             try await Task.detached(priority: .userInitiated) {
                 try usageAnswer(share: share, language: language)
@@ -88,6 +105,7 @@ final class UsageStatsStore: ObservableObject {
 
     /// Forgets the totals on this device; the choice and the unsent days stay.
     func resetTotals() async {
+        error = nil
         do {
             try await Task.detached(priority: .userInitiated) { try usageResetTotals() }.value
         } catch {
@@ -244,6 +262,7 @@ private struct UsageStatsPreview: View {
                     .textSelection(.enabled)
             }
         }
+        .onChange(of: store.revision) { _ in shown = nil }
     }
 }
 

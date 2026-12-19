@@ -26,7 +26,8 @@ struct IsekaiCameraClientApp: App {
                     isPresented: Binding(
                         get: { consent.needsAgreement },
                         set: { _ in }
-                    )
+                    ),
+                    onDismiss: { consent.coverClosed() }
                 ) {
                     PrivacyConsentView(store: consent)
                 }

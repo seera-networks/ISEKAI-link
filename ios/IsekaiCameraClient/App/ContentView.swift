@@ -44,10 +44,11 @@ struct ContentView: View {
         .task { model.prepare() }
         // **Not before the privacy policy is agreed to** -- the consent cover
         // is up over this view, and `.task` runs whether or not it is. Runs
-        // again when the cover closes, and when the Proxy URL changes, which
-        // only moves where reports go.
-        .task(id: UsageStart(agreed: !consent.needsAgreement, proxyURL: model.settings.proxyURL.trimmed)) {
-            guard !consent.needsAgreement else { return }
+        // again once the cover has closed (so the question's sheet is not
+        // asked for while it is still going), and when the Proxy URL
+        // changes, which only moves where reports go.
+        .task(id: UsageStart(agreed: consent.isPast, proxyURL: model.settings.proxyURL.trimmed)) {
+            guard consent.isPast else { return }
             await usage.start(proxyURL: model.settings.proxyURL)
         }
         // A connection does not survive the app being suspended, and the app is
