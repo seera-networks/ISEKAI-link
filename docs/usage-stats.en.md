@@ -99,7 +99,7 @@ None of the following is sent, in any form.
 If, say, only one device runs a given version on an unusual OS and architecture,
 the reports with that combination can be guessed to come from the same device
 every day. To make that harder, we keep received reports only briefly and leave
-combinations with few reports out of what we view (§6).
+combinations with few reports out when the totals are made (§6).
 
 ## 5. Choosing, and seeing your own totals
 
@@ -126,10 +126,13 @@ combinations with few reports out of what we view (§6).
   and is sent on a connection separate from all other traffic.
 - The server uses the IP address a report came from only to limit how many
   reports it takes in a short time, and neither stores nor logs it.
-- Received reports are deleted 90 days after the day they cover; totals by
-  date, application, version and OS are kept for 3 years from that day.
-- The totals are viewed only within our company, and are never used to decide
-  how the service behaves (such as which relay to use).
+- Received reports are deleted 90 days after the day they cover.
+- Totals by date, application, version and OS are made with combinations of
+  few reports left out, and are kept without a set period. Since they cannot
+  be traced to any person or device, we may publish them as figures on how
+  ISEKAI link is used.
+- The totals are never used to decide how the service behaves (such as which
+  relay to use).
 
 ## 7. Contact
 

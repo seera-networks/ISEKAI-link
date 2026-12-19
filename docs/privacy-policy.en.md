@@ -140,7 +140,10 @@ connections is sent.
 - **However, where the combination of version, OS and CPU is rare, one day's
   report may be guessed to come from the same device as another's.** We make
   that harder by keeping received reports for a short time (section 7) and by
-  not showing combinations with few reports when the totals are viewed.
+  leaving combinations with few reports out when the totals are made.
+- The totals are statistics with combinations of few reports left out, in a
+  form that identifies no person or device. We may publish them as figures on
+  how ISEKAI link is used.
 - Unattended jobs (agent runs, registration from CI) send nothing and keep no
   counts on the device, whatever was chosen.
 - When you stop sharing, the values not yet sent are deleted from the device.
@@ -155,6 +158,8 @@ connections is sent.
 3. To investigate faults and improve quality, including by analysing the
    usage statistics in section 3.7.
 4. To meet legal obligations.
+5. To publish totals of the usage statistics, in a form that identifies no
+   person or device (section 3.7).
 
 ## 5. Video, and what you forward
 
@@ -246,7 +251,7 @@ transferred to any third party in a foreign country.**
 | Video, and what a portal forwards | not retained — relayed only |
 | Records of which unattended job registered which device | 3 years from collection |
 | Usage statistics reports (section 3.7) | 90 days from the day they cover |
-| Usage statistics totals (by date, application, version, OS and so on) | 3 years from the day they cover |
+| Usage statistics totals (with combinations of few reports left out, identifying no person or device; section 3.7) | kept without a set period |
 
 ## 8. What stays on your device
 
