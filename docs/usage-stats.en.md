@@ -1,15 +1,9 @@
 # ISEKAI link usage statistics
 
-> **Draft (2026-12-17). Not in effect.** Sending is not implemented yet, and no
-> application sends statistics. Counting on the device has begun (`--stats`
-> shows what one run counted). The plan is in `docs/usage_stats_plan.md`
-> (Japanese). The names under "What is counted" are checked against the code
-> by a test (`rust/isekai-stats/tests/explainer.rs`). Every group below is
-> counted. Places marked
-> "(to be decided)", such as how long reports are kept, depend on the server's
-> design.
+Version: 2026-12-19
 
-Version: (to be decided when this is published)
+This document explains in detail the "usage statistics" of section 3.7 of the
+privacy policy. The applications show it before you choose to share.
 
 ## 1. What this is
 
@@ -130,9 +124,10 @@ combinations with few reports out of what we view (§6).
   analytics service.
 - A report carries neither your account's token nor your device's signature,
   and is sent on a connection separate from all other traffic.
-- The server does not store the IP address a report came from.
-- Received reports are deleted after (to be decided); totals by date,
-  application, version and OS are kept for (to be decided).
+- The server uses the IP address a report came from only to limit how many
+  reports it takes in a short time, and neither stores nor logs it.
+- Received reports are deleted 90 days after the day they cover; totals by
+  date, application, version and OS are kept for 3 years from that day.
 - The totals are viewed only within our company, and are never used to decide
   how the service behaves (such as which relay to use).
 
