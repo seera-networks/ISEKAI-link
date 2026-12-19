@@ -25,7 +25,12 @@ camera-core = { workspace = true }
 # Only for the `Registration` type in the session struct; it is opened through
 # `camera_core::new_registration`.
 msquic-async = { workspace = true }
-isekai-p2p-core = { workspace = true }
+# With msquic, as `camera-core` already builds it: the usage statistics make
+# a `MasqueH3Transport` of their own for each round of sending (S6b).
+isekai-p2p-core = { workspace = true, features = ["msquic"] }
+# The usage statistics: the files, the answer and the sending.
+isekai-stats-report = { workspace = true }
+isekai-privacy = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

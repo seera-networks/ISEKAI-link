@@ -11,6 +11,7 @@
 
 pub mod cli;
 pub mod counts;
+pub mod embedded;
 pub mod local;
 pub mod send;
 mod serve;

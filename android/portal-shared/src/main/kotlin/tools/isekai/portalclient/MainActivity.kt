@@ -81,6 +81,7 @@ import uniffi.portal_client_ffi.forgetEndpoint
 import uniffi.portal_client_ffi.issueKeyHistory
 import uniffi.portal_client_ffi.keyHistory
 import uniffi.portal_client_ffi.sendKeyHistoryAgain
+import uniffi.portal_client_ffi.usageFlush
 import uniffi.portal_client_ffi.openEndpoint
 import uniffi.portal_client_ffi.pairWithCode
 import java.io.File
@@ -345,6 +346,10 @@ class MainActivity : ComponentActivity() {
                                     keyFile = File(filesDir, "endpoint_key.pem"),
                                     pairedFile = File(filesDir, "paired_endpoint"),
                                 )
+                                // Past the policy, and not before: starts
+                                // keeping usage counts, and asks once
+                                // whether to share them (S6b).
+                                UsageStatsStart(PROXY_URL)
                             }
                         }
                     }
@@ -372,6 +377,17 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         Auth0CallbackBroker.cancelPending()
+    }
+
+    /**
+     * Keeps what was counted so far: from the background the process may be
+     * killed without notice, and the usage counts in memory with it. Off the
+     * main thread, since it writes files under a lock. A no-op before the
+     * usage statistics have started.
+     */
+    override fun onStop() {
+        super.onStop()
+        Thread { usageFlush() }.start()
     }
 
     /**
@@ -1371,6 +1387,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 }
 
                 KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
+
+                UsageStatsSection()
             }
         }
         return
@@ -1391,6 +1409,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // and an Activity recreated meanwhile has to bring the dialog -- and the
     // launcher inside it that takes the picker's answer -- back.
     var keyHistoryDialog by rememberSaveable { mutableStateOf(false) }
+    var usageDialog by remember { mutableStateOf(false) }
 
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
@@ -1482,6 +1501,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     DropdownMenuItem(
                         text = { Text("Key history") },
                         onClick = { menuOpen = false; keyHistoryDialog = true },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Usage statistics") },
+                        onClick = { menuOpen = false; usageDialog = true },
                     )
                 }
             }
@@ -1723,6 +1746,19 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 }
             },
             confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
+        )
+    }
+
+    // The same section as Companion's, in a dialog for the same reason.
+    if (usageDialog) {
+        AlertDialog(
+            onDismissRequest = { usageDialog = false },
+            text = {
+                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                    UsageStatsSection()
+                }
+            },
+            confirmButton = { TextButton(onClick = { usageDialog = false }) { Text("Close") } },
         )
     }
 }

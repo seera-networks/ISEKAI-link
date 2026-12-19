@@ -11,6 +11,9 @@
 //! side; this crate is deliberately headless. See
 //! `docs/ios_camera_client_plan.md`.
 
+mod usage;
+pub use usage::*;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -59,6 +62,10 @@ pub enum ClientError {
     /// message is written for the person.
     #[error("{0}")]
     KeyHistory(String),
+    /// The usage statistics' files could not be read or written, or they
+    /// have not started (`usage_start`).
+    #[error("usage statistics: {0}")]
+    UsageStats(String),
 }
 
 /// Lifecycle of the viewer connection, reported to the Swift `FrameSink`.

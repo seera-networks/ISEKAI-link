@@ -50,6 +50,7 @@ import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
+import uniffi.isekai_client_ffi.usageFlush
 import uniffi.isekai_client_ffi.PathInfo
 
 class MainActivity : ComponentActivity() {
@@ -98,6 +99,17 @@ class MainActivity : ComponentActivity() {
     }
 
     /**
+     * Keeps what was counted so far: from the background the process may be
+     * killed without notice, and the usage counts in memory with it. Off the
+     * main thread, since it writes files under a lock. A no-op before the
+     * usage statistics have started.
+     */
+    override fun onStop() {
+        super.onStop()
+        Thread { usageFlush() }.start()
+    }
+
+    /**
      * The Auth0 redirect lands here as a `VIEW` intent (see the intent-filter
      * in AndroidManifest.xml) because `singleTop` keeps this Activity from
      * being recreated -- Android delivers it to the already-running instance
@@ -137,6 +149,9 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
     }
     var showScanner by remember { mutableStateOf(false) }
     var pairingCodeInput by remember { mutableStateOf("") }
+    // Past the policy, as the screen is: starts keeping usage counts, and
+    // asks once whether to share them (S6b).
+    UsageStatsStart(settings.proxyUrl)
 
     val cameraPermission =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -259,6 +274,8 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
         }
 
         KeyHistorySection(model)
+
+        UsageStatsSection()
 
         // --- Account (Auth0) ---------------------------------------------
         Text("Account", style = MaterialTheme.typography.titleMedium)

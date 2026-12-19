@@ -16,6 +16,9 @@
 //! expose an async Rust session as a synchronous UniFFI call that returns fast
 //! and keeps working in the background.
 
+mod usage;
+pub use usage::*;
+
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -72,6 +75,10 @@ pub enum PortalError {
     /// message is written for the person.
     #[error("{0}")]
     KeyHistory(String),
+    /// The usage statistics' files could not be read or written, or they
+    /// have not started (`usage_start`).
+    #[error("usage statistics: {0}")]
+    UsageStats(String),
 }
 
 /// Mirrors isekai-client-ffi's `ClientConfig`, with `service` in place of
