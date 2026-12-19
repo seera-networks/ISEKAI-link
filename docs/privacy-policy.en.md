@@ -266,12 +266,14 @@ The following is stored on your device and not sent to us:
 - your agreement to this policy, and which version of it you agreed to
 - for usage statistics (section 3.7): each application's running totals, and
   whether you chose to share them, with the version of the explainer shown
-  when you did. The totals are counted whether or not you share them. If you
-  share them, the daily values not yet sent are stored too, and those are sent
-  as section 3.7 describes
+  when you did. The totals are counted whether or not you share them
 - for portal: the list of services a portal-server offers and the addresses
   behind them, the policy a gateway is willing to apply, and any key or ticket
   you were given to let a job in
+
+In addition, if you choose to share usage statistics, the daily values not yet
+sent are stored on the device. Unlike everything listed above, those are sent
+to us, as section 3.7 describes.
 
 Signing out of an application deletes the Auth0 tokens from that device.
 
