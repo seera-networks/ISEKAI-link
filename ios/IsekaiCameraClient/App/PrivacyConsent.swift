@@ -25,8 +25,9 @@ final class PrivacyConsentStore: ObservableObject {
     init(policy: PrivacyPolicy = privacyPolicy()) {
         self.policy = policy
         let agreed = UserDefaults.standard.string(forKey: Self.versionKey)
-        needsAgreement = agreed != policy.version
-        isPast = !needsAgreement
+        let needs = agreed != policy.version
+        needsAgreement = needs
+        isPast = !needs
     }
 
     /// The cover's `onDismiss`. It closes only on `agree()`, so this is past
