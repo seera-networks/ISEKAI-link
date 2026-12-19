@@ -17,3 +17,13 @@ tracing = { workspace = true }
 # window, and the passwords it takes are wiped when dropped.
 tokio = { workspace = true }
 zeroize = { workspace = true }
+# The usage statistics' question and section (`usage`): the files and the
+# sending are `isekai-stats-report`'s, and each round of sending makes its own
+# `MasqueH3Transport`. The preview shows reports as JSON.
+isekai-stats-report = { workspace = true }
+isekai-p2p-core = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

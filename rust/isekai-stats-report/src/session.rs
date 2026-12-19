@@ -24,8 +24,8 @@ use isekai_p2p_core::proxy::ControlPlaneTransport;
 use time::OffsetDateTime;
 
 use crate::counts::Counts;
-use crate::local::{Choice, Local};
-use crate::send::{Round, Sender, send_due};
+use crate::local::{Choice, Day, Local};
+use crate::send::{Report, Round, Sender, send_due};
 
 /// How often a running application adds what it counted to the files.
 pub const FLUSH_EVERY: Duration = Duration::from_secs(600);
@@ -58,7 +58,8 @@ impl Session {
             // share and finds nothing sent from these runs should know why.
             if Local::here(app).is_ok_and(|l| l.shares_on_record()) {
                 eprintln!(
-                    "{app}: usage statistics are not shared from an unattended run,                      whatever --share-stats says"
+                    "{app}: usage statistics are not shared from an unattended run, \
+                     whatever --share-stats says"
                 );
             }
             None
@@ -100,6 +101,35 @@ impl Session {
     /// Whether this run keeps totals on the device.
     pub fn keeps(&self) -> bool {
         self.local.is_some()
+    }
+
+    /// This application's files; `None` when the run keeps nothing.
+    pub fn local(&self) -> Option<&Local> {
+        self.local.as_ref()
+    }
+
+    /// What would be sent, for a person to read before choosing (§4.5).
+    pub fn preview(&self) -> anyhow::Result<Preview> {
+        let waiting = match &self.local {
+            Some(local) => local.pending()?,
+            None => Default::default(),
+        };
+        if !waiting.days.is_empty() {
+            return Ok(Preview::Waiting(
+                waiting
+                    .days
+                    .iter()
+                    .map(|(period, day)| self.sender.report(period, day))
+                    .collect(),
+            ));
+        }
+        Ok(Preview::Example(self.sender.report(
+            &crate::local::day(OffsetDateTime::now_utc().date()),
+            &Day {
+                report_id: "0".repeat(32),
+                groups: Counts::of(&isekai_stats::snapshot()),
+            },
+        )))
     }
 
     /// Adds what was counted since the last time to the files.
@@ -198,6 +228,18 @@ impl Session {
     }
 }
 
+/// What [`Session::preview`] found.
+#[derive(Debug)]
+pub enum Preview {
+    /// The reports of the days not sent yet, oldest first, exactly as they
+    /// would go out. The last may be today's, still being counted.
+    Waiting(Vec<Report>),
+    /// Nothing waits, so an example: what this process counted so far, as
+    /// it would be sent for today. Its `report_id` is all zeros; a real one
+    /// is made at random with the day.
+    Example(Report),
+}
+
 /// A random wait that ends before the day `now` is in does.
 fn random_within_rest_of_day(now: OffsetDateTime) -> time::Duration {
     let midnight = (now.date() + time::Duration::DAY).midnight().assume_utc();
@@ -233,6 +275,36 @@ mod tests {
         assert!(!session.shares());
         // Nothing to write to, and nothing written.
         session.flush();
+    }
+
+    /// **What a person is shown is what would be sent**: the waiting days'
+    /// reports when there are some, an example of this run's otherwise.
+    #[test]
+    fn the_preview_is_the_reports_or_an_example() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::at(dir.path(), "camera-client");
+        let session = Session::with(Some(local.clone()), "camera-client", "0.11.0");
+        match session.preview().unwrap() {
+            Preview::Example(report) => {
+                assert_eq!(report.report_id, "0".repeat(32));
+                assert_eq!(report.app, "camera-client");
+            }
+            other => panic!("{other:?}"),
+        }
+        local.share(isekai_privacy::Language::English).unwrap();
+        let some: Counts =
+            serde_json::from_value(serde_json::json!({ "path": { "switched": 1 } })).unwrap();
+        local
+            .record(&some, OffsetDateTime::now_utc().date())
+            .unwrap();
+        match session.preview().unwrap() {
+            Preview::Waiting(reports) => {
+                assert_eq!(reports.len(), 1);
+                assert_eq!(reports[0].groups, some);
+                assert_ne!(reports[0].report_id, "0".repeat(32));
+            }
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -3,6 +3,8 @@
 mod fonts;
 /// This Endpoint's own key history, as both apps show it.
 pub mod key_log;
+/// The usage statistics: the question at the first start, and the settings.
+pub mod usage;
 
 pub use fonts::install_japanese;
 

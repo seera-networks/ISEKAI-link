@@ -403,7 +403,7 @@ S0 の時点で未決だった点は、S3 でサーバー側（ISEKAI-link-serve
 | `schema` | `1`。ほかの値は 400 |
 | `report_id` | 小文字の 16 進数 32 桁 |
 | `period` | UTC の日付（`YYYY-MM-DD`）。受け付けるのは、サーバーの今日から 7 日前までである。今日の日付は形としては受け付けるが、日付が変わるまで保存しない（下の 503）。未来の日付は 400 |
-| `app` | `portal-client`、`portal-server`、`camera-server`、`camera-client` のどれか。ほかは 400 なので、モバイルのアプリ（S6）は、出す前にサーバーの一覧に名前を足す |
+| `app` | `portal-client`、`portal-server`、`camera-server`、`camera-client` のどれか。ほかは 400。モバイルのアプリ（S6）は名前を足さず、今の名前を使う：Android と iOS のカメラは `camera-client`、LocalLine と Companion は `portal-client`。モバイルかどうかは `os` で分かる（LocalLine と Companion は区別しない） |
 | `version` | `MAJOR.MINOR.PATCH`。後ろに `-alpha`・`-beta`・`-pre`・`-rc` と 3 桁までの数字を付けてよい。それ以外（`-dev`、`+abc` など）は 400 |
 | `os` | `std::env::consts::OS` の書き方：`linux`、`macos`、`windows`、`android`、`ios` |
 | `arch` | `std::env::consts::ARCH` の書き方：`x86_64`、`aarch64`、`x86`、`arm`、`riscv64`。Android の ABI 名（`arm64-v8a` など）は使わない |
@@ -533,6 +533,42 @@ S0 の時点で未決だった点は、S3 でサーバー側（ISEKAI-link-serve
   そのことを表示する。
 - **送信の接続:** 毎回 `MasqueH3Transport::connect(--proxy-url)` で新しく張り、
   `Content-Type: application/json` のほかにヘッダーを付けない。
+
+### 4.7 S6a での実装（デスクトップのカメラ：`camera-server`、`camera-client`）
+
+S6 は 3 本に分ける：S6a はデスクトップのカメラ、S6b は FFI と Android の 3 アプリ、
+S6c は iOS。S6a では、送ること・手元に残すことは §4.6 と同じ `Session` で行い、
+`camera-ui` に画面を足した（`camera_ui::usage`）。
+
+- **始める時機:** プライバシーポリシーの同意画面を通った後、最初の描画で
+  `Session` を始める。それより前には、何も数えず、何も書かない。ウィンドウは
+  人の実行なので、無人の実行としては扱わない。`camera-server
+  --accept-privacy-policy` も同じで、送るのは、その機器で送ると選んだ記録が
+  あるときだけである。
+- **初回の問い:** 一度も答えていないとき（と、古い説明文書に「送る」と答えて
+  いたとき）、同意画面の後にウィンドウで尋ねる。説明文書を全文表示し、
+  「送る内容の例を見る」で、送るレポートそのもの（待っている日がなければ、この
+  実行で数えた値を今日の分として組み立てた例。`report_id` は 0 で埋める）を
+  見せる。**既定は送らない**：ボタンはどちらも選ばれておらず、「送らない」を
+  先に置く。答えずに閉じたら何も記録せず、次の起動でまた尋ねる。
+- **「送らない」も記録する。** `{app}-stats-asked.json`（答えた日時だけ）を
+  書き、次からは尋ねない。問いを答えずに閉じた後、設定の欄から開いた問いで
+  「送らない」を押した場合も同じく記録する。`--share-stats off` と同じ `stop_sharing` で書くので、
+  どこで送るのをやめても、尋ねられることはない。ポリシー §8 の「送るかどうかの
+  選択」にあたる。
+- **設定の欄**（「Usage statistics」の折りたたみ）**:** 「1 日 1 回送る」の
+  チェック、今の状態、まだ送っていない日、送る内容、説明文書へのリンク、この
+  機器での累計と「累計を消す」。**チェックを入れても、すぐには記録しない。**
+  初回と同じ問いのウィンドウを開き、説明文書を見せてから「送る」で記録する。
+  外すと、すぐに `stop_sharing` する。ファイルは 2 秒ごとに読み直す。
+- **送り先:** ウィンドウの Proxy URL 欄のその時の値。毎回新しい
+  `MasqueH3Transport` で、ヘッダーは §4.6 と同じ。
+- **終わり:** ウィンドウが閉じた後、msquic を閉じる前に `Session::finish` を
+  呼ぶ（送信の途中なら 2 秒まで待つ）。
+- **テスト:** `camera-ui` の画面を egui で描画だけするテスト（問いが一度だけ
+  出ること、どちらの状態でも描けること）を、`camera-apps.yml` で走らせる。
+  `camera-server` と `camera-client` は OpenCV が要るので、ビルドはこの
+  ワークフローでだけ確かめる。
 
 ## 5. 送り方
 
@@ -730,7 +766,7 @@ S0 の時点で、この計画の中に未決事項はない。S3 で、k の値
 | **S3** | サーバーの受け口（ISEKAI-link-server、§6）。テストベッドで受け付けと検証を確かめる。**実装は済み**（ISEKAI-link-server #364）。決まった形を §4.3 に書き戻した。テストベッドでの確認は残っている。 | テストベッドのみ |
 | **S4** | プライバシーポリシーの改訂と `VERSION` の更新。統計の説明文書の公開。**済み**（ポリシーと説明文書の版はともに 2026-12-19。説明文書の版は `isekai_privacy::stats::VERSION`）。 | なし |
 | **S5** | CLI の送信（§4.4、§4.5）。`isekai-stats-report`。`--share-stats`、手元に残す増分と累計、日ごとの送信。**済み**（`portal-client`、`portal-server`。§4.6）。 | **CLI で、有効にした人だけ** |
-| **S6** | FFI と、Android・iOS・`camera-ui` の設定画面。 | **全アプリで、有効にした人だけ** |
+| **S6** | FFI と、Android・iOS・`camera-ui` の設定画面。3 本に分ける。**S6a**（デスクトップのカメラ、§4.7）は済み。S6b（FFI と Android）、S6c（iOS）が残る。 | **全アプリで、有効にした人だけ** |
 | **S7** | サーバー側の集計と閲覧（ISEKAI-link-server）。k 通未満の組み合わせを除いた集計値を作り、期間を定めずに保存する。公表の形も決める。 | — |
 
 S1 と S2 には送信がないので、ポリシーを改訂する前に出せる。メモリーの中で数える

@@ -384,6 +384,14 @@ jobs:
         run: cargo build --release -p camera-server -p camera-client
         working-directory: rust
 
+      # **The screens both apps share, which no other workflow tests**: the
+      # key history's panel, and the usage statistics' question and section
+      # (`camera_ui::usage`), drawn headless. `--release` so it reuses what the
+      # build above compiled.
+      - name: Test the shared screens
+        run: cargo test --release -p camera-ui
+        working-directory: rust
+
       # A binary on its own runs on the machine that built it and nowhere else:
       # it wants OpenCV 4.11+, which no current Ubuntu packages, and
       # `libmsquic`, which exists only inside cargo's build-script output. So

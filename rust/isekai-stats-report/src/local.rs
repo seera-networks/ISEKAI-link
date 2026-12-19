@@ -70,6 +70,24 @@ impl Choice {
     }
 }
 
+/// That the question was answered "no", and when: all an application needs
+/// to not ask again (§4.5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Asked {
+    /// When, RFC 3339.
+    at: String,
+}
+
+impl Asked {
+    fn now() -> anyhow::Result<Self> {
+        Ok(Self {
+            at: OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .context("failed to format the time")?,
+        })
+    }
+}
+
 /// The running totals.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Totals {
@@ -193,10 +211,28 @@ impl Local {
 
     /// Stops sharing: forgets the choice, and **deletes the counts not yet
     /// sent** (§4.4). The totals stay (§4.2).
+    ///
+    /// Also records that the question was answered, so an application that
+    /// asks at its first start (§4.5) does not ask again: "no" is an answer.
     pub fn stop_sharing(&self) -> anyhow::Result<()> {
         self.locked(|| {
             remove(&self.path("consent"))?;
-            remove(&self.path("pending"))
+            remove(&self.path("pending"))?;
+            write(&self.path("asked"), &Asked::now()?)
+        })
+    }
+
+    /// Whether an application with a window should ask, once, at its start
+    /// (§4.5): **nothing was ever answered here**, or the answer was "share"
+    /// to an older explainer, which does not share until it is answered again.
+    /// Turning sharing off from anywhere counts as an answer.
+    pub fn needs_asking(&self) -> anyhow::Result<bool> {
+        Ok(match self.choice()? {
+            Choice::On(_) => false,
+            Choice::Outdated(_) => true,
+            Choice::Off => self
+                .locked(|| read::<Asked>(&self.path("asked")))?
+                .is_none(),
         })
     }
 
@@ -481,6 +517,35 @@ mod tests {
         assert_eq!(local.pending().unwrap(), Pending::default());
         local.reset_totals().unwrap();
         assert_eq!(local.totals().unwrap(), Totals::default());
+    }
+
+    /// **A window asks once**: until something is answered, and again only
+    /// when a "share" was given to an older explainer (§4.5).
+    #[test]
+    fn a_window_asks_until_answered_and_after_the_explainer_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::at(dir.path(), "camera-client");
+        assert!(local.needs_asking().unwrap());
+        local.stop_sharing().unwrap();
+        assert!(!local.needs_asking().unwrap());
+        local.share(Language::English).unwrap();
+        assert!(!local.needs_asking().unwrap());
+        // Another application's answer is not this one's.
+        assert!(
+            Local::at(dir.path(), "camera-server")
+                .needs_asking()
+                .unwrap()
+        );
+
+        let outdated = Consent {
+            version: "2000-01-01".to_owned(),
+            accepted_at: "2000-01-01T00:00:00Z".to_owned(),
+            language: "en".to_owned(),
+        };
+        write(&local.path("consent"), &outdated).unwrap();
+        assert!(local.needs_asking().unwrap());
+        local.stop_sharing().unwrap();
+        assert!(!local.needs_asking().unwrap());
     }
 
     /// **Two runs of the same application adding at once lose nothing.**

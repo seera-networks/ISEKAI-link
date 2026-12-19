@@ -1139,6 +1139,10 @@ version = "0.11.0"
 dependencies = [
  "camera-core",
  "egui",
+ "isekai-p2p-core",
+ "isekai-stats-report",
+ "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "zeroize",

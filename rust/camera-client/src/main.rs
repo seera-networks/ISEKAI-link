@@ -23,6 +23,10 @@ async fn main() -> eframe::Result<()> {
 
     let reg = camera_core::new_registration().expect("open the msquic registration");
 
+    // The usage statistics' run, started by the window past the privacy
+    // policy and ended here once the window has closed.
+    let usage = camera_ui::usage::Ending::default();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 1000.0]),
         ..Default::default()
@@ -35,9 +39,15 @@ async fn main() -> eframe::Result<()> {
         // all — draws as a blank box.
         Box::new(|cc| {
             let japanese = camera_ui::install_japanese(&cc.egui_ctx);
-            Ok(Box::new(MyApp::new(Arc::clone(&reg), japanese)))
+            Ok(Box::new(MyApp::new(
+                Arc::clone(&reg),
+                japanese,
+                usage.clone(),
+            )))
         }),
     );
+    // Before the drain below: a report on its way uses the same msquic.
+    usage.finish().await;
 
     // `run_native` has returned, so the app — and with it every connection it
     // was running — is dropped. Give msquic a moment to close what those tasks
@@ -201,6 +211,8 @@ struct MyApp {
     /// The privacy policy, until it has been agreed to. Nothing else in the
     /// window is reachable while it has not been.
     consent: camera_ui::ConsentGate,
+    /// The usage statistics: asked once, then in their own section.
+    usage: camera_ui::usage::UsagePanel,
     /// This Endpoint's own key history: where it stands, and what can be done
     /// with it. Read once the policy has been agreed to.
     key_log: camera_ui::key_log::KeyLogPanel,
@@ -211,7 +223,11 @@ struct MyApp {
 }
 
 impl MyApp {
-    fn new(reg: Arc<msquic_async::Registration>, japanese: bool) -> Self {
+    fn new(
+        reg: Arc<msquic_async::Registration>,
+        japanese: bool,
+        usage: camera_ui::usage::Ending,
+    ) -> Self {
         Self {
             reg,
             identity_url: "https://identity.isekai.tools:9443".to_string(),
@@ -247,6 +263,12 @@ impl MyApp {
             path_rx: None,
             migrate_tx: None,
             consent: camera_ui::ConsentGate::new("camera-client", japanese),
+            usage: camera_ui::usage::UsagePanel::new(
+                "camera-client",
+                env!("CARGO_PKG_VERSION"),
+                japanese,
+                usage,
+            ),
             key_log: camera_ui::key_log::KeyLogPanel::new(
                 KEY_LOG_PROGRAM,
                 "camera-client-next-key.json",
@@ -1044,6 +1066,8 @@ impl eframe::App for MyApp {
             return;
         }
         self.start_cross_checking();
+        self.usage.start(&self.proxy_url);
+        self.usage.windows(ui.ctx());
         // **The connection ended on its own** -- refused, timed out, the proxy
         // let go: let go of it here too, keeping what it said, so the window
         // offers Connect again rather than waiting for a feed that is not
@@ -1172,6 +1196,10 @@ impl eframe::App for MyApp {
                     egui::CollapsingHeader::new("Key history")
                         .default_open(false)
                         .show(ui, |ui| self.key_log_ui(ui));
+
+                    egui::CollapsingHeader::new("Usage statistics")
+                        .default_open(false)
+                        .show(ui, |ui| self.usage.section(ui));
 
                     ui.separator();
 
