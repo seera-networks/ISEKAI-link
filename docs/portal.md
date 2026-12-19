@@ -706,11 +706,13 @@ which is a second door onto the server's services — do it deliberately.
 
 ### What a run counted
 
-Both programs count, in memory, how their connections went: whether they came
-up, how long that took, whether they got off the relay onto a direct path, how
-far the relays were, and how pairing and the peers' key histories went.
-`--stats` prints this run's counts as the program exits (for the server, when it
-is stopped), on stderr:
+Both programs count how their connections went: whether they came up, how long
+that took, whether they got off the relay onto a direct path, how far the relays
+were, and how pairing and the peers' key histories went. Each also adds what it
+counted to totals kept on this machine (`portal-client-stats-totals.json` and
+`portal-server-stats-totals.json`, beside the privacy-policy record), every ten
+minutes and as it exits. `--stats` prints this run's counts as the program exits
+(for the server, when it is stopped), then the totals, on stderr:
 
 ```sh
 portal-client --stats --map 5432:db
@@ -729,6 +731,20 @@ path
 
 A histogram reads as its count, then each bucket that has anything in it:
 `≤250:1` is one observation above the bucket below and at most 250 ms.
+`--reset-stats` forgets the totals and exits. An `--agent` run, an `--enroll`
+and a run with a Provisioning Key keep nothing: they are not somebody's own
+use of the machine, and are often CI.
+
+Nothing is sent unless you choose to share. `--share-stats on` prints what would
+be sent ([usage-stats.en.md](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.en.md); in Japanese when the locale
+is), and asks; only a person at a terminal can answer, so a script cannot turn
+it on. From then on, each finished UTC day's counts go to ISEKAI link's control
+server once, on a connection of their own that carries no token or signature,
+and are deleted here once taken. `--share-stats show` prints those reports as
+they would be sent, `--share-stats status` says whether this program shares,
+and `--share-stats off` stops and deletes what was not sent yet. The choice is
+per program: turning it on for `portal-client` does not turn it on for
+`portal-server`. The privacy policy's section 3.7 covers it.
 
 A server that runs for days can show the same counts while it runs, as
 OpenMetrics text for Prometheus or a similar scraper:
@@ -746,13 +762,12 @@ Every value is there, zeros included; a counter is named
 unless asked for, and an address that cannot be bound stops the start.
 `camera-server --metrics-addr ADDR` does the same.
 
-**Nothing is written or sent.** The counts go when the program exits, and
-nothing about them leaves the machine unless `--metrics-addr` is given an
-address that other machines can reach -- and then only to whoever asks it.
+**Nothing leaves the machine unless asked.** The totals stay in their file;
+`--metrics-addr` shows the counts only to whoever can reach the address given;
+and nothing is sent to us unless `--share-stats on` was answered at a terminal.
 What each value means is in
-[`usage-stats.en.md`](usage-stats.en.md); sharing them is planned to be
-opt-in, and is not implemented ([`usage_stats_plan.md`](usage_stats_plan.md),
-Japanese).
+[`usage-stats.en.md`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.en.md)
+([日本語](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.ja.md)).
 
 ### The client's own key history
 

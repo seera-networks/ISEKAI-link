@@ -17,3 +17,16 @@ publish = false
 isekai-stats = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+# Keeping and sending, opt-in (S5): the files, the report, and the
+# `ControlPlaneTransport` the application hands in. Only the trait -- the
+# application owns the msquic transport, which this crate never builds.
+anyhow = { workspace = true }
+isekai-p2p-core = { workspace = true }
+isekai-privacy = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+time = { workspace = true, features = ["macros"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }

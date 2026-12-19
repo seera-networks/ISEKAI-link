@@ -1,0 +1,297 @@
+//! One run of an application, as far as its usage counts go
+//! (`docs/usage_stats_plan.md` §4.2, §4.4).
+//!
+//! - **At the start**, sends the finished days that are due (§4.4), in a task
+//!   of its own, so the run's own work does not wait.
+//! - **While it runs**, adds what was counted to the files every
+//!   [`FLUSH_EVERY`], so a long run that is killed loses at most that much,
+//!   and each count lands on the UTC day it was counted (to within that).
+//!   After midnight (UTC), sends the day that ended at a random time in the
+//!   rest of the new day, so the server is not asked by everyone at once.
+//! - **At the end** ([`Session::finish`]), adds the rest, and waits a short
+//!   time for a send still in flight. What does not arrive in time is sent
+//!   again by a later run, with the same `report_id`, and so is never counted
+//!   twice (§4.3).
+//!
+//! **Unattended runs count nothing into the files and send nothing** (§4.5):
+//! an agent run or an enrolment from CI is not a person's device, and what it
+//! kept would otherwise go out with that person's next run.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use isekai_p2p_core::proxy::ControlPlaneTransport;
+use time::OffsetDateTime;
+
+use crate::counts::Counts;
+use crate::local::{Choice, Local};
+use crate::send::{Round, Sender, send_due};
+
+/// How often a running application adds what it counted to the files.
+pub const FLUSH_EVERY: Duration = Duration::from_secs(600);
+
+/// How long [`Session::finish`] waits for a send still in flight (§4.4).
+pub const WAIT_AT_EXIT: Duration = Duration::from_secs(2);
+
+/// What a run does with its counts.
+pub struct Session {
+    /// `None` for an unattended run, or with nowhere to keep anything.
+    local: Option<Local>,
+    sender: Sender,
+    shares: bool,
+    /// The process's counts when they were last added to the files.
+    last: Mutex<Counts>,
+    /// The background loop, aborted at the end.
+    sending: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Held for the length of each round of sending, so the end of the run
+    /// waits for a round in flight and not for anything else.
+    busy: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Session {
+    /// Starts counting into `app`'s files, unless `unattended`.
+    ///
+    /// Never fails: with nowhere to keep counts, the run goes on and keeps
+    /// none, saying so once.
+    pub fn start(app: &str, version: &str, unattended: bool) -> Arc<Self> {
+        let local = if unattended {
+            // **Said, not silently skipped** (§4.5): somebody who chose to
+            // share and finds nothing sent from these runs should know why.
+            if Local::here(app).is_ok_and(|l| l.shares_on_record()) {
+                eprintln!(
+                    "{app}: usage statistics are not shared from an unattended run,                      whatever --share-stats says"
+                );
+            }
+            None
+        } else {
+            match Local::here(app) {
+                Ok(local) => Some(local),
+                Err(e) => {
+                    tracing::warn!("usage counts are not kept: {e:#}");
+                    None
+                }
+            }
+        };
+        Self::with(local, app, version)
+    }
+
+    /// The same, with the files under `local`.
+    pub fn with(local: Option<Local>, app: &str, version: &str) -> Arc<Self> {
+        let shares = local.as_ref().is_some_and(|l| match l.choice() {
+            Ok(choice) => choice.shares(),
+            Err(e) => {
+                tracing::warn!("usage statistics are not shared: {e:#}");
+                false
+            }
+        });
+        Arc::new(Self {
+            local,
+            sender: Sender {
+                app: app.to_owned(),
+                version: version.to_owned(),
+            },
+            shares,
+            last: Mutex::new(Counts::of(&isekai_stats::snapshot())),
+            sending: Mutex::new(None),
+            busy: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
+    /// Whether this run sends.
+    pub fn shares(&self) -> bool {
+        self.shares
+    }
+
+    /// Whether this run keeps totals on the device.
+    pub fn keeps(&self) -> bool {
+        self.local.is_some()
+    }
+
+    /// Adds what was counted since the last time to the files.
+    pub fn flush(&self) {
+        let Some(local) = &self.local else { return };
+        let now = Counts::of(&isekai_stats::snapshot());
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let counted = now.since(&last);
+        match local.record(&counted, OffsetDateTime::now_utc().date(), self.shares) {
+            Ok(()) => *last = now,
+            // Kept in `last`'s difference, to be tried at the next flush.
+            Err(e) => tracing::warn!("usage counts were not kept: {e:#}"),
+        }
+    }
+
+    /// Starts the work in the background: sends what is due now, then keeps
+    /// flushing, and sends each day after it ends. `connect` makes a fresh
+    /// transport to the control plane for each round of sending.
+    pub fn spawn<T, F>(self: &Arc<Self>, connect: F)
+    where
+        T: ControlPlaneTransport + Send + Sync + 'static,
+        F: Fn() -> anyhow::Result<T> + Send + Sync + 'static,
+    {
+        if self.local.is_none() {
+            return;
+        }
+        let me = self.clone();
+        // **Taken here, before the task runs**, so a run that ends at once
+        // still waits for its first round rather than aborting it unstarted.
+        let first = self.busy.clone().try_lock_owned().ok();
+        let task = tokio::spawn(async move {
+            me.round(&connect).await;
+            drop(first);
+            let mut day = OffsetDateTime::now_utc().date();
+            let mut send_at: Option<OffsetDateTime> = None;
+            loop {
+                tokio::time::sleep(FLUSH_EVERY).await;
+                me.flush();
+                let now = OffsetDateTime::now_utc();
+                if now.date() != day {
+                    day = now.date();
+                    send_at = Some(now + random_within_rest_of_day(now));
+                }
+                match send_at {
+                    Some(at) if now < at => {}
+                    _ => {
+                        send_at = None;
+                        let _busy = me.busy.lock().await;
+                        me.round(&connect).await;
+                    }
+                }
+            }
+        });
+        *self.sending.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
+    }
+
+    async fn round<T, F>(&self, connect: &F)
+    where
+        T: ControlPlaneTransport,
+        F: Fn() -> anyhow::Result<T>,
+    {
+        let (Some(local), true) = (&self.local, self.shares) else {
+            return;
+        };
+        match send_due(local, &self.sender, connect).await {
+            Ok(Round {
+                sent,
+                refused,
+                stopped,
+            }) => {
+                if sent + refused > 0 || stopped.is_some() {
+                    tracing::debug!(sent, refused, ?stopped, "sent usage statistics");
+                }
+            }
+            Err(e) => tracing::debug!("usage statistics were not sent: {e:#}"),
+        }
+    }
+
+    /// Ends the run: adds the rest of the counts, and gives a send in flight
+    /// up to `wait` to finish (§4.4).
+    pub async fn finish(&self, wait: Duration) {
+        self.flush();
+        let task = self
+            .sending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(task) = task {
+            // The background loop never ends by itself; what is waited for is
+            // the round it is in, if any. Past its round the loop is asleep,
+            // and aborting a sleep loses nothing.
+            let _ = tokio::time::timeout(wait, self.busy.lock()).await;
+            task.abort();
+        }
+    }
+}
+
+/// A random wait that ends before the day `now` is in does.
+fn random_within_rest_of_day(now: OffsetDateTime) -> time::Duration {
+    let midnight = (now.date() + time::Duration::DAY).midnight().assume_utc();
+    let rest = (midnight - now).whole_seconds().max(1) as u64;
+    time::Duration::seconds((rand::random::<u64>() % rest) as i64)
+}
+
+/// What `choice` means, for a person.
+pub fn describe(choice: &Choice) -> String {
+    match choice {
+        Choice::Off => "not shared".to_owned(),
+        Choice::On(c) => format!(
+            "shared (agreed {} to the explainer of {})",
+            c.accepted_at, c.version
+        ),
+        Choice::Outdated(c) => format!(
+            "not shared: agreed {} to the explainer of {}, and what is sent has changed since \
+             (now {}); run --share-stats on to read it and agree again",
+            c.accepted_at,
+            c.version,
+            isekai_privacy::stats::VERSION
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unattended_run_keeps_and_sends_nothing() {
+        let session = Session::with(None, "portal-client", "0.11.0");
+        assert!(!session.shares());
+        // Nothing to write to, and nothing written.
+        session.flush();
+    }
+
+    #[test]
+    fn a_run_shares_only_with_a_current_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::at(dir.path(), "portal-client");
+        assert!(!Session::with(Some(local.clone()), "portal-client", "0.11.0").shares());
+        local.share(isekai_privacy::Language::English).unwrap();
+        assert!(Session::with(Some(local), "portal-client", "0.11.0").shares());
+    }
+
+    /// **A run with nothing in flight ends at once**; one with a round in
+    /// flight waits for it, up to the limit.
+    #[tokio::test]
+    async fn the_end_waits_only_for_a_round_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::at(dir.path(), "portal-client");
+        local.share(isekai_privacy::Language::English).unwrap();
+        let session = Session::with(Some(local), "portal-client", "0.11.0");
+        // Nothing due: the first round makes no connection and is over.
+        session.spawn(|| -> anyhow::Result<Never> { panic!("nothing was due") });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let started = std::time::Instant::now();
+        session.finish(Duration::from_secs(5)).await;
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // A round in flight is waited for, but only so long.
+        let held = session.busy.clone().lock_owned().await;
+        *session.sending.lock().unwrap() = Some(tokio::spawn(std::future::pending()));
+        let started = std::time::Instant::now();
+        session.finish(Duration::from_millis(200)).await;
+        assert!(started.elapsed() >= Duration::from_millis(200));
+        drop(held);
+    }
+
+    /// A transport that is never made.
+    struct Never;
+    impl ControlPlaneTransport for Never {
+        async fn send(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: Vec<u8>,
+        ) -> anyhow::Result<isekai_p2p_core::proxy::HttpResponse> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn the_wait_after_midnight_stays_inside_the_day() {
+        let late = time::macros::datetime!(2026-12-19 23:59:30 UTC);
+        for _ in 0..100 {
+            let wait = random_within_rest_of_day(late);
+            assert!(wait >= time::Duration::ZERO && wait < time::Duration::seconds(30));
+        }
+    }
+}

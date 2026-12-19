@@ -117,10 +117,18 @@ struct Args {
     #[argh(switch)]
     show_privacy_policy: bool,
     /// print what this run counted as it exits -- connections, and whether
-    /// they went direct (docs/usage-stats.en.md). It stays on this machine:
-    /// nothing is written or sent
+    /// they went direct (docs/usage-stats.en.md) -- and the totals kept on this
+    /// machine. Printing sends nothing
     #[argh(switch)]
     stats: bool,
+    /// forget the usage totals kept on this machine, and exit
+    #[argh(switch)]
+    reset_stats: bool,
+    /// share usage statistics once a day, or not: `on` shows what is sent and
+    /// asks, `off` stops and deletes what was not sent, `status` says which,
+    /// `show` prints what would be sent. Off unless turned on; exits after
+    #[argh(option, from_str_fn(isekai_stats_report::cli::share))]
+    share_stats: Option<isekai_stats_report::cli::Share>,
     /// forget this program's recorded agreement to the privacy policy and exit
     #[argh(switch)]
     withdraw_privacy_consent: bool,
@@ -430,6 +438,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
     let args: Args = argh::from_env();
+    // **Before the policy is asked about**: these only read and write this
+    // program's own files, open nothing, and exit.
+    if let Some(code) = isekai_stats_report::cli::commands(
+        APP,
+        env!("CARGO_PKG_VERSION"),
+        args.share_stats,
+        args.reset_stats,
+    ) {
+        portal_core::shutdown::leave(code).await
+    }
     // **Before `run`, and before anything `run` would do.** Registering a
     // device and then asking whether personal information may be collected is
     // asking after the fact. Nothing here opens a transport, so it costs a
@@ -465,6 +483,13 @@ async fn main() -> anyhow::Result<()> {
     // connection. What stays here is every way out that never got that far.
     let mut task: Option<P2pConfig> = None;
     let stats = args.stats;
+    // **After the policy, before the work.** Counts are kept and, if this
+    // program shares, the finished days sent, on a connection of their own
+    // (docs/usage_stats_plan.md §4.4, §5.1). Not for an unattended run (§4.5).
+    let usage =
+        isekai_stats_report::Session::start(APP, env!("CARGO_PKG_VERSION"), unattended(&args));
+    let proxy_url = args.proxy_url.clone();
+    usage.spawn(move || isekai_p2p_core::transport::MasqueH3Transport::connect(&proxy_url));
     let mut code = match run(args, &mut enrolled, &mut task).await {
         Ok(()) => 0,
         Err(e) => {
@@ -487,22 +512,24 @@ async fn main() -> anyhow::Result<()> {
     if let Some(cfg) = task {
         code = revoke_or_report(&cfg, code).await;
     }
+    usage
+        .finish(isekai_stats_report::session::WAIT_AT_EXIT)
+        .await;
     if stats {
-        print_stats();
+        isekai_stats_report::cli::print_stats(APP, &usage);
     }
     portal_core::shutdown::leave(code).await
 }
 
-/// `--stats`: what this run counted, on stderr, where the rest of what these
-/// programs say to a person goes. Only this run's: nothing is kept between runs
-/// yet (`docs/usage_stats_plan.md` §4.2, D13).
-fn print_stats() {
-    let shown = isekai_stats::render(&isekai_stats::snapshot());
-    if shown.is_empty() {
-        eprintln!("Counted this run: nothing.");
-    } else {
-        eprint!("Counted this run:\n{shown}");
-    }
+/// Whether this run is not a person's: an `--agent` task, or an enrolment
+/// (`--enroll`, a Provisioning Key). Such a run keeps no usage counts and
+/// sends none (`docs/usage_stats_plan.md` §4.5) -- it is often CI, and what it
+/// kept would go out with the next run of whoever uses this machine.
+fn unattended(args: &Args) -> bool {
+    args.agent
+        || args.enroll
+        || args.provisioning_key_file.is_some()
+        || std::env::var_os(portal_core::ci::PROVISIONING_KEY_VAR).is_some()
 }
 
 /// A task that is aborted when this is dropped.

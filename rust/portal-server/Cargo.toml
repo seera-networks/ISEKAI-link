@@ -16,6 +16,8 @@ isekai-p2p = { workspace = true }
 # through `portal-core`'s default `stats` feature.
 isekai-stats = { workspace = true }
 isekai-stats-report = { workspace = true }
+# The control-plane transport a usage report goes out on, made fresh for it.
+isekai-p2p-core = { workspace = true, features = ["msquic"] }
 anyhow = { workspace = true }
 argh = { workspace = true }
 tokio = { workspace = true }

@@ -3195,7 +3195,15 @@ version = "0.11.0"
 name = "isekai-stats-report"
 version = "0.11.0"
 dependencies = [
+ "anyhow",
+ "isekai-p2p-core",
+ "isekai-privacy",
  "isekai-stats",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
  "tokio",
  "tracing",
 ]
@@ -4499,7 +4507,9 @@ dependencies = [
  "argh",
  "isekai-link-utils",
  "isekai-p2p",
+ "isekai-p2p-core",
  "isekai-stats",
+ "isekai-stats-report",
  "msquic-async",
  "portal-core",
  "tokio",
@@ -4539,6 +4549,7 @@ dependencies = [
  "argh",
  "isekai-link-utils",
  "isekai-p2p",
+ "isekai-p2p-core",
  "isekai-stats",
  "isekai-stats-report",
  "portal-core",
