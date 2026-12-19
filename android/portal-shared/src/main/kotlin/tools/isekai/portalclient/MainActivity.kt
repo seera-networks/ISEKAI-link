@@ -40,6 +40,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -1392,11 +1394,115 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // launcher inside it that takes the picker's answer -- back.
     var keyHistoryDialog by rememberSaveable { mutableStateOf(false) }
 
+    // --- Saved chats (ISK-265) -------------------------------------------
+    // Every chat is kept on this phone (ChatStore), so it survives closing
+    // the app, and the Chats panel switches between them. The server is not
+    // involved: it keeps no conversations, and each request already carries
+    // the whole chat (`history` in send()), so a chat opened again simply
+    // continues. New chat keeps the server and model.
+    val chatStore = remember { ChatStore(File(context.filesDir, "chats")) }
+    var savedChats by remember { mutableStateOf(listOf<SavedChat>()) }
+    /** The chat on screen; null until its first message is saved. */
+    var chatId by remember { mutableStateOf<String?>(null) }
+    var chatTitle by remember { mutableStateOf("") }
+    var chatCreatedMs by remember { mutableStateOf(0L) }
+    /** What was last saved or loaded, so opening a chat does not re-save it as new. */
+    var savedSnapshot by remember { mutableStateOf<Pair<List<Pair<String, String>>, String>?>(null) }
+    var chatsLoaded by remember { mutableStateOf(false) }
+    val drawerState = rememberDrawerState(DrawerValue.Closed)
+    var renaming by remember { mutableStateOf<SavedChat?>(null) }
+    var deleting by remember { mutableStateOf<SavedChat?>(null) }
+
+    LaunchedEffect(Unit) {
+        val all = withContext(Dispatchers.IO) { chatStore.list() }
+        savedChats = all
+        // Reopen the chat used last, as if the app had never closed.
+        val last = all.firstOrNull()
+        if (last != null && chatLog.isEmpty()) {
+            chatId = last.id
+            chatTitle = last.title
+            chatCreatedMs = last.createdMs
+            chatLog = last.log
+            savedSnapshot = last.log to last.title
+        }
+        chatsLoaded = true
+    }
+
+    // Saved once a reply is done (not per streamed token), and after a rename.
+    LaunchedEffect(chatLog, busy, chatTitle, chatsLoaded) {
+        if (!chatsLoaded || busy || chatLog.isEmpty()) return@LaunchedEffect
+        if (savedSnapshot == (chatLog to chatTitle)) return@LaunchedEffect
+        val now = System.currentTimeMillis()
+        val id = chatId ?: chatStore.newId().also {
+            chatId = it
+            chatCreatedMs = now
+        }
+        val chat = SavedChat(id, chatTitle, chatCreatedMs, now, backend.service, model, chatLog)
+        savedSnapshot = chat.log to chat.title
+        savedChats = listOf(chat) + savedChats.filter { it.id != id }
+        // Not cancelled by the next change: a chat switched away from is still written.
+        scope.launch(Dispatchers.IO) { chatStore.save(chat) }
+    }
+
+    // One reply at a time: no switching while one is being written.
+    val canSwitchChat = replyJob == null && !busy
+
+    fun startNewChat() {
+        chatId = null
+        chatTitle = ""
+        chatCreatedMs = 0L
+        chatLog = emptyList()
+        savedSnapshot = null
+        prompt = ""
+    }
+
+    fun openChat(chat: SavedChat) {
+        chatId = chat.id
+        chatTitle = chat.title
+        chatCreatedMs = chat.createdMs
+        chatLog = chat.log
+        savedSnapshot = chat.log to chat.title
+        prompt = ""
+    }
+
+    fun renameChat(chat: SavedChat, title: String) {
+        val clean = title.trim()
+        if (chat.id == chatId) {
+            chatTitle = clean // the save effect writes it
+            return
+        }
+        val renamed = chat.copy(title = clean)
+        savedChats = savedChats.map { if (it.id == chat.id) renamed else it }
+        scope.launch(Dispatchers.IO) { chatStore.save(renamed) }
+    }
+
+    fun deleteChat(chat: SavedChat) {
+        savedChats = savedChats.filter { it.id != chat.id }
+        scope.launch(Dispatchers.IO) { chatStore.delete(chat.id) }
+        if (chat.id == chatId) startNewChat()
+    }
+
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
     val chatScroll = rememberScrollState()
     LaunchedEffect(chatLog.size) { chatScroll.animateScrollTo(0) }
 
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        drawerContent = {
+            ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surfaceContainer) {
+                ChatsPanel(
+                    chats = savedChats,
+                    currentId = chatId,
+                    enabled = canSwitchChat,
+                    onNewChat = { startNewChat(); scope.launch { drawerState.close() } },
+                    onOpen = { openChat(it); scope.launch { drawerState.close() } },
+                    onRename = { renaming = it },
+                    onDelete = { deleting = it },
+                )
+            }
+        },
+    ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1409,6 +1515,13 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         // (route, the last status message, the paired server) is under
         // "Connection details" in the menu.
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            // The Chats panel; a swipe from the left edge opens it too.
+            IconButton(
+                onClick = { scope.launch { drawerState.open() } },
+                modifier = Modifier.semantics { contentDescription = "Chats" },
+            ) {
+                Text("☰", style = MaterialTheme.typography.titleLarge)
+            }
             val (dot, headline) = when {
                 // First: nothing below it works until the key opens (#530).
                 openError != null -> MaterialTheme.colorScheme.error to "Endpoint key could not be opened"
@@ -1444,6 +1557,12 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     Text("⋮", style = MaterialTheme.typography.titleLarge)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(
+                        text = { Text("New chat") },
+                        enabled = canSwitchChat && chatLog.isNotEmpty(),
+                        onClick = { menuOpen = false; startNewChat() },
+                    )
+                    HorizontalDivider()
                     if (authTokens != null) {
                         DropdownMenuItem(
                             text = { Text("Sign out") },
@@ -1548,6 +1667,35 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 Button(onClick = { send() }, enabled = canSend) { Text("Send") }
             }
         }
+    }
+    } // ModalNavigationDrawer
+
+    renaming?.let { chat ->
+        var newTitle by remember(chat.id) { mutableStateOf(if (chat.id == chatId) chatTitle.ifBlank { chat.displayTitle } else chat.displayTitle) }
+        AlertDialog(
+            onDismissRequest = { renaming = null },
+            title = { Text("Rename chat") },
+            text = { LabeledField("Name", newTitle) { newTitle = it } },
+            confirmButton = {
+                TextButton(
+                    onClick = { renameChat(chat, newTitle); renaming = null },
+                    enabled = newTitle.isNotBlank(),
+                ) { Text("Rename") }
+            },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
+        )
+    }
+
+    deleting?.let { chat ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("Delete chat?") },
+            text = { Text("\"${chat.displayTitle}\" will be removed from this phone.") },
+            confirmButton = {
+                TextButton(onClick = { deleteChat(chat); deleting = null }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+        )
     }
 
     if (pairDialog) {
