@@ -773,7 +773,8 @@ extension Error {
         guard let error = self as? ClientError else { return localizedDescription }
         switch error {
         case .InvalidKey(let message), .InvalidArgument(let message), .Connect(let message),
-             .WrongPeer(let message), .Runtime(let message), .KeyHistory(let message):
+             .WrongPeer(let message), .Runtime(let message), .KeyHistory(let message),
+             .UsageStats(let message):
             return message
         }
     }
