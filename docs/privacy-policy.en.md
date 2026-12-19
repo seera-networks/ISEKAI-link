@@ -116,7 +116,7 @@ sends us one day's totals, once a day. Nothing is sent by default, and every
 feature works without sharing.
 
 Only the following is sent. The full list of what is counted is in "ISEKAI link
-usage statistics" (`docs/usage-stats.en.md`), which the applications show
+usage statistics" (https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.en.md), which the applications show
 before you choose to share.
 
 - the date counted (UTC; no time of day)

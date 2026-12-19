@@ -84,17 +84,26 @@ mod tests {
         }
     }
 
-    /// The policy points at this document by name, so the reader of either
-    /// can find the other.
+    /// **The policy links this document by its full address**, in the
+    /// reader's language. The policy is read outside the repository -- in the
+    /// applications, on a terminal -- where a path like `docs/...` leads
+    /// nowhere.
     #[test]
-    fn the_policy_names_this_document() {
+    fn the_policy_links_this_document_by_its_full_address() {
         for language in [Language::Japanese, Language::English] {
-            let name = url(language).rsplit('/').next().expect("a path");
+            let url = url(language);
+            assert!(url.starts_with("https://"));
             assert!(
-                language.text().contains(name),
-                "the policy does not name {name}",
+                language.text().contains(url),
+                "the policy does not link {url}",
             );
             assert!(text(language).len() > 1000);
+            // And back: the explainer links the policy in the same language.
+            assert!(
+                text(language).contains(language.url()),
+                "the explainer does not link {}",
+                language.url(),
+            );
         }
     }
 }

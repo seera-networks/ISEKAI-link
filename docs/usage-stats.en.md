@@ -3,7 +3,9 @@
 Version: 2026-12-19
 
 This document explains in detail the "usage statistics" of section 3.7 of the
-privacy policy. The applications show it before you choose to share.
+privacy policy
+(https://github.com/seera-networks/ISEKAI-link/blob/main/docs/privacy-policy.en.md).
+The applications show it before you choose to share.
 
 ## 1. What this is
 
@@ -136,4 +138,5 @@ combinations with few reports out when the totals are made (§6).
 
 ## 7. Contact
 
-See "Contact" in the privacy policy.
+See "Contact" in the privacy policy
+(https://github.com/seera-networks/ISEKAI-link/blob/main/docs/privacy-policy.en.md).

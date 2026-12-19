@@ -109,7 +109,7 @@ portal-server が提供するサービスの一覧は当該端末内にとどま
 送ることを選ばなくても、すべての機能を利用できます。
 
 送信するのは次のものだけです。数える項目の一覧は「ISEKAI link 利用統計に
-ついて」（`docs/usage-stats.ja.md`）に記載し、アプリは送ることを選ぶ前に
+ついて」（https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.ja.md）に記載し、アプリは送ることを選ぶ前に
 これを表示します。
 
 - 数えた日付（UTC。時刻は送りません）
