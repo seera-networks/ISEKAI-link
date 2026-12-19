@@ -218,23 +218,11 @@ impl UsagePanel {
                         .button(self.bilingual("送らない", "Don't share"))
                         .clicked()
                     {
-                        // From the section, ticking and then declining
-                        // changes nothing: nothing was shared to stop.
-                        if asking == Asking::AtStart {
-                            if let Err(e) = local.stop_sharing() {
-                                self.error = Some(format!("{e:#}"));
-                            }
-                        }
+                        self.answer(&local, false);
                         answered = true;
                     }
                     if ui.button(self.bilingual("送る", "Share")).clicked() {
-                        match local.share(self.language) {
-                            Ok(consent) => tracing::info!(
-                                version = %consent.version,
-                                "usage statistics are shared from now on"
-                            ),
-                            Err(e) => self.error = Some(format!("{e:#}")),
-                        }
+                        self.answer(&local, true);
                         answered = true;
                     }
                 });
@@ -244,6 +232,28 @@ impl UsagePanel {
             // comes back at the next start.
             self.asking = None;
             self.read = None;
+        }
+    }
+
+    /// Records the question's answer.
+    ///
+    /// **"Don't share" is recorded wherever it is given**, from the section
+    /// too: whoever closed the first question unanswered, or was sharing
+    /// under an older explainer, and then declines from the section, has
+    /// answered, and is not to be asked again at every start.
+    fn answer(&mut self, local: &isekai_stats_report::Local, share: bool) {
+        let done = if share {
+            local.share(self.language).map(|consent| {
+                tracing::info!(
+                    version = %consent.version,
+                    "usage statistics are shared from now on"
+                )
+            })
+        } else {
+            local.stop_sharing()
+        };
+        if let Err(e) = done {
+            self.error = Some(format!("{e:#}"));
         }
     }
 
@@ -468,5 +478,26 @@ mod tests {
         assert_eq!(again.asking, None);
         frame(&mut again, &ctx);
         assert!(again.error.is_none(), "{:?}", again.error);
+    }
+
+    /// **"Don't share" from the section is an answer too**: after the first
+    /// question was closed unanswered, it stops the question coming back.
+    #[tokio::test]
+    async fn declining_from_the_section_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::at(dir.path(), "camera-server");
+        let mut panel = UsagePanel::new("camera-server", "0.11.0", false, Ending::default());
+        panel.start_with(Session::with(
+            Some(local.clone()),
+            "camera-server",
+            "0.11.0",
+        ));
+        assert!(local.needs_asking().unwrap());
+        panel.answer(&local, false);
+        assert!(!local.needs_asking().unwrap());
+        assert!(!local.choice().unwrap().shares());
+        panel.answer(&local, true);
+        assert!(local.choice().unwrap().shares());
+        assert!(panel.error.is_none(), "{:?}", panel.error);
     }
 }
