@@ -30,3 +30,6 @@ time = { workspace = true, features = ["macros"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+# Paused time, so the test of a server that never answers does not wait out
+# the real limit.
+tokio = { workspace = true, features = ["test-util"] }

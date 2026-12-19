@@ -38,7 +38,6 @@ pub struct Session {
     /// `None` for an unattended run, or with nowhere to keep anything.
     local: Option<Local>,
     sender: Sender,
-    shares: bool,
     /// The process's counts when they were last added to the files.
     last: Mutex<Counts>,
     /// The background loop, aborted at the end.
@@ -77,29 +76,25 @@ impl Session {
 
     /// The same, with the files under `local`.
     pub fn with(local: Option<Local>, app: &str, version: &str) -> Arc<Self> {
-        let shares = local.as_ref().is_some_and(|l| match l.choice() {
-            Ok(choice) => choice.shares(),
-            Err(e) => {
-                tracing::warn!("usage statistics are not shared: {e:#}");
-                false
-            }
-        });
         Arc::new(Self {
             local,
             sender: Sender {
                 app: app.to_owned(),
                 version: version.to_owned(),
             },
-            shares,
             last: Mutex::new(Counts::of(&isekai_stats::snapshot())),
             sending: Mutex::new(None),
             busy: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
-    /// Whether this run sends.
+    /// Whether this run sends, **as the record says now**: read each time,
+    /// so `--share-stats off` (or `on`) from another terminal takes effect in
+    /// a run that is already going, at its next flush or round.
     pub fn shares(&self) -> bool {
-        self.shares
+        self.local
+            .as_ref()
+            .is_some_and(|l| l.choice().is_ok_and(|c| c.shares()))
     }
 
     /// Whether this run keeps totals on the device.
@@ -113,7 +108,7 @@ impl Session {
         let now = Counts::of(&isekai_stats::snapshot());
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         let counted = now.since(&last);
-        match local.record(&counted, OffsetDateTime::now_utc().date(), self.shares) {
+        match local.record(&counted, OffsetDateTime::now_utc().date()) {
             Ok(()) => *last = now,
             // Kept in `last`'s difference, to be tried at the next flush.
             Err(e) => tracing::warn!("usage counts were not kept: {e:#}"),
@@ -166,9 +161,10 @@ impl Session {
         T: ControlPlaneTransport,
         F: Fn() -> anyhow::Result<T>,
     {
-        let (Some(local), true) = (&self.local, self.shares) else {
+        let Some(local) = &self.local else { return };
+        if !self.shares() {
             return;
-        };
+        }
         match send_due(local, &self.sender, connect).await {
             Ok(Round {
                 sent,

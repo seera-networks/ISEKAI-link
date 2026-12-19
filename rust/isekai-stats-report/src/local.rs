@@ -219,9 +219,21 @@ impl Local {
             .unwrap_or_default())
     }
 
-    /// Adds `counted` to the totals, and, when `sharing`, to `today`'s unsent
-    /// counts. Days too old to be taken any more are dropped on the way.
-    pub fn record(&self, counted: &Counts, today: Date, sharing: bool) -> anyhow::Result<()> {
+    /// Adds `counted` to the totals, and -- if the record says this
+    /// application shares -- to `today`'s unsent counts. Days too old to be
+    /// taken any more are dropped on the way.
+    ///
+    /// **Whether to share is read here, under the lock**, not remembered by
+    /// the caller: `--share-stats off` takes the same lock to forget the choice
+    /// and the unsent days, so a long run that started while sharing cannot
+    /// write a day back after it (§4.4).
+    ///
+    /// **Each count lands once.** `Ok` means the totals took `counted`; the
+    /// caller then treats it as kept, and does not offer it again. So an
+    /// unsent day that cannot be written after the totals were is logged and
+    /// left short, rather than returned as an error and added to the totals a
+    /// second time on the next try.
+    pub fn record(&self, counted: &Counts, today: Date) -> anyhow::Result<()> {
         if counted.is_empty() {
             return Ok(());
         }
@@ -230,23 +242,32 @@ impl Local {
             totals.since.get_or_insert_with(|| day(today));
             totals.groups.add(counted);
             write(&self.totals_path(), &totals)?;
-            if sharing {
-                let path = self.path("pending");
-                let mut pending: Pending = read(&path)?.unwrap_or_default();
-                pending
-                    .days
-                    .entry(day(today))
-                    .or_insert_with(|| Day {
-                        report_id: report_id(),
-                        groups: Counts::default(),
-                    })
-                    .groups
-                    .add(counted);
-                drop_old(&mut pending, today);
-                write(&path, &pending)?;
+            let shares = read::<Consent>(&self.path("consent"))
+                .ok()
+                .flatten()
+                .is_some_and(|c| c.version == isekai_privacy::stats::VERSION);
+            if shares && let Err(e) = self.add_pending(counted, today) {
+                tracing::warn!("today's usage counts were not kept for sending: {e:#}");
             }
             Ok(())
         })
+    }
+
+    /// Adds `counted` to `today`'s unsent day. Under the lock.
+    fn add_pending(&self, counted: &Counts, today: Date) -> anyhow::Result<()> {
+        let path = self.path("pending");
+        let mut pending: Pending = read(&path)?.unwrap_or_default();
+        pending
+            .days
+            .entry(day(today))
+            .or_insert_with(|| Day {
+                report_id: report_id(),
+                groups: Counts::default(),
+            })
+            .groups
+            .add(counted);
+        drop_old(&mut pending, today);
+        write(&path, &pending)
     }
 
     /// Changes the unsent days under the lock: for sending, which takes some
@@ -376,8 +397,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::at(dir.path(), "portal-client");
         let some = counts(json!({ "path": { "switched": 2 } }));
-        local.record(&some, TODAY, false).unwrap();
-        local.record(&some, TODAY, false).unwrap();
+        local.record(&some, TODAY).unwrap();
+        local.record(&some, TODAY).unwrap();
         assert_eq!(
             local.totals().unwrap().groups,
             counts(json!({ "path": { "switched": 4 } }))
@@ -385,7 +406,8 @@ mod tests {
         assert_eq!(local.totals().unwrap().since.as_deref(), Some("2026-12-19"));
         assert_eq!(local.pending().unwrap(), Pending::default());
 
-        local.record(&some, TODAY, true).unwrap();
+        local.share(Language::English).unwrap();
+        local.record(&some, TODAY).unwrap();
         let pending = local.pending().unwrap();
         assert_eq!(pending.days.len(), 1);
         assert_eq!(pending.days["2026-12-19"].groups, some);
@@ -395,12 +417,13 @@ mod tests {
     fn a_day_keeps_its_report_id_and_each_day_has_its_own() {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::at(dir.path(), "portal-client");
+        local.share(Language::English).unwrap();
         let some = counts(json!({ "path": { "switched": 1 } }));
-        local.record(&some, TODAY, true).unwrap();
+        local.record(&some, TODAY).unwrap();
         let first = local.pending().unwrap().days["2026-12-19"]
             .report_id
             .clone();
-        local.record(&some, TODAY, true).unwrap();
+        local.record(&some, TODAY).unwrap();
         let pending = local.pending().unwrap();
         assert_eq!(pending.days["2026-12-19"].report_id, first);
         assert_eq!(
@@ -415,7 +438,7 @@ mod tests {
         );
 
         local
-            .record(&some, TODAY + time::Duration::days(1), true)
+            .record(&some, TODAY + time::Duration::days(1))
             .unwrap();
         let pending = local.pending().unwrap();
         assert_ne!(pending.days["2026-12-20"].report_id, first);
@@ -425,14 +448,15 @@ mod tests {
     fn days_older_than_the_server_takes_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::at(dir.path(), "portal-client");
+        local.share(Language::English).unwrap();
         let some = counts(json!({ "path": { "switched": 1 } }));
         local
-            .record(&some, TODAY - time::Duration::days(8), true)
+            .record(&some, TODAY - time::Duration::days(8))
             .unwrap();
         local
-            .record(&some, TODAY - time::Duration::days(7), true)
+            .record(&some, TODAY - time::Duration::days(7))
             .unwrap();
-        local.record(&some, TODAY, true).unwrap();
+        local.record(&some, TODAY).unwrap();
         let days: Vec<String> = local.pending().unwrap().days.into_keys().collect();
         assert_eq!(days, ["2026-12-12", "2026-12-19"]);
     }
@@ -443,12 +467,18 @@ mod tests {
         let local = Local::at(dir.path(), "portal-client");
         local.share(Language::Japanese).unwrap();
         local
-            .record(&counts(json!({ "path": { "switched": 1 } })), TODAY, true)
+            .record(&counts(json!({ "path": { "switched": 1 } })), TODAY)
             .unwrap();
         local.stop_sharing().unwrap();
         assert_eq!(local.choice().unwrap(), Choice::Off);
         assert_eq!(local.pending().unwrap(), Pending::default());
         assert!(!local.totals().unwrap().groups.is_empty());
+        // **A run that started while sharing writes no day back** after the
+        // choice was withdrawn: the record is read when the counts are kept.
+        local
+            .record(&counts(json!({ "path": { "switched": 1 } })), TODAY)
+            .unwrap();
+        assert_eq!(local.pending().unwrap(), Pending::default());
         local.reset_totals().unwrap();
         assert_eq!(local.totals().unwrap(), Totals::default());
     }
@@ -462,8 +492,9 @@ mod tests {
             for _ in 0..8 {
                 s.spawn(|| {
                     let local = Local::at(dir.path(), "portal-client");
+                    local.share(Language::English).unwrap();
                     for _ in 0..25 {
-                        local.record(&one, TODAY, true).unwrap();
+                        local.record(&one, TODAY).unwrap();
                     }
                 });
             }

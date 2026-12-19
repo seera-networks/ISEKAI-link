@@ -521,12 +521,15 @@ async fn main() -> anyhow::Result<()> {
     portal_core::shutdown::leave(code).await
 }
 
-/// Whether this run is not a person's: an `--agent` task, or an enrolment
-/// (`--enroll`, a Provisioning Key). Such a run keeps no usage counts and
-/// sends none (`docs/usage_stats_plan.md` §4.5) -- it is often CI, and what it
-/// kept would go out with the next run of whoever uses this machine.
+/// Whether this run keeps no usage counts and sends none
+/// (`docs/usage_stats_plan.md` §4.5): an `--agent` task or an enrolment
+/// (`--enroll`, a Provisioning Key), which is not a person's run and is often
+/// CI, so what it kept would go out with the next run of whoever uses this
+/// machine; or a run that only prints a template, which is no use of the
+/// service and has not been asked about the policy at all.
 fn unattended(args: &Args) -> bool {
-    args.agent
+    prints_a_template_only(args)
+        || args.agent
         || args.enroll
         || args.provisioning_key_file.is_some()
         || std::env::var_os(portal_core::ci::PROVISIONING_KEY_VAR).is_some()

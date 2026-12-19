@@ -32,6 +32,9 @@ pub const SCHEMA: u64 = 1;
 /// `Retry-After` for.
 pub const PAUSE_AFTER_FAILURE: i64 = 3600;
 
+/// How long one report may take to be answered, connecting included.
+pub const ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// The longest `Retry-After` obeyed. The server sends at most an hour; a
 /// larger one is a mistake, and a day is only taken for a week.
 const LONGEST_WAIT: i64 = 6 * 3600;
@@ -109,7 +112,13 @@ pub async fn send<T: ControlPlaneTransport>(transport: &T, report: &Report) -> O
         }
     };
     let headers = [("content-type".to_owned(), "application/json".to_owned())];
-    match transport.send("POST", PATH, &headers, body).await {
+    // **Bounded**, because the transport is not: a control plane that takes
+    // the connection and never answers would otherwise hold the round -- and
+    // with it a long run's flushing -- for good.
+    let answer = tokio::time::timeout(ANSWER_WITHIN, transport.send("POST", PATH, &headers, body))
+        .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("no answer within {ANSWER_WITHIN:?}")));
+    match answer {
         Err(e) => Outcome::Later {
             wait: PAUSE_AFTER_FAILURE,
             why: format!("{e:#}"),
@@ -420,13 +429,48 @@ mod tests {
         assert_eq!(body["report_id"], "0".repeat(32));
     }
 
+    /// A transport that takes the request and never answers.
+    struct Silent;
+    impl ControlPlaneTransport for Silent {
+        async fn send(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[(String, String)],
+            _: Vec<u8>,
+        ) -> anyhow::Result<HttpResponse> {
+            std::future::pending().await
+        }
+    }
+
+    /// **A server that never answers does not hold the round**: the report
+    /// is kept for later, as for no answer at all.
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_server_is_given_up_on() {
+        let report = sender().report(
+            "2026-12-18",
+            &Day {
+                report_id: "0".repeat(32),
+                groups: counts(json!({ "path": { "switched": 1 } })),
+            },
+        );
+        assert!(matches!(
+            send(&Silent, &report).await,
+            Outcome::Later {
+                wait: PAUSE_AFTER_FAILURE,
+                ..
+            }
+        ));
+    }
+
     fn with_days(local: &Local, days: &[&str]) {
+        local.share(isekai_privacy::Language::English).unwrap();
         for d in days {
             let date =
                 time::Date::parse(d, time::macros::format_description!("[year]-[month]-[day]"))
                     .unwrap();
             local
-                .record(&counts(json!({ "path": { "switched": 1 } })), date, true)
+                .record(&counts(json!({ "path": { "switched": 1 } })), date)
                 .unwrap();
         }
     }
