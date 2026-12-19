@@ -307,6 +307,10 @@ async fn main() -> eframe::Result<()> {
     // `MyApp::exit_when_stopped`.
     let gave_up: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
+    // The usage statistics' run, started by the window past the privacy
+    // policy and ended here once the window has closed.
+    let usage = camera_ui::usage::Ending::default();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 1000.0]),
         ..Default::default()
@@ -327,6 +331,7 @@ async fn main() -> eframe::Result<()> {
                 camera,
                 mjpeg_tx_holder,
                 Arc::clone(&p2p_finished),
+                usage.clone(),
             );
             app.open_on_start = accepted;
             app.exit_when_stopped = accepted;
@@ -335,6 +340,8 @@ async fn main() -> eframe::Result<()> {
         }),
     );
     tracing::debug!("eframe exited, stopping camera task");
+    // Before the drain below: a report on its way uses the same msquic.
+    usage.finish().await;
     is_terminated.store(true, Ordering::Relaxed);
     camera_task_handle.await.unwrap();
     tracing::debug!("camera task finished");
@@ -627,6 +634,8 @@ struct MyApp {
     /// The privacy policy, until it has been agreed to. Nothing else in the
     /// window is reachable while it has not been.
     consent: camera_ui::ConsentGate,
+    /// The usage statistics: asked once, then in their own section.
+    usage: camera_ui::usage::UsagePanel,
 
     /// Press Open and Start on the first frame, as `--accept-privacy-policy`
     /// asks. Cleared once acted on, so closing by hand stays closed.
@@ -659,6 +668,7 @@ impl MyApp {
         camera: capture::Handle,
         mjpeg_tx_holder: Arc<Mutex<Option<tokio::sync::mpsc::Sender<Bytes>>>>,
         p2p_finished: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+        usage: camera_ui::usage::Ending,
     ) -> Self {
         Self {
             reg,
@@ -696,6 +706,12 @@ impl MyApp {
             scanning: Arc::new(AtomicBool::new(false)),
             log: "Ready.".to_string(),
             consent: camera_ui::ConsentGate::new(APP, japanese),
+            usage: camera_ui::usage::UsagePanel::new(
+                APP,
+                env!("CARGO_PKG_VERSION"),
+                japanese,
+                usage,
+            ),
             open_on_start: false,
             exit_when_stopped: false,
             gave_up: Arc::new(Mutex::new(None)),
@@ -1536,6 +1552,8 @@ impl eframe::App for MyApp {
             return;
         }
         let ctx = ui.ctx().clone();
+        self.usage.start(&self.proxy_url);
+        self.usage.windows(&ctx);
         // ✅ 新しいフレーム受信（最新のみ使う）
         // Drain first, convert once: converting inside the drain loop livelocks
         // when one conversion takes longer than the camera period — a new frame
@@ -1652,6 +1670,12 @@ impl eframe::App for MyApp {
                     // ✅ ログ表示
                     ui.label("Log:");
                     ui.text_edit_multiline(&mut self.log);
+
+                    ui.separator();
+
+                    egui::CollapsingHeader::new("Usage statistics")
+                        .default_open(false)
+                        .show(ui, |ui| self.usage.section(ui));
 
                     ui.separator();
 

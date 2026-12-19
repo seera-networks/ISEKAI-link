@@ -67,6 +67,24 @@ is kept per user, not per directory — so it is not something a different worki
 directory asks again. Accepting is recorded against a version: if the policy is
 revised, the next start asks once more.
 
+### Usage statistics, if you choose
+
+Right after the policy, each app asks once whether to share
+[usage statistics](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.en.md)
+([日本語](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.ja.md)):
+counts of how connections and pairing went, sent once a day for each finished
+day, with no account, Endpoint ID or address in them. The explainer is shown in
+full, and *See what would be sent* shows the report itself. **Nothing is shared
+unless you press *Share*.** Closing the question without answering asks again
+at the next start; *Don't share* does not ask again.
+
+Change it later under *Usage statistics* in the window. That section also shows
+what is waiting to be sent, and what the app has counted on this machine since
+it started keeping totals, which it does whether or not you share; *Forget the
+totals* clears them. The camera and the viewer are asked separately. If the
+explainer is revised to send something new, an app that was sharing stops and
+asks again.
+
 ---
 
 ## 1. Sign in, once per machine
@@ -346,6 +364,12 @@ pinning viewers later can trust a history issued before then. For the viewer,
 hands the history over beside the connection. So after *Rotate key*, connect
 once, and once more after a quarter of an hour. The viewer holds no
 certificate, so its history goes to the proxy without a statement about one.
+
+Each app also keeps its usage statistics in the per-user configuration
+directory, beside the privacy consent: `{app}-stats-totals.json` (the totals),
+`{app}-stats-consent.json` (the choice to share), `{app}-stats-asked.json` (that
+the question was answered "no") and, while sharing, `{app}-stats-pending.json`
+(the days not sent yet), with `{app}` being `camera-server` or `camera-client`.
 
 The viewer also keeps `camera-peers.json` in the per-user configuration directory, beside
 the privacy consent: the cameras it paired with, how far each camera's key has
