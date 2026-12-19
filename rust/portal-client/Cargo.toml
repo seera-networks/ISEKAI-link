@@ -13,6 +13,10 @@ isekai-p2p = { workspace = true }
 # `--stats`: what this run counted, printed as it exits. Counting itself is on
 # through `portal-core`'s default `stats` feature.
 isekai-stats = { workspace = true }
+# Keeping the usage totals, and sharing them when chosen (`--share-stats`).
+isekai-stats-report = { workspace = true }
+# The control-plane transport a usage report goes out on, made fresh for it.
+isekai-p2p-core = { workspace = true, features = ["msquic"] }
 # Watching the peer connection for its own end (`closed`).
 msquic-async = { workspace = true }
 anyhow = { workspace = true }
