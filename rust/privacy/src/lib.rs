@@ -23,6 +23,8 @@
 //! then a matter of editing the documents and bumping the constant; every
 //! application asks again on its next start.
 
+pub mod stats;
+
 use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
@@ -32,7 +34,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Bump it whenever the documents change in a way a person would want to know
 /// about. A test keeps it in step with what the documents themselves say.
-pub const VERSION: &str = "2026-12-13";
+pub const VERSION: &str = "2026-12-19";
 
 /// Where the authoritative copy of the Japanese text lives.
 ///

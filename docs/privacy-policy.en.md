@@ -1,6 +1,6 @@
 # ISEKAI link Privacy Policy
 
-Version: 2026-12-13
+Version: 2026-12-19
 
 ## 1. Who we are
 
@@ -103,15 +103,63 @@ shown and kept on that device only, and is not sent to us.
 
 The service uses no third-party push notification, advertising, analytics, or
 crash and error reporting service. We do not send your information to third
-parties for any of those purposes.
+parties for any of those purposes. The usage statistics in section 3.7, if you
+choose to share them, go to our own servers only, never to a third-party
+analytics service.
+
+### 3.7 Usage statistics (only if you choose to share them)
+
+The applications count, on your device, things such as how often a connection
+succeeded and how often it moved onto a direct path (section 8). **Only if you
+choose to share them, for each application separately**, that application
+sends us one day's totals, once a day. Nothing is sent by default, and every
+feature works without sharing.
+
+Only the following is sent. The full list of what is counted is in "ISEKAI link
+usage statistics" (https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.en.md), which the applications show
+before you choose to share.
+
+- the date counted (UTC; no time of day)
+- the application and its version, the kind of OS (`linux`, `macos`,
+  `windows`, `android` or `ios`; not the OS version or the device model), and
+  the kind of CPU
+- for each item, that day's count, and durations counted into fixed ranges
+- a random number used only so that one report is not counted twice (it
+  changes every day and does not identify the device)
+
+No IP address, host name or URL, no device identifier or other identifier, no
+pairing code, no account or organisation identifier, no email address, no
+per-device or per-installation identifier, no name, address or content of a
+service a portal forwards, no video, no error text and no record of individual
+connections is sent.
+
+- A report carries neither your account's token nor your device's signature,
+  and is sent on a connection separate from all other traffic.
+- Our server uses the IP address a report comes from only to limit how many
+  reports it takes in a short time, and neither stores nor logs it.
+- **However, where the combination of version, OS and CPU is rare, one day's
+  report may be guessed to come from the same device as another's.** We make
+  that harder by keeping received reports for a short time (section 7) and by
+  leaving combinations with few reports out when the totals are made.
+- The totals are statistics with combinations of few reports left out, in a
+  form that identifies no person or device. We may publish them as figures on
+  how ISEKAI link is used.
+- Unattended jobs (agent runs, registration from CI) send nothing and keep no
+  counts on the device, whatever was chosen.
+- When you stop sharing, the values not yet sent are deleted from the device.
+- The statistics are used only to see trends, never to decide how the service
+  behaves (such as which relay to use).
 
 ## 4. Why we use it
 
 1. To provide the service: authentication, device registration, connection
    brokering and relaying video.
 2. To prevent abuse and keep the service secure.
-3. To investigate faults and improve quality.
+3. To investigate faults and improve quality, including by analysing the
+   usage statistics in section 3.7.
 4. To meet legal obligations.
+5. To publish totals of the usage statistics, in a form that identifies no
+   person or device (section 3.7).
 
 ## 5. Video, and what you forward
 
@@ -189,9 +237,9 @@ data-protection regime of the country the data is transferred to, an outline of
 the measures the recipient takes, and how often and by what means we review
 them.
 
-**The information in sections 3.2 to 3.5 — device information, connection
-information, video and operational logs — is not transferred to any third party
-in a foreign country.**
+**The information in sections 3.2 to 3.5 and 3.7 — device information,
+connection information, video, operational logs and usage statistics — is not
+transferred to any third party in a foreign country.**
 
 ## 7. How long we keep it
 
@@ -202,6 +250,8 @@ in a foreign country.**
 | Connection logs | 3 years from collection |
 | Video, and what a portal forwards | not retained — relayed only |
 | Records of which unattended job registered which device | 3 years from collection |
+| Usage statistics reports (section 3.7) | 90 days from the day they cover |
+| Usage statistics totals (with combinations of few reports left out, identifying no person or device; section 3.7) | kept without a set period |
 
 ## 8. What stays on your device
 
@@ -214,9 +264,16 @@ The following is stored on your device and not sent to us:
 - your Auth0 access and refresh tokens
 - settings such as which servers to connect to
 - your agreement to this policy, and which version of it you agreed to
+- for usage statistics (section 3.7): each application's running totals, and
+  whether you chose to share them, with the version of the explainer shown
+  when you did. The totals are counted whether or not you share them
 - for portal: the list of services a portal-server offers and the addresses
   behind them, the policy a gateway is willing to apply, and any key or ticket
   you were given to let a job in
+
+In addition, if you choose to share usage statistics, the daily values not yet
+sent are stored on the device. Unlike everything listed above, those are sent
+to us, as section 3.7 describes.
 
 Signing out of an application deletes the Auth0 tokens from that device.
 
@@ -267,7 +324,7 @@ reasons.
   A connection that goes through a relay uses the one the service assigns to
   it, which may be in either country.
 - **Countries in which personal data is handled**: the information in sections
-  3.2 to 3.5 is handled in Japan and, for connections that go through our relay
+  3.2 to 3.5 and 3.7 is handled in Japan and, for connections that go through our relay
   in the United States, in **the United States**. The account information in
   section 3.1 is held primarily in the Japan region by our authentication
   provider, and may also be handled in **the United States, Germany and
