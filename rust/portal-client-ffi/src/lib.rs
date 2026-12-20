@@ -937,6 +937,7 @@ pub struct PortalSession {
     // the flip: `wait_for` returns immediately if it already happened.
     closed: watch::Receiver<bool>,
     local_port: u16,
+    forwards: Vec<ServiceForward>,
 }
 
 impl PortalSession {
@@ -988,8 +989,15 @@ impl PortalSession {
 
 #[uniffi::export]
 impl PortalSession {
+    /// The first forward's port: the only one, for a session from [`connect`].
     pub fn local_port(&self) -> u16 {
         self.local_port
+    }
+
+    /// Every service this session forwards, with the port it was bound to
+    /// (so a `0` asked for reads back as the port picked), in the order asked.
+    pub fn forwards(&self) -> Vec<ServiceForward> {
+        self.forwards.clone()
     }
 
     /// Whether the session has already ended on its own — a revoked Grant, or
@@ -1081,9 +1089,70 @@ pub fn connect(
     observer: Option<Box<dyn SessionObserver>>,
     listen_port: u16,
 ) -> Result<Arc<PortalSession>, PortalError> {
+    let forwards = vec![ServiceForward {
+        service: config.service.clone(),
+        port: listen_port,
+    }];
+    connect_forwards(
+        config,
+        refresh_token,
+        access_token_expires_at_unix,
+        observer,
+        forwards,
+    )
+}
+
+/// [`connect`], forwarding **several services over the one connection**, each
+/// on a local port of its own.
+///
+/// Possible without anything new on the wire: every forwarded TCP connection
+/// names its service in its own open request (`portal_core::client`'s
+/// `forward_one`), so one peer connection already carries as many services as
+/// the server offers. What this adds is only more than one listener on this
+/// side. `config.service` is not read: `forwards` says which services.
+///
+/// **One session, not one per service**, so there is one relay leg, one
+/// direct path and one token renewal however many services are shared, and
+/// they all come and go together: a network change ends them all and one
+/// reconnect brings them all back.
+///
+/// Refused before anything goes on the network: an empty list, a blank
+/// service, the same fixed port twice, and a fixed port already taken
+/// ([`PortalError::PortInUse`] names the first such port). If a port is taken
+/// in the moment between that check and the real bind, the listeners already
+/// bound are closed with the session and the error is the same.
+///
+/// The observer's `Forwarding` detail is the **first** forward's port, as it
+/// is for [`connect`]; [`PortalSession::forwards`] has them all.
+#[uniffi::export]
+pub fn connect_services(
+    config: PortalConfig,
+    refresh_token: Option<String>,
+    access_token_expires_at_unix: u64,
+    observer: Option<Box<dyn SessionObserver>>,
+    forwards: Vec<ServiceForward>,
+) -> Result<Arc<PortalSession>, PortalError> {
+    connect_forwards(
+        config,
+        refresh_token,
+        access_token_expires_at_unix,
+        observer,
+        forwards,
+    )
+}
+
+fn connect_forwards(
+    config: PortalConfig,
+    refresh_token: Option<String>,
+    access_token_expires_at_unix: u64,
+    observer: Option<Box<dyn SessionObserver>>,
+    forwards: Vec<ServiceForward>,
+) -> Result<Arc<PortalSession>, PortalError> {
     check_narrowing(&config).map_err(PortalError::Connect)?;
-    let local = SocketAddr::from(([127, 0, 0, 1], listen_port));
-    check_port_free(local)?;
+    let forwards = check_forwards(forwards)?;
+    for f in &forwards {
+        check_port_free(SocketAddr::from(([127, 0, 0, 1], f.port)))?;
+    }
     // After the refusals above, which is what lets them be tested without a
     // key file.
     let endpoint = this_endpoint()?;
@@ -1112,7 +1181,6 @@ pub fn connect(
     // `register: false`, always -- see this function's own doc comment for
     // the stuck-key gap that leaves open.
     let cfg = build_p2p_config(&config, endpoint, false, auth0);
-    let service = config.service.clone();
     let peer = (!config.expected_endpoint.is_empty()).then_some(config.expected_endpoint.clone());
 
     let peers = match portal_core::session::peer_store() {
@@ -1146,7 +1214,7 @@ pub fn connect(
         }
     };
 
-    let local_port = runtime.block_on({
+    let bound_forwards = runtime.block_on({
         let shutdown = shutdown.clone();
         let observer = observer.clone();
         async move {
@@ -1185,21 +1253,44 @@ pub fn connect(
             })?;
 
             let conn = connected.peer.connection().clone();
-            // Checked free above, but another app can still take it while
-            // the session was being set up: report that the same way.
-            let bound = portal_core::client::forward(conn, local, service, shutdown.clone())
+            let mut bound = Vec::with_capacity(forwards.len());
+            for f in &forwards {
+                let local = SocketAddr::from(([127, 0, 0, 1], f.port));
+                // Checked free above, but another app can still take it while
+                // the session was being set up: report that the same way.
+                let result = portal_core::client::forward(
+                    conn.clone(),
+                    local,
+                    f.service.clone(),
+                    shutdown.clone(),
+                )
                 .await
                 .map_err(|e| match e.downcast_ref::<std::io::Error>() {
                     Some(io) if io.kind() == std::io::ErrorKind::AddrInUse => {
-                        PortalError::PortInUse(listen_port)
+                        PortalError::PortInUse(f.port)
                     }
                     _ => PortalError::Connect(format!("{e:#}")),
-                })?;
+                });
+                match result {
+                    Ok(addr) => bound.push(ServiceForward {
+                        service: f.service.clone(),
+                        port: addr.port(),
+                    }),
+                    Err(e) => {
+                        // The listeners bound so far go with the session,
+                        // and the session is reported closed to the proxy
+                        // rather than left to its lease.
+                        shutdown.cancel();
+                        connected.close().await;
+                        return Err(e);
+                    }
+                }
+            }
 
             tell(
                 &observer,
                 SessionState::Forwarding,
-                bound.port().to_string(),
+                bound[0].port.to_string(),
             );
 
             // Both ways this can end without us: the proxy withdrawing the
@@ -1288,7 +1379,7 @@ pub fn connect(
                 let _ = closed_tx.send(true);
             });
 
-            Ok::<u16, PortalError>(bound.port())
+            Ok::<Vec<ServiceForward>, PortalError>(bound)
         }
     })?;
 
@@ -1296,8 +1387,49 @@ pub fn connect(
         runtime: Mutex::new(Some(runtime)),
         shutdown,
         closed: closed_rx,
-        local_port,
+        local_port: bound_forwards[0].port,
+        forwards: bound_forwards,
     }))
+}
+
+/// One service to forward, and the local port (127.0.0.1 only) to forward it
+/// from. `0` picks a free port; [`PortalSession::forwards`] says which.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct ServiceForward {
+    pub service: String,
+    pub port: u16,
+}
+
+/// Trims each service and refuses what cannot be forwarded: nothing at all, a
+/// blank service, or one fixed port asked for twice (the second bind would
+/// fail after the session was set up). The same service on two ports is
+/// allowed: it is only two doors to one thing.
+fn check_forwards(forwards: Vec<ServiceForward>) -> Result<Vec<ServiceForward>, PortalError> {
+    if forwards.is_empty() {
+        return Err(PortalError::Connect("no service to forward".to_owned()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    forwards
+        .into_iter()
+        .map(|f| {
+            let service = f.service.trim().to_owned();
+            if service.is_empty() {
+                return Err(PortalError::Connect(
+                    "a service to forward has no name".to_owned(),
+                ));
+            }
+            if f.port != 0 && !seen.insert(f.port) {
+                return Err(PortalError::Connect(format!(
+                    "local port {} is asked for twice",
+                    f.port
+                )));
+            }
+            Ok(ServiceForward {
+                service,
+                port: f.port,
+            })
+        })
+        .collect()
 }
 
 /// Fails fast on a fixed port that is already taken. Binds and drops a
@@ -1379,6 +1511,67 @@ mod tests {
             device_name: String::new(),
             protocols: Vec::new(),
         }
+    }
+
+    fn fwd(service: &str, port: u16) -> ServiceForward {
+        ServiceForward {
+            service: service.into(),
+            port,
+        }
+    }
+
+    /// Several services, a picked port among them, and the same service on
+    /// two ports all pass, trimmed and in the order asked.
+    #[test]
+    fn several_forwards_pass_in_order() {
+        let asked = vec![
+            fwd(" ssh ", 8022),
+            fwd("lemonade", 0),
+            fwd("ssh", 2222),
+            fwd("x", 0),
+        ];
+        let checked = check_forwards(asked).unwrap();
+        assert_eq!(
+            checked,
+            vec![
+                fwd("ssh", 8022),
+                fwd("lemonade", 0),
+                fwd("ssh", 2222),
+                fwd("x", 0)
+            ]
+        );
+    }
+
+    /// Each refused before anything is dialed: these would otherwise fail
+    /// only after a whole session had been set up.
+    #[test]
+    fn forwards_that_cannot_all_bind_are_refused() {
+        assert!(check_forwards(Vec::new()).is_err());
+        assert!(check_forwards(vec![fwd("  ", 8022)]).is_err());
+        let twice = check_forwards(vec![fwd("ssh", 8022), fwd("lemonade", 8022)])
+            .expect_err("one port, two services");
+        assert!(twice.to_string().contains("8022"), "{twice}");
+    }
+
+    /// `connect_services` refuses a taken port the way `connect` does, before
+    /// it needs a key file -- naming the port that is taken.
+    #[test]
+    fn a_taken_port_among_several_is_named() {
+        let taken = std::net::TcpListener::bind(addr(0)).unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let refused = connect_services(
+            a_config(),
+            None,
+            0,
+            None,
+            vec![fwd("ssh", 0), fwd("lemonade", port)],
+        )
+        .err()
+        .expect("the port is taken");
+        assert!(
+            matches!(refused, PortalError::PortInUse(p) if p == port),
+            "{refused}"
+        );
     }
 
     /// Empty asks for the ceiling, and the protocol this app uses is in a
