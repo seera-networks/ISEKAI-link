@@ -3206,6 +3206,7 @@ dependencies = [
  "isekai-privacy",
  "isekai-stats",
  "rand 0.8.8",
+ "rustix 1.1.6",
  "serde",
  "serde_json",
  "tempfile",

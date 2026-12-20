@@ -162,8 +162,7 @@ impl Local {
             .write(true)
             .open(&path)
             .with_context(|| format!("failed to open {}", path.display()))?;
-        lock.lock()
-            .with_context(|| format!("failed to lock {}", path.display()))?;
+        hold(&lock).with_context(|| format!("failed to lock {}", path.display()))?;
         let out = f();
         // Released when `lock` is dropped; said here so it is not moved
         // above `f` by accident.
@@ -376,6 +375,27 @@ fn remove(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Takes the exclusive OS lock on `file`, waiting for it; released when the
+/// file is closed.
+///
+/// **Not std's `File::lock` on unix** (#558): std implements it only for some
+/// unix targets, and on the others -- **Android among them** -- it answers
+/// "lock() not supported", so every app there failed at its first read and
+/// kept nothing. `flock` is what std uses where it does implement it, so the
+/// lock is the same one: per open file, and two runs of the same app on a
+/// desktop exclude each other as before. Taken here on every unix target, not
+/// only on Android, so the host tests run the code the phones run.
+#[cfg(unix)]
+fn hold(file: &File) -> std::io::Result<()> {
+    rustix::fs::flock(file, rustix::fs::FlockOperation::LockExclusive).map_err(Into::into)
+}
+
+/// Windows: std's `File::lock`, which is `LockFileEx` there.
+#[cfg(not(unix))]
+fn hold(file: &File) -> std::io::Result<()> {
+    file.lock()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +405,31 @@ mod tests {
 
     fn counts(v: serde_json::Value) -> Counts {
         serde_json::from_value(v).unwrap()
+    }
+
+    /// **The lock is taken, and it excludes** (#558): while one open of the
+    /// lock file holds it, another open in the same process cannot take it,
+    /// as another run could not, and it is let go afterwards. On unix this is
+    /// the `flock` the phones take too, where std's `File::lock` answered
+    /// "not supported".
+    #[test]
+    fn the_lock_is_held_while_f_runs() {
+        fn try_take(path: &Path) -> bool {
+            let other = OpenOptions::new().write(true).open(path).unwrap();
+            #[cfg(unix)]
+            let taken =
+                rustix::fs::flock(&other, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+                    .is_ok();
+            #[cfg(not(unix))]
+            let taken = other.try_lock().is_ok();
+            taken
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::at(dir.path(), "portal-client");
+        let path = dir.path().join("portal-client-stats.lock");
+        let taken = local.locked(|| Ok(try_take(&path))).unwrap();
+        assert!(!taken, "a second open took the lock while it was held");
+        assert!(try_take(&path), "the lock was not let go");
     }
 
     /// **An unattended run writes nothing here**, not even the lock, when it

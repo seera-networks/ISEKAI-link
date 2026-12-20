@@ -28,6 +28,11 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 time = { workspace = true, features = ["macros"] }
 
+# The files' lock on unix (`local::hold`, #558): std's `File::lock` answers
+# "not supported" on Android. Already in both lockfiles, through `tempfile`.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = { workspace = true }
 # Paused time, so the test of a server that never answers does not wait out

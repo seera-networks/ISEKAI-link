@@ -499,7 +499,9 @@ S0 の時点で未決だった点は、S3 でサーバー側（ISEKAI-link-serve
   `isekai_privacy::Consent` と同じ形で、説明文書の版を記録する）、
   `{app}-stats-pending.json`（送っていない日ごとの値と `report_id`）。更新はどれも
   `{app}-stats.lock` を排他でとって、読んで、足して、一時ファイルに書いてから
-  置き換える。
+  置き換える。ロックは unix では `flock`、Windows では `LockFileEx`。std の
+  `File::lock` は Android では「not supported」を返すので、unix では使わない
+  （#558）。
 - **数えた値を足す時機:** 実行の終わりと、動いている間は 10 分ごと。長く動く
   プロセスでも、値はおおむね数えた日（UTC）に入る。
 - **送るかどうかは、足すたび・送るたびに記録を読み直す。** 足すときはロックの中で
