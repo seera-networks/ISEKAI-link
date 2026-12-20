@@ -8,6 +8,20 @@ inputs:
     description: Passed through to Swatinem/rust-cache.
     required: false
     default: rust
+  # **Saved from `main` only, by default.** A cache saved by a pull request
+  # (`refs/pull/N/merge`) or a branch can be restored by that ref alone, so
+  # each one was a private copy -- 0.1 to 0.7 GB a job -- that nothing else
+  # could use. Together they held the repository over its 10 GB, and GitHub
+  # evicts the least recently used entries to get back under: the vcpkg
+  # store `camera-apps.yml` keeps, read by one job, went first, and Windows
+  # rebuilt OpenCV for an hour on the next run. Pull requests and branches
+  # still restore `main`'s.
+  save-if:
+    description: >
+      Passed through to Swatinem/rust-cache. `true` only for a workflow that
+      never runs on `main`, whose cache would otherwise never be saved.
+    required: false
+    default: ${{ github.ref == 'refs/heads/main' }}
 
 runs:
   using: composite
@@ -68,3 +82,4 @@ runs:
       with:
         workspaces: ${{ inputs.workspaces }}
         key: ${{ steps.pins.outputs.submodules }}
+        save-if: ${{ inputs.save-if }}

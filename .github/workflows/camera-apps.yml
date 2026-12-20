@@ -330,9 +330,21 @@ jobs:
           if (-not $rev) { $rev = "image-$env:ImageVersion" }
           Write-Host "vcpkg port tree: $rev"
           "rev=$rev" | Out-File -Append $env:GITHUB_OUTPUT
-      - name: Cache the vcpkg binaries (Windows)
+      #
+      # **Saved from `main` only, and restored everywhere.** A store saved by
+      # a pull request can be restored by that pull request alone. That is
+      # how the store for a new vcpkg revision ended up where `main` could not
+      # see it, so `main` fell back to the old one -- `Restored 0 package(s)`
+      # -- and rebuilt; and each pull request that rebuilt kept a private
+      # 300 MB copy, which pushed the repository past its 10 GB and had this
+      # store evicted, the least used one in it (`Cache not found`). So
+      # restoring and saving are separate steps, and the save is a step of
+      # its own right after the install: it also keeps a store that a later
+      # step's failure would otherwise have thrown away.
+      - name: Restore the vcpkg binaries (Windows)
         if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        id: vcpkg-cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ github.workspace }}/vcpkg-cache
           key: vcpkg-opencv4-${{ runner.os }}-${{ env.OPENCV_VERSION }}-${{ steps.vcpkg-rev.outputs.rev }}
@@ -346,6 +358,16 @@ jobs:
           $env:VCPKG_BINARY_SOURCES = "clear;files,${{ github.workspace }}/vcpkg-cache,readwrite"
           & "$env:VCPKG_INSTALLATION_ROOT/vcpkg.exe" install opencv4:x64-windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      # Not on an exact hit: that store is already saved under this key, and
+      # a key is written once.
+      - name: Save the vcpkg binaries (Windows, main only)
+        if: >-
+          runner.os == 'Windows' && github.ref == 'refs/heads/main'
+          && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/vcpkg-cache
+          key: vcpkg-opencv4-${{ runner.os }}-${{ env.OPENCV_VERSION }}-${{ steps.vcpkg-rev.outputs.rev }}
       # `docs/Build.md`: the binding generator needs libclang 19 or newer
       # against MSVC 14.4x, or it stops at "STL1000: Unexpected compiler
       # version". Installed rather than taken from the image, whose LLVM is
