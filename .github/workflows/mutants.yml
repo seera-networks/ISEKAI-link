@@ -61,6 +61,10 @@ jobs:
       - uses: ./.github/actions/rust-cache
         with:
           workspaces: rust
+          # Pull requests only, so `main` never saves this job's cache: left
+          # at the action's default it would build from nothing every time.
+          # A copy per pull request is the price.
+          save-if: 'true'
 
       # Built rather than downloaded, to avoid taking a third-party action for
       # a two-minute compile that the cache above does not cover anyway.
