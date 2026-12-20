@@ -355,6 +355,8 @@ impl MyApp {
         let expected_endpoint = self.expected_endpoint.clone();
         let key_path = self.key_path.clone();
         let key_log = self.key_log.refresher();
+        // Where the usage statistics go, once this Proxy has answered (#559).
+        let usage_to = self.usage.destination();
 
         let handle = tokio::spawn(async move {
             // **A key rotation goes on here**, before the connect uses the
@@ -417,7 +419,12 @@ impl MyApp {
                 .map_err(anyhow::Error::from)
             };
             let session = match connect {
-                Ok(session) => session,
+                Ok(session) => {
+                    // The Proxy answered at this URL: the usage statistics,
+                    // if shared, go there and nowhere else (#559).
+                    usage_to.used(&cfg.proxy_url);
+                    session
+                }
                 Err(e) => {
                     shared.lock().unwrap().status = format!("connect error: {e:#}");
                     return;
@@ -676,6 +683,7 @@ impl MyApp {
         let plane = Arc::clone(&self.control_plane);
         let cameras = Arc::clone(&self.cameras);
         let status = Arc::clone(&self.pairing_status);
+        let usage_to = self.usage.destination();
         tokio::spawn(async move {
             let mut slot = plane.lock().await;
             let dir = match control_plane(&mut slot, &cfg).await {
@@ -687,6 +695,8 @@ impl MyApp {
             };
             match dir.reachable().await {
                 Ok(found) => {
+                    // The Proxy answered the list (#559).
+                    usage_to.used(&cfg.proxy_url);
                     *cameras.lock().unwrap() = Some(camera_core::one_per_camera(found));
                     *status.lock().unwrap() = None;
                 }
@@ -1066,7 +1076,7 @@ impl eframe::App for MyApp {
             return;
         }
         self.start_cross_checking();
-        self.usage.start(&self.proxy_url);
+        self.usage.start();
         self.usage.windows(ui.ctx());
         // **The connection ended on its own** -- refused, timed out, the proxy
         // let go: let go of it here too, keeping what it said, so the window

@@ -2,7 +2,9 @@
 //! (`docs/usage_stats_plan.md` §4.2, §4.4).
 //!
 //! - **At the start**, sends the finished days that are due (§4.4), in a task
-//!   of its own, so the run's own work does not wait.
+//!   of its own, so the run's own work does not wait -- or, for a window
+//!   that does not know its control plane yet ([`Destination`]), as soon as
+//!   one has answered.
 //! - **While it runs**, adds what was counted to the files every
 //!   [`FLUSH_EVERY`], so a long run that is killed loses at most that much,
 //!   and each count lands on the UTC day it was counted (to within that).
@@ -32,6 +34,44 @@ pub const FLUSH_EVERY: Duration = Duration::from_secs(600);
 
 /// How long [`Session::finish`] waits for a send still in flight (§4.4).
 pub const WAIT_AT_EXIT: Duration = Duration::from_secs(2);
+
+/// Where a run's reports go, once the application knows it (#559).
+///
+/// For a window whose Proxy URL field starts at a default nobody chose:
+/// sent to before anything was typed, a testbed's or a self-hosted
+/// control plane's reports went to production, and a refusal there paused
+/// sending for an hour. With this, **nothing is sent until the application
+/// says a control plane answered at a URL** ([`Self::used`]), and reports go
+/// to the last one that did -- never to a field being typed into.
+#[derive(Debug, Default)]
+pub struct Destination {
+    url: Mutex<Option<String>>,
+    changed: tokio::sync::Notify,
+}
+
+impl Destination {
+    /// A control plane answered at `url`: reports go there from now on, and
+    /// what is due is sent at once rather than at the next round.
+    pub fn used(&self, url: &str) {
+        let url = url.trim();
+        if url.is_empty() {
+            return;
+        }
+        {
+            let mut current = self.url.lock().unwrap_or_else(|e| e.into_inner());
+            if current.as_deref() == Some(url) {
+                return;
+            }
+            *current = Some(url.to_owned());
+        }
+        self.changed.notify_one();
+    }
+
+    /// Where reports go now; `None` before any control plane has answered.
+    pub fn get(&self) -> Option<String> {
+        self.url.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
 
 /// What a run does with its counts.
 pub struct Session {
@@ -153,6 +193,26 @@ impl Session {
         T: ControlPlaneTransport + Send + Sync + 'static,
         F: Fn() -> anyhow::Result<T> + Send + Sync + 'static,
     {
+        self.run(None, move |_: &str| connect());
+    }
+
+    /// [`Self::spawn`], sending only once `to` has a URL, and to the one it
+    /// has then: `connect` is given it. Until then the rounds send nothing
+    /// and make no connection, so nothing is paused either; when `to` is
+    /// first set, or changes, what is due goes at once.
+    pub fn spawn_to<T, F>(self: &Arc<Self>, to: Arc<Destination>, connect: F)
+    where
+        T: ControlPlaneTransport + Send + Sync + 'static,
+        F: Fn(&str) -> anyhow::Result<T> + Send + Sync + 'static,
+    {
+        self.run(Some(to), connect);
+    }
+
+    fn run<T, F>(self: &Arc<Self>, to: Option<Arc<Destination>>, connect: F)
+    where
+        T: ControlPlaneTransport + Send + Sync + 'static,
+        F: Fn(&str) -> anyhow::Result<T> + Send + Sync + 'static,
+    {
         if self.local.is_none() {
             return;
         }
@@ -161,12 +221,25 @@ impl Session {
         // still waits for its first round rather than aborting it unstarted.
         let first = self.busy.clone().try_lock_owned().ok();
         let task = tokio::spawn(async move {
-            me.round(&connect).await;
+            me.round(to.as_deref(), &connect).await;
             drop(first);
             let mut day = OffsetDateTime::now_utc().date();
             let mut send_at: Option<OffsetDateTime> = None;
             loop {
-                tokio::time::sleep(FLUSH_EVERY).await;
+                let moved = match &to {
+                    Some(to) => tokio::time::timeout(FLUSH_EVERY, to.changed.notified())
+                        .await
+                        .is_ok(),
+                    None => {
+                        tokio::time::sleep(FLUSH_EVERY).await;
+                        false
+                    }
+                };
+                if moved {
+                    let _busy = me.busy.lock().await;
+                    me.round(to.as_deref(), &connect).await;
+                    continue;
+                }
                 me.flush();
                 let now = OffsetDateTime::now_utc();
                 if now.date() != day {
@@ -178,7 +251,7 @@ impl Session {
                     _ => {
                         send_at = None;
                         let _busy = me.busy.lock().await;
-                        me.round(&connect).await;
+                        me.round(to.as_deref(), &connect).await;
                     }
                 }
             }
@@ -186,16 +259,24 @@ impl Session {
         *self.sending.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
     }
 
-    async fn round<T, F>(&self, connect: &F)
+    async fn round<T, F>(&self, to: Option<&Destination>, connect: &F)
     where
         T: ControlPlaneTransport,
-        F: Fn() -> anyhow::Result<T>,
+        F: Fn(&str) -> anyhow::Result<T>,
     {
         let Some(local) = &self.local else { return };
         if !self.shares() {
             return;
         }
-        match send_due(local, &self.sender, connect).await {
+        let url = match to {
+            None => String::new(),
+            Some(to) => match to.get() {
+                Some(url) => url,
+                // Nowhere chosen yet: not a failure, so nothing is paused.
+                None => return,
+            },
+        };
+        match send_due(local, &self.sender, || connect(&url)).await {
             Ok(Round {
                 sent,
                 refused,
@@ -338,6 +419,48 @@ mod tests {
         session.finish(Duration::from_millis(200)).await;
         assert!(started.elapsed() >= Duration::from_millis(200));
         drop(held);
+    }
+
+    /// **Nothing goes anywhere before a control plane has answered** (#559):
+    /// a day due at the start is neither sent nor paused while the
+    /// destination is unset, and goes, to that URL, as soon as it is set.
+    #[tokio::test]
+    async fn a_held_run_sends_only_where_a_control_plane_answered() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::at(dir.path(), "camera-server");
+        local.share(isekai_privacy::Language::English).unwrap();
+        let some: Counts =
+            serde_json::from_value(serde_json::json!({ "path": { "switched": 1 } })).unwrap();
+        let yesterday = OffsetDateTime::now_utc().date().previous_day().unwrap();
+        local.record(&some, yesterday).unwrap();
+
+        let session = Session::with(Some(local.clone()), "camera-server", "0.11.0");
+        let to = Arc::new(Destination::default());
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        session.spawn_to(Arc::clone(&to), {
+            let asked = Arc::clone(&asked);
+            move |url: &str| -> anyhow::Result<Never> {
+                asked.lock().unwrap().push(url.to_owned());
+                anyhow::bail!("no server here")
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "sent before anywhere was chosen"
+        );
+        let pending = local.pending().unwrap();
+        assert!(pending.not_before.is_none(), "paused with nowhere to send");
+        assert_eq!(pending.days.len(), 1);
+
+        to.used("  https://proxy.example:6443 ");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(*asked.lock().unwrap(), ["https://proxy.example:6443"]);
+        // The same URL again changes nothing, and asks nothing.
+        to.used("https://proxy.example:6443");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        session.finish(Duration::from_millis(100)).await;
     }
 
     /// A transport that is never made.

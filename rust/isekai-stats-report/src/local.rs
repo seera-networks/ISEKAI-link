@@ -121,6 +121,16 @@ pub struct Pending {
     pub not_before: Option<i64>,
 }
 
+impl Pending {
+    /// When sending is tried again, if that is still to come: what a person
+    /// needs to see why a day stays (#559).
+    pub fn next_try(&self) -> Option<OffsetDateTime> {
+        self.not_before
+            .filter(|t| *t > OffsetDateTime::now_utc().unix_timestamp())
+            .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+    }
+}
+
 /// One application's files.
 #[derive(Debug, Clone)]
 pub struct Local {

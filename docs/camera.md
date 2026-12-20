@@ -85,6 +85,12 @@ totals* clears them. The camera and the viewer are asked separately. If the
 explainer is revised to send something new, an app that was sharing stops and
 asks again.
 
+Reports go to the Proxy the window has used: the Proxy URL of the last *Open*
+(camera) or *Connect* or camera list (viewer) that the Proxy answered. Until one
+has, nothing is sent, so editing the Proxy URL field, or leaving it at its
+default, sends nothing anywhere. The section says where reports go, and when a
+day that could not be sent is tried again.
+
 ---
 
 ## 1. Sign in, once per machine

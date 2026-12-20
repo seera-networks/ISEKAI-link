@@ -786,6 +786,9 @@ impl MyApp {
         let finished_holder = Arc::clone(&self.p2p_finished);
         let identity_url = self.identity_url.clone();
         let proxy_url = self.proxy_url.clone();
+        // Where the usage statistics go, once this Proxy has answered (#559).
+        let usage_to = self.usage.destination();
+        let used_url = proxy_url.clone();
         let auth0_token = self.auth0_token.clone();
         // The refreshing source when the operator has signed in, which is what
         // lets the session outlive one access token. Without it the pasted token
@@ -858,6 +861,9 @@ impl MyApp {
             .await
             {
                 Ok(server) => {
+                    // The Proxy answered at this URL: the usage statistics,
+                    // if shared, go there and nowhere else (#559).
+                    usage_to.used(&used_url);
                     {
                         let mut s = shared.lock().unwrap();
                         s.status = format!(
@@ -1552,7 +1558,7 @@ impl eframe::App for MyApp {
             return;
         }
         let ctx = ui.ctx().clone();
-        self.usage.start(&self.proxy_url);
+        self.usage.start();
         self.usage.windows(&ctx);
         // ✅ 新しいフレーム受信（最新のみ使う）
         // Drain first, convert once: converting inside the drain loop livelocks

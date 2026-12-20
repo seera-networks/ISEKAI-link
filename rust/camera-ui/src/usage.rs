@@ -10,14 +10,14 @@
 //! closing it without answering shares nothing; it is asked again at the next
 //! start. "Share" is recorded only from the window that shows the explainer.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use camera_core::privacy::{self, Language};
 use isekai_p2p_core::transport::MasqueH3Transport;
 use isekai_stats_report::local::Totals;
 use isekai_stats_report::session::WAIT_AT_EXIT;
-use isekai_stats_report::{Choice, Session};
+use isekai_stats_report::{Choice, Destination, Session};
 
 /// How often the section reads the files again: another run of the same app
 /// may change them, and reading them every frame is for nothing.
@@ -55,6 +55,8 @@ struct Read {
     totals: Totals,
     /// The days not sent yet.
     waiting: Vec<String>,
+    /// When sending is tried again, if that is still to come.
+    next_try: Option<String>,
     at: Instant,
 }
 
@@ -66,8 +68,9 @@ pub struct UsagePanel {
     japanese_available: bool,
     language: Language,
     ending: Ending,
-    /// Where reports go, as the window's Proxy URL field says now.
-    proxy_url: Arc<Mutex<String>>,
+    /// Where reports go: **the last Proxy URL a control plane answered at**,
+    /// set by the app ([`Self::destination`]), and nothing sent before (#559).
+    destination: Arc<Destination>,
     asking: Option<Asking>,
     /// The preview's text while its window is open.
     preview: Option<String>,
@@ -95,7 +98,7 @@ impl UsagePanel {
                 Language::English
             },
             ending,
-            proxy_url: Arc::default(),
+            destination: Arc::default(),
             asking: None,
             preview: None,
             read: None,
@@ -103,16 +106,10 @@ impl UsagePanel {
         }
     }
 
-    /// Call every frame past the privacy policy, with the proxy URL the
-    /// window has now. Starts the run the first time -- keeping counts, and
-    /// sending if the record says so -- and asks the question if it is due.
-    pub fn start(&mut self, proxy_url: &str) {
-        {
-            let mut current = self.proxy_url.lock().unwrap_or_else(|e| e.into_inner());
-            if *current != proxy_url {
-                proxy_url.clone_into(&mut current);
-            }
-        }
+    /// Call every frame past the privacy policy. Starts the run the first
+    /// time -- keeping counts, and sending if the record says so, once a
+    /// control plane has answered -- and asks the question if it is due.
+    pub fn start(&mut self) {
         if self.ending.0.get().is_some() {
             return;
         }
@@ -120,15 +117,19 @@ impl UsagePanel {
         self.start_with(Session::start(self.app, self.version, false));
     }
 
+    /// Where reports go, for the app to say when a control plane answered:
+    /// `destination().used(&proxy_url)` after an Open or a Connect that
+    /// reached it. **Not the Proxy URL field**: it starts at a default
+    /// nobody chose, and is half-typed while it is edited (#559).
+    pub fn destination(&self) -> Arc<Destination> {
+        Arc::clone(&self.destination)
+    }
+
     /// [`Self::start`]'s first time, with the run made.
     fn start_with(&mut self, session: Arc<Session>) {
-        let proxy_url = Arc::clone(&self.proxy_url);
         // **A connection of its own each time**, with no credentials: the
         // report is not to be tied to the session or the account (§5.1).
-        session.spawn(move || {
-            let target = proxy_url.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            MasqueH3Transport::connect(&target)
-        });
+        session.spawn_to(self.destination(), MasqueH3Transport::connect);
         if let Some(local) = session.local() {
             match local.needs_asking() {
                 Ok(true) => self.asking = Some(Asking::AtStart),
@@ -297,6 +298,7 @@ impl UsagePanel {
                     self.read = Some(Read {
                         choice,
                         totals,
+                        next_try: pending.next_try().map(|t| t.to_string()),
                         waiting: pending.days.into_keys().collect(),
                         at: Instant::now(),
                     })
@@ -311,11 +313,13 @@ impl UsagePanel {
             choice,
             totals,
             waiting,
+            next_try,
             ..
         }) = self.read.as_ref().map(|r| Read {
             choice: r.choice.clone(),
             totals: r.totals.clone(),
             waiting: r.waiting.clone(),
+            next_try: r.next_try.clone(),
             at: r.at,
         })
         else {
@@ -369,6 +373,21 @@ impl UsagePanel {
                 self.bilingual("まだ送っていない日", "Not sent yet"),
                 waiting.join(", ")
             ));
+            if let Some(at) = &next_try {
+                ui.label(self.bilingual(
+                    &format!("次に送るのは {at} 以降です。"),
+                    &format!("The next try is not before {at}."),
+                ));
+            }
+        }
+        if choice.shares() {
+            ui.label(match self.destination.get() {
+                Some(url) => self.bilingual(&format!("送り先: {url}"), &format!("Sent to: {url}")),
+                None => self.bilingual(
+                    "この窓が Proxy につながるまで、何も送りません。",
+                    "Nothing is sent until this window has reached a Proxy.",
+                ),
+            });
         }
         ui.horizontal(|ui| {
             if ui
