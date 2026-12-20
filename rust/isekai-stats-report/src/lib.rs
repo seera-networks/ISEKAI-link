@@ -20,4 +20,4 @@ pub mod session;
 pub use counts::Counts;
 pub use local::{Choice, Local};
 pub use serve::{Serving, metrics_addr, serve};
-pub use session::{Preview, Session};
+pub use session::{Destination, Preview, Session};

@@ -119,6 +119,20 @@ pub struct Pending {
     /// with `Retry-After`, or a pause after a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<i64>,
+    /// The destination `not_before` was written for, when the run named one
+    /// (the camera windows, #559): another destination is not held by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_for: Option<String>,
+}
+
+impl Pending {
+    /// When sending is tried again, if that is still to come: what a person
+    /// needs to see why a day stays (#559).
+    pub fn next_try(&self) -> Option<OffsetDateTime> {
+        self.not_before
+            .filter(|t| *t > OffsetDateTime::now_utc().unix_timestamp())
+            .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
+    }
 }
 
 /// One application's files.

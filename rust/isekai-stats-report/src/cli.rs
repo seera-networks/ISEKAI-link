@@ -125,10 +125,7 @@ fn status(app: &str, local: &Local) -> anyhow::Result<()> {
         let days: Vec<&str> = pending.days.keys().map(String::as_str).collect();
         eprintln!("  not sent yet: {}", days.join(", "));
     }
-    if let Some(t) = pending.not_before
-        && t > OffsetDateTime::now_utc().unix_timestamp()
-        && let Ok(at) = OffsetDateTime::from_unix_timestamp(t)
-    {
+    if let Some(at) = pending.next_try() {
         eprintln!("  the next try is not before {at}");
     }
     let totals = local.totals()?;

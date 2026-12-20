@@ -165,13 +165,21 @@ pub struct Round {
 /// Sends every finished day of `local`'s, oldest first, on a transport from
 /// `connect`, made only if there is something to send. Stops at the first day
 /// not taken, leaving it and the rest for later. Does nothing before the
-/// pending file's `not_before`.
+/// pending file's `not_before` -- **unless that pause was written for
+/// another destination** (#559): `to` names where `connect` goes, and a pause
+/// is kept with the `to` it was for. An empty `to` (the CLIs, the phones: one
+/// destination for the run) pauses, and is paused by, every pause.
 ///
 /// The lock is not held while sending -- a report may take seconds, and other
 /// runs must not wait on it. What is sent is decided first; each answer is
 /// then written back on its own, by `report_id`, so a day another run added
 /// to meanwhile is not taken out unless what was sent is all it holds.
-pub async fn send_due<T, F>(local: &Local, sender: &Sender, connect: F) -> anyhow::Result<Round>
+pub async fn send_due<T, F>(
+    local: &Local,
+    sender: &Sender,
+    to: &str,
+    connect: F,
+) -> anyhow::Result<Round>
 where
     T: ControlPlaneTransport,
     F: FnOnce() -> anyhow::Result<T>,
@@ -179,7 +187,11 @@ where
     let now = OffsetDateTime::now_utc();
     let today = now.date();
     let due = local.update_pending(today, |pending| {
-        if pending.not_before.is_some_and(|t| t > now.unix_timestamp()) {
+        let paused_here = match (&pending.paused_for, to) {
+            (Some(for_), to) if !to.is_empty() => for_ == to,
+            _ => true,
+        };
+        if paused_here && pending.not_before.is_some_and(|t| t > now.unix_timestamp()) {
             return Vec::new();
         }
         sender.due(pending, today)
@@ -191,7 +203,7 @@ where
     let transport = match connect() {
         Ok(t) => t,
         Err(e) => {
-            pause(local, today, now, PAUSE_AFTER_FAILURE)?;
+            pause(local, today, now, PAUSE_AFTER_FAILURE, to)?;
             round.stopped = Some(format!("{e:#}"));
             return Ok(round);
         }
@@ -210,7 +222,7 @@ where
                 );
             }
             Outcome::Later { wait, why } => {
-                pause(local, today, now, *wait)?;
+                pause(local, today, now, *wait, to)?;
                 round.stopped = Some(why.clone());
                 return Ok(round);
             }
@@ -240,9 +252,16 @@ fn settle(local: &Local, today: Date, report: &Report) -> anyhow::Result<()> {
     })
 }
 
-fn pause(local: &Local, today: Date, now: OffsetDateTime, wait: i64) -> anyhow::Result<()> {
+fn pause(
+    local: &Local,
+    today: Date,
+    now: OffsetDateTime,
+    wait: i64,
+    to: &str,
+) -> anyhow::Result<()> {
     local.update_pending(today, |pending| {
         pending.not_before = Some(now.unix_timestamp() + wait);
+        pending.paused_for = (!to.is_empty()).then(|| to.to_owned());
     })
 }
 
@@ -489,7 +508,9 @@ mod tests {
             status(400, &[]),
             status(503, &[("retry-after", "60")]),
         ]);
-        let round = send_due(&local, &sender(), || Ok(&server)).await.unwrap();
+        let round = send_due(&local, &sender(), "", || Ok(&server))
+            .await
+            .unwrap();
         assert_eq!(round.sent, 1);
         assert_eq!(round.refused, 1);
         assert!(round.stopped.is_some());
@@ -502,12 +523,51 @@ mod tests {
         assert!(not_before > OffsetDateTime::now_utc().unix_timestamp() + 50);
 
         // Paused: nothing is sent, and no connection is made.
-        let round = send_due(&local, &sender(), || -> anyhow::Result<&Server> {
+        let round = send_due(&local, &sender(), "", || -> anyhow::Result<&Server> {
             panic!("connected while paused")
         })
         .await
         .unwrap();
         assert_eq!(round, Round::default());
+    }
+
+    /// **A pause holds only the destination it was written for** (#559):
+    /// another Proxy is tried at once, the same one waits, and a run with one
+    /// destination for good (`to` empty) waits for every pause.
+    #[tokio::test]
+    async fn a_pause_holds_only_its_own_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Local::at(dir.path(), "camera-server");
+        let today = OffsetDateTime::now_utc().date();
+        let yesterday = crate::local::day(today - time::Duration::days(1));
+        with_days(&local, &[&yesterday]);
+
+        let round = send_due(
+            &local,
+            &sender(),
+            "https://a.example",
+            || -> anyhow::Result<&Server> { anyhow::bail!("no server at a") },
+        )
+        .await
+        .unwrap();
+        assert!(round.stopped.is_some());
+        let pending = local.pending().unwrap();
+        assert!(pending.not_before.is_some());
+        assert_eq!(pending.paused_for.as_deref(), Some("https://a.example"));
+
+        for to in ["https://a.example", ""] {
+            let round = send_due(&local, &sender(), to, || -> anyhow::Result<&Server> {
+                panic!("connected to {to:?} while paused")
+            })
+            .await
+            .unwrap();
+            assert_eq!(round, Round::default());
+        }
+        let server = Server::answering(vec![status(200, &[])]);
+        let round = send_due(&local, &sender(), "https://b.example", || Ok(&server))
+            .await
+            .unwrap();
+        assert_eq!(round.sent, 1);
     }
 
     #[tokio::test]
@@ -518,7 +578,7 @@ mod tests {
             &local,
             &[&crate::local::day(OffsetDateTime::now_utc().date())],
         );
-        let round = send_due(&local, &sender(), || -> anyhow::Result<&Server> {
+        let round = send_due(&local, &sender(), "", || -> anyhow::Result<&Server> {
             panic!("connected with nothing to send")
         })
         .await

@@ -92,6 +92,11 @@ struct ControlPlane {
     /// -- whichever task finds it first, so one that began before the
     /// rotation cannot leave it on the retired key.
     jkt: String,
+    /// The Proxy URL it was opened at. The field may have changed since, and
+    /// a plane held from before would answer for the old Proxy -- while the
+    /// caller takes the answer as the new one's, which is what the usage
+    /// statistics are sent to (#559).
+    proxy_url: String,
     /// When to stop using it. Short of the token's real expiry, so a call does
     /// not start on a token that runs out partway through.
     good_until: Instant,
@@ -107,16 +112,16 @@ async fn control_plane<'a>(
     cfg: &P2pConfig,
 ) -> anyhow::Result<&'a camera_core::PeerDirectory> {
     let jkt = cfg.endpoint.jkt();
-    if slot
-        .as_ref()
-        .is_none_or(|held| held.good_until <= Instant::now() || held.jkt != jkt)
-    {
+    if slot.as_ref().is_none_or(|held| {
+        held.good_until <= Instant::now() || held.jkt != jkt || held.proxy_url != cfg.proxy_url
+    }) {
         let token = camera_core::issue_endpoint_token(cfg).await?;
         let life = Duration::from_secs(token.expires_in.max(0) as u64);
         *slot = Some(ControlPlane {
             directory: camera_core::PeerDirectory::open_with_token(cfg, &token.endpoint_token)?,
             good_until: Instant::now() + life.saturating_sub(TOKEN_MARGIN),
             jkt,
+            proxy_url: cfg.proxy_url.clone(),
         });
     }
     Ok(&slot.as_ref().expect("just filled").directory)
@@ -355,6 +360,8 @@ impl MyApp {
         let expected_endpoint = self.expected_endpoint.clone();
         let key_path = self.key_path.clone();
         let key_log = self.key_log.refresher();
+        // Where the usage statistics go, once this Proxy has answered (#559).
+        let usage_to = self.usage.destination();
 
         let handle = tokio::spawn(async move {
             // **A key rotation goes on here**, before the connect uses the
@@ -417,7 +424,12 @@ impl MyApp {
                 .map_err(anyhow::Error::from)
             };
             let session = match connect {
-                Ok(session) => session,
+                Ok(session) => {
+                    // The Proxy answered at this URL: the usage statistics,
+                    // if shared, go there and nowhere else (#559).
+                    usage_to.used(&cfg.proxy_url);
+                    session
+                }
                 Err(e) => {
                     shared.lock().unwrap().status = format!("connect error: {e:#}");
                     return;
@@ -676,6 +688,7 @@ impl MyApp {
         let plane = Arc::clone(&self.control_plane);
         let cameras = Arc::clone(&self.cameras);
         let status = Arc::clone(&self.pairing_status);
+        let usage_to = self.usage.destination();
         tokio::spawn(async move {
             let mut slot = plane.lock().await;
             let dir = match control_plane(&mut slot, &cfg).await {
@@ -687,6 +700,8 @@ impl MyApp {
             };
             match dir.reachable().await {
                 Ok(found) => {
+                    // The Proxy answered the list (#559).
+                    usage_to.used(&cfg.proxy_url);
                     *cameras.lock().unwrap() = Some(camera_core::one_per_camera(found));
                     *status.lock().unwrap() = None;
                 }
@@ -1066,7 +1081,7 @@ impl eframe::App for MyApp {
             return;
         }
         self.start_cross_checking();
-        self.usage.start(&self.proxy_url);
+        self.usage.start();
         self.usage.windows(ui.ctx());
         // **The connection ended on its own** -- refused, timed out, the proxy
         // let go: let go of it here too, keeping what it said, so the window
