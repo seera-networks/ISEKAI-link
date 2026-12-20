@@ -17,11 +17,23 @@ final class PrivacyConsentStore: ObservableObject {
 
     let policy: PrivacyPolicy
     @Published private(set) var needsAgreement: Bool
+    /// Agreed, and the cover has finished closing: what is shown next (the
+    /// usage statistics' question) can be put up. A sheet asked for while
+    /// the cover is still going is dropped.
+    @Published private(set) var isPast: Bool
 
     init(policy: PrivacyPolicy = privacyPolicy()) {
         self.policy = policy
         let agreed = UserDefaults.standard.string(forKey: Self.versionKey)
-        needsAgreement = agreed != policy.version
+        let needs = agreed != policy.version
+        needsAgreement = needs
+        isPast = !needs
+    }
+
+    /// The cover's `onDismiss`. It closes only on `agree()`, so this is past
+    /// an agreement.
+    func coverClosed() {
+        isPast = !needsAgreement
     }
 
     /// Whether this install has agreed to `policy`, for what runs outside

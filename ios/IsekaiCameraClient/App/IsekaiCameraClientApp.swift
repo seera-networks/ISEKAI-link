@@ -9,6 +9,8 @@ struct IsekaiCameraClientApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView()
+                // For the usage statistics, which start only once agreed.
+                .environmentObject(consent)
                 // Over the top, and not dismissable: using the service means an
                 // account and personal information, so this is what a new
                 // install sees first and the only thing it can act on. It comes
@@ -24,7 +26,8 @@ struct IsekaiCameraClientApp: App {
                     isPresented: Binding(
                         get: { consent.needsAgreement },
                         set: { _ in }
-                    )
+                    ),
+                    onDismiss: { consent.coverClosed() }
                 ) {
                     PrivacyConsentView(store: consent)
                 }
