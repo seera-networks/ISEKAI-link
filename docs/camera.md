@@ -88,8 +88,10 @@ asks again.
 Reports go to the Proxy the window has used: the Proxy URL of the last *Open*
 (camera) or *Connect* or camera list (viewer) that the Proxy answered. Until one
 has, nothing is sent, so editing the Proxy URL field, or leaving it at its
-default, sends nothing anywhere. The section says where reports go, and when a
-day that could not be sent is tried again.
+default, sends nothing anywhere. Once a Proxy has answered, what is waiting is
+sent within ten minutes, at a random moment rather than right beside the
+connection. The section says where reports go, and when a day that could not be
+sent is tried again.
 
 ---
 

@@ -236,6 +236,12 @@ impl Session {
                     }
                 };
                 if moved {
+                    // **Not at the moment of the Open or the Connect** that
+                    // set it: that would put the report beside the
+                    // authenticated session, in time, at the same Proxy
+                    // (§5.1). A random wait first, and then the URL as it
+                    // is by then.
+                    tokio::time::sleep(random_below(AFTER_MOVE_WITHIN)).await;
                     let _busy = me.busy.lock().await;
                     me.round(to.as_deref(), &connect).await;
                     continue;
@@ -276,7 +282,7 @@ impl Session {
                 None => return,
             },
         };
-        match send_due(local, &self.sender, || connect(&url)).await {
+        match send_due(local, &self.sender, &url, || connect(&url)).await {
             Ok(Round {
                 sent,
                 refused,
@@ -319,6 +325,15 @@ pub enum Preview {
     /// it would be sent for today. Its `report_id` is all zeros; a real one
     /// is made at random with the day.
     Example(Report),
+}
+
+/// How long after a [`Destination`] is set, at most, its round goes: the
+/// round is not to follow the session's Open or Connect at once (§5.1).
+pub const AFTER_MOVE_WITHIN: Duration = FLUSH_EVERY;
+
+/// A random wait shorter than `limit`.
+fn random_below(limit: Duration) -> Duration {
+    Duration::from_millis(rand::random::<u64>() % (limit.as_millis().max(1) as u64))
 }
 
 /// A random wait that ends before the day `now` is in does.
@@ -424,7 +439,7 @@ mod tests {
     /// **Nothing goes anywhere before a control plane has answered** (#559):
     /// a day due at the start is neither sent nor paused while the
     /// destination is unset, and goes, to that URL, as soon as it is set.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_held_run_sends_only_where_a_control_plane_answered() {
         let dir = tempfile::tempdir().unwrap();
         let local = Local::at(dir.path(), "camera-server");
@@ -454,11 +469,12 @@ mod tests {
         assert_eq!(pending.days.len(), 1);
 
         to.used("  https://proxy.example:6443 ");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Within the random wait after the move, short of the next flush.
+        tokio::time::sleep(AFTER_MOVE_WITHIN).await;
         assert_eq!(*asked.lock().unwrap(), ["https://proxy.example:6443"]);
         // The same URL again changes nothing, and asks nothing.
         to.used("https://proxy.example:6443");
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(AFTER_MOVE_WITHIN).await;
         assert_eq!(asked.lock().unwrap().len(), 1);
         session.finish(Duration::from_millis(100)).await;
     }

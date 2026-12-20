@@ -92,6 +92,11 @@ struct ControlPlane {
     /// -- whichever task finds it first, so one that began before the
     /// rotation cannot leave it on the retired key.
     jkt: String,
+    /// The Proxy URL it was opened at. The field may have changed since, and
+    /// a plane held from before would answer for the old Proxy -- while the
+    /// caller takes the answer as the new one's, which is what the usage
+    /// statistics are sent to (#559).
+    proxy_url: String,
     /// When to stop using it. Short of the token's real expiry, so a call does
     /// not start on a token that runs out partway through.
     good_until: Instant,
@@ -107,16 +112,16 @@ async fn control_plane<'a>(
     cfg: &P2pConfig,
 ) -> anyhow::Result<&'a camera_core::PeerDirectory> {
     let jkt = cfg.endpoint.jkt();
-    if slot
-        .as_ref()
-        .is_none_or(|held| held.good_until <= Instant::now() || held.jkt != jkt)
-    {
+    if slot.as_ref().is_none_or(|held| {
+        held.good_until <= Instant::now() || held.jkt != jkt || held.proxy_url != cfg.proxy_url
+    }) {
         let token = camera_core::issue_endpoint_token(cfg).await?;
         let life = Duration::from_secs(token.expires_in.max(0) as u64);
         *slot = Some(ControlPlane {
             directory: camera_core::PeerDirectory::open_with_token(cfg, &token.endpoint_token)?,
             good_until: Instant::now() + life.saturating_sub(TOKEN_MARGIN),
             jkt,
+            proxy_url: cfg.proxy_url.clone(),
         });
     }
     Ok(&slot.as_ref().expect("just filled").directory)

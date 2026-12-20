@@ -119,6 +119,10 @@ pub struct Pending {
     /// with `Retry-After`, or a pause after a failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<i64>,
+    /// The destination `not_before` was written for, when the run named one
+    /// (the camera windows, #559): another destination is not held by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_for: Option<String>,
 }
 
 impl Pending {
