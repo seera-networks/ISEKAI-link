@@ -1833,16 +1833,15 @@ private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
                     color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
                 )
             } else {
-                // Fenced code (```) shows as a code block; the rest as text.
+                // Fenced code (```) shows as a code block; the rest as text
+                // with its headings, lists and bold drawn.
                 LongPressCopy(text, enabled = !streaming) {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        for (part in splitReply(text, streaming)) {
+                        val parts = splitReply(text, streaming)
+                        parts.forEachIndexed { i, part ->
                             when (part) {
-                                is ReplyPart.Prose -> Text(
-                                    part.text,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                )
+                                // Only the last part is still being written.
+                                is ReplyPart.Prose -> ReplyProse(part.text, streaming && i == parts.lastIndex)
                                 is ReplyPart.Code -> CodeBlock(part.lang, part.code)
                             }
                         }
