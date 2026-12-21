@@ -113,6 +113,8 @@ on:
       # android.yml only cross-compiles it for the phone, where nothing can run
       # its tests. The step "Test the Android core" below runs them on the host.
       - 'rust/portal-client-ffi/**'
+      # What `portal-client-ffi` builds on that nothing above already covers.
+      - 'rust/isekai-sdk/**'
       - '.github/workflows/portal.yml'
   pull_request:
     paths:
@@ -180,6 +182,8 @@ on:
       # android.yml only cross-compiles it for the phone, where nothing can run
       # its tests. The step "Test the Android core" below runs them on the host.
       - 'rust/portal-client-ffi/**'
+      # What `portal-client-ffi` builds on that nothing above already covers.
+      - 'rust/isekai-sdk/**'
       - '.github/workflows/portal.yml'
   workflow_dispatch:
 
