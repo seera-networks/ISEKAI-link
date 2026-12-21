@@ -108,6 +108,11 @@ on:
       # for the same reason: a path filter has to cover the inputs, not just
       # the file it is written in.
       - '.github/actions/**'
+      # **The Android core's own workspace.** `portal-client-ffi` has its own
+      # `Cargo.lock` and is not a member of `rust/`, so no `-p` here reaches it;
+      # android.yml only cross-compiles it for the phone, where nothing can run
+      # its tests. The step "Test the Android core" below runs them on the host.
+      - 'rust/portal-client-ffi/**'
       - '.github/workflows/portal.yml'
   pull_request:
     paths:
@@ -170,6 +175,11 @@ on:
       # for the same reason: a path filter has to cover the inputs, not just
       # the file it is written in.
       - '.github/actions/**'
+      # **The Android core's own workspace.** `portal-client-ffi` has its own
+      # `Cargo.lock` and is not a member of `rust/`, so no `-p` here reaches it;
+      # android.yml only cross-compiles it for the phone, where nothing can run
+      # its tests. The step "Test the Android core" below runs them on the host.
+      - 'rust/portal-client-ffi/**'
       - '.github/workflows/portal.yml'
   workflow_dispatch:
 
@@ -197,7 +207,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/rust-cache
         with:
-          workspaces: rust
+          # Both workspaces: `portal-client-ffi` has its own `target/`.
+          workspaces: |
+            rust
+            rust/portal-client-ffi
       # The integration tests stand up a real QUIC connection between the two
       # halves. They have hung this repository's CI before — see the header of
       # camera-core/tests/video_loopback.rs and the four ways portal-core's own
@@ -208,6 +221,14 @@ jobs:
       # runner: the one piece of the usage counters that touches the network.
       - name: Test the metrics endpoint
         run: cargo test -p isekai-stats-report
+      # **`portal-client-ffi`'s unit tests: until this step, none ever ran in
+      # CI.** It is its own workspace (its own `Cargo.lock`), so it runs from
+      # its own directory, not with `-p`. `--locked` because android.yml already
+      # fails when that lock is stale. On the host, not the phone: the tests
+      # check argument handling and port binding, nothing Android-specific.
+      - name: Test the Android core
+        run: cargo test --locked
+        working-directory: rust/portal-client-ffi
       # The binaries are not covered by the tests -- there is nothing to test
       # about them without a proxy -- so this is what says they still build.
       - name: Build the binaries
