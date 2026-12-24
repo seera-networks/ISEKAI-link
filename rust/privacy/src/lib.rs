@@ -343,6 +343,43 @@ mod tests {
         }
     }
 
+    /// **Both Android apps are named in the scope**, by the names people see
+    /// in the store. Each was added by hand when it was named (#469, #492),
+    /// and nothing held the documents to keeping them.
+    #[test]
+    fn both_documents_name_the_android_apps() {
+        for (name, text) in [("ja", TEXT_JA), ("en", TEXT_EN)] {
+            // The documents are wrapped at ~80 columns, so a name can be
+            // split over two lines; read them with the line breaks folded.
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            for app in ["ISEKAI Companion", "ISEKAI LocalLine"] {
+                assert!(
+                    text.contains(app),
+                    "privacy-policy.{name}.md does not name {app}",
+                );
+            }
+        }
+    }
+
+    /// **Where the relays run is stated in full.** The policy once said Tokyo
+    /// only, while a relay was already running in San Jose (#297); a reader
+    /// deciding about a transfer abroad needs both.
+    #[test]
+    fn both_documents_say_where_the_relays_are() {
+        for place in ["Tokyo", "San Jose"] {
+            assert!(
+                TEXT_EN.contains(place),
+                "privacy-policy.en.md does not mention {place}",
+            );
+        }
+        for place in ["東京", "サンノゼ"] {
+            assert!(
+                TEXT_JA.contains(place),
+                "privacy-policy.ja.md does not mention {place}",
+            );
+        }
+    }
+
     /// Nothing is still waiting to be filled in.
     ///
     /// This replaces a check that the placeholders were *present*, which passed
