@@ -272,6 +272,13 @@ android {
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.14"
     }
+
+    // The JVM unit tests (src/test) cover code that uses no Android API.
+    // Default values instead of "Method ... not mocked" let ChatStore's
+    // android.util.Log calls pass quietly.
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
 }
 
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
@@ -314,4 +321,9 @@ dependencies {
     implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    testImplementation("junit:junit:4.13.2")
+    // The real org.json: android.jar's copy is a stub off the device, and
+    // ChatStore reads and writes its files with it.
+    testImplementation("org.json:json:20240303")
 }
