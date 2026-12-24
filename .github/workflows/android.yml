@@ -407,6 +407,12 @@ jobs:
       - name: Assemble
         run: ./gradlew --no-daemon :localline:assembleDebug :companion:assembleDebug
         working-directory: android
+      # The JVM unit tests in `portal-shared/src/test`: the chat reply parsers
+      # (ChatMarkdown, splitReply) and the privacy policy reader. No device or
+      # emulator; they run on the bindings the step above already generated.
+      - name: Unit tests
+        run: ./gradlew --no-daemon :portal-shared:testDebugUnitTest
+        working-directory: android
       - uses: actions/upload-artifact@v4
         with:
           name: IsekaiPortalClient-debug-apk
