@@ -104,6 +104,45 @@ pub struct ListenerOptions {
     pub multipath: bool,
 }
 
+/// The file `SSLKEYLOGFILE` names, opened to append, or `None` when it is not
+/// set.
+///
+/// **For debugging only.** It is the NSS key log format that curl, browsers
+/// and Wireshark use. Every listener and every peer connection this process
+/// makes then writes its TLS secrets there once the handshake completes. That
+/// is enough to decrypt the whole connection, so it is read from the
+/// environment and never from a config file or a flag.
+///
+/// It does not cover the connections to the Proxy. Those are made inside
+/// `h3-util`'s connector, which gives no hook before the handshake starts.
+///
+/// A new handle is opened on each call. With append mode, each connection's
+/// writes go to the end of the file, so they do not overwrite each other.
+/// Lines can still be mixed together when two handshakes finish at the same
+/// moment. `msquic-async` writes each line with `writeln!` on an unbuffered
+/// `File`, which takes several `write` calls. In a test run with many
+/// connections in parallel, 20 of 172 lines came out mixed. With one
+/// connection at a time, none did.
+/// A file that cannot be opened is reported and skipped. The connection
+/// goes ahead without it.
+pub fn sslkeylog_file() -> Option<std::fs::File> {
+    let path = std::env::var_os("SSLKEYLOGFILE").filter(|p| !p.is_empty())?;
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(file) => Some(file),
+        Err(e) => {
+            tracing::warn!(
+                "SSLKEYLOGFILE is set but {} could not be opened: {e}",
+                std::path::Path::new(&path).display()
+            );
+            None
+        }
+    }
+}
+
 pub fn make_msquic_async_listener(
     registration: Option<Arc<msquic_async::Registration>>,
     alpn: &str,
@@ -288,6 +327,11 @@ pub fn make_msquic_async_listener_with(
     }
 
     let listener = msquic_async::Listener::new(&registration, configuration)?;
+    // Before `start`: a connection takes the file when it arrives, and one
+    // that arrived first would never be logged.
+    if let Some(file) = sslkeylog_file() {
+        listener.set_sslkeylog_file(file)?;
+    }
     listener.start(&alpn, addr)?;
     Ok((registration, listener))
 }
@@ -678,4 +722,36 @@ macro_rules! version_if_asked {
     () => {
         $crate::print_version_if_asked(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
     };
+}
+
+#[cfg(test)]
+mod sslkeylog_tests {
+    use super::sslkeylog_file;
+    use std::io::Write;
+
+    /// One test, because `SSLKEYLOGFILE` is the process's: the cases would race
+    /// each other as separate tests.
+    #[test]
+    fn sslkeylogfile_is_opened_to_append_only_when_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.log");
+
+        std::env::remove_var("SSLKEYLOGFILE");
+        assert!(sslkeylog_file().is_none());
+        std::env::set_var("SSLKEYLOGFILE", "");
+        assert!(sslkeylog_file().is_none(), "an empty value is not a path");
+
+        std::env::set_var("SSLKEYLOGFILE", &path);
+        sslkeylog_file().unwrap().write_all(b"first\n").unwrap();
+        // A second handle, as the next connection gets, adds to the file.
+        sslkeylog_file().unwrap().write_all(b"second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+
+        std::env::set_var("SSLKEYLOGFILE", dir.path().join("missing").join("keys.log"));
+        assert!(
+            sslkeylog_file().is_none(),
+            "a file that cannot be opened is skipped"
+        );
+        std::env::remove_var("SSLKEYLOGFILE");
+    }
 }

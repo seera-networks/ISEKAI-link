@@ -1194,6 +1194,10 @@ pub async fn dial(
         let conn = Connection::new(&reg)?;
         // Every attempt builds a fresh connection, so the setup below has to be
         // redone on each one.
+        if let Some(file) = isekai_link_utils::sslkeylog_file() {
+            conn.set_sslkeylog_file(file)
+                .map_err(|e| anyhow::anyhow!("could not set the TLS key log: {e}"))?;
+        }
         conn.set_remote_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
             .map_err(|e| anyhow::anyhow!("could not pin the relay bridge address: {e}"))?;
         if !candidates.is_empty() {
