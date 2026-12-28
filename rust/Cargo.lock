@@ -5403,7 +5403,7 @@ dependencies = [
 
 [[package]]
 name = "seera-axum-h3"
-version = "0.0.7-p1"
+version = "0.0.7-p2"
 dependencies = [
  "axum",
  "futures",
@@ -5455,7 +5455,7 @@ dependencies = [
 
 [[package]]
 name = "seera-h3-util"
-version = "0.0.7-p2"
+version = "0.0.7-p4"
 dependencies = [
  "bytes",
  "futures",
