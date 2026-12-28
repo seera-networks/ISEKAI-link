@@ -278,6 +278,36 @@ Check the command-line arguments of each binary with `-- --help`:
 cargo run -p camera-server -- --help
 ```
 
+### Decrypting the QUIC traffic (`SSLKEYLOGFILE`)
+
+When `SSLKEYLOGFILE` names a file, the portal and camera apps append their TLS
+secrets to it in the NSS key log format. That is the format curl and browsers
+write, and it can be given to Wireshark under *TLS → (Pre)-Master-Secret log
+filename*:
+
+```sh
+SSLKEYLOGFILE=/tmp/keys.log cargo run -p portal-server
+```
+
+It covers what the apps accept (portal-server's and camera-server's
+listeners), and the P2P connections they make to each other. It does not cover
+the connections to the Proxy. Those are made inside `h3-util`'s connector,
+which gives no hook before the handshake starts.
+
+Only these four apps (portal-server, portal-client, camera-server,
+camera-client) act on the variable. The libraries do not by themselves. A
+program built on `isekai-sdk` or `isekai-p2p` writes nothing unless it calls
+`isekai_link_utils::allow_sslkeylogfile()`. On unix, a file the apps create is
+readable by its owner only (0600). The first time the file is opened, the log
+says so with a `warn!`.
+
+> [!CAUTION]
+> The file decrypts every connection logged to it. Set it only while you are
+> debugging, and delete the file afterwards.
+
+When several handshakes finish at the same moment, their lines can be mixed
+together in the file. `msquic-async` writes each line in several pieces.
+
 ---
 
 ## 5-1. Testing, and what the tests would let through

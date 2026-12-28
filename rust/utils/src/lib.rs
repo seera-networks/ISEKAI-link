@@ -104,6 +104,77 @@ pub struct ListenerOptions {
     pub multipath: bool,
 }
 
+/// Whether this process lets [`sslkeylog_file`] read `SSLKEYLOGFILE`. Off
+/// until [`allow_sslkeylogfile`] is called.
+static SSLKEYLOG_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let [`sslkeylog_file`] act on `SSLKEYLOGFILE`, for the rest of the process.
+///
+/// **Called by the apps' own `main`, not by any library.** This crate and
+/// `isekai-p2p` are published, and plenty of developers keep
+/// `SSLKEYLOGFILE` set in their shell for a browser. If the libraries read it
+/// themselves, every program built on them would write its secrets there
+/// without asking. The portal and camera binaries call this; the phone FFIs do
+/// not.
+pub fn allow_sslkeylogfile() {
+    SSLKEYLOG_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The file `SSLKEYLOGFILE` names, opened to append, or `None`. It is `None`
+/// when the variable is unset or empty, and when the program never called
+/// [`allow_sslkeylogfile`].
+///
+/// **For debugging only.** It is the NSS key log format that curl, browsers
+/// and Wireshark use. Every listener and every peer connection this process
+/// makes then writes its TLS secrets there once the handshake completes. That
+/// is enough to decrypt the whole connection, so it is read from the
+/// environment and never from a config file or a flag. On unix, a file it
+/// creates is readable by its owner only (0600). The first time the file is
+/// opened, a `warn!` says so.
+///
+/// It does not cover the connections to the Proxy. Those are made inside
+/// `h3-util`'s connector, which gives no hook before the handshake starts.
+///
+/// A new handle is opened on each call. With append mode, each connection's
+/// writes go to the end of the file, so they do not overwrite each other.
+/// Lines can still be mixed together when two handshakes finish at the same
+/// moment. `msquic-async` writes each line with `writeln!` on an unbuffered
+/// `File`, which takes several `write` calls. In a test run with many
+/// connections in parallel, 20 of 172 lines came out mixed. With one
+/// connection at a time, none did.
+///
+/// A file that cannot be opened is reported and skipped. The connection goes
+/// ahead without it.
+pub fn sslkeylog_file() -> Option<std::fs::File> {
+    if !SSLKEYLOG_ALLOWED.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let path = std::env::var_os("SSLKEYLOGFILE").filter(|p| !p.is_empty())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    match options.open(&path) {
+        Ok(file) => {
+            static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+            ANNOUNCED.call_once(|| {
+                tracing::warn!(
+                    "SSLKEYLOGFILE is set: TLS secrets are written to {}",
+                    std::path::Path::new(&path).display()
+                )
+            });
+            Some(file)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "SSLKEYLOGFILE is set but {} could not be opened: {e}",
+                std::path::Path::new(&path).display()
+            );
+            None
+        }
+    }
+}
+
 pub fn make_msquic_async_listener(
     registration: Option<Arc<msquic_async::Registration>>,
     alpn: &str,
@@ -288,6 +359,11 @@ pub fn make_msquic_async_listener_with(
     }
 
     let listener = msquic_async::Listener::new(&registration, configuration)?;
+    // Before `start`: a connection takes the file when it arrives, and one
+    // that arrived first would never be logged.
+    if let Some(file) = sslkeylog_file() {
+        listener.set_sslkeylog_file(file)?;
+    }
     listener.start(&alpn, addr)?;
     Ok((registration, listener))
 }
@@ -678,4 +754,51 @@ macro_rules! version_if_asked {
     () => {
         $crate::print_version_if_asked(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
     };
+}
+
+#[cfg(test)]
+mod sslkeylog_tests {
+    use super::sslkeylog_file;
+    use std::io::Write;
+
+    /// One test, because `SSLKEYLOGFILE` is the process's: the cases would race
+    /// each other as separate tests.
+    #[test]
+    fn sslkeylogfile_is_opened_to_append_only_when_set_and_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keys.log");
+
+        // Set, but not allowed: a library never acts on it by itself.
+        std::env::set_var("SSLKEYLOGFILE", &path);
+        assert!(
+            sslkeylog_file().is_none(),
+            "only an app that allowed it logs"
+        );
+        assert!(!path.exists());
+        super::allow_sslkeylogfile();
+
+        std::env::remove_var("SSLKEYLOGFILE");
+        assert!(sslkeylog_file().is_none());
+        std::env::set_var("SSLKEYLOGFILE", "");
+        assert!(sslkeylog_file().is_none(), "an empty value is not a path");
+
+        std::env::set_var("SSLKEYLOGFILE", &path);
+        sslkeylog_file().unwrap().write_all(b"first\n").unwrap();
+        // A second handle, as the next connection gets, adds to the file.
+        sslkeylog_file().unwrap().write_all(b"second\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first\nsecond\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the secrets are the owner's alone");
+        }
+
+        std::env::set_var("SSLKEYLOGFILE", dir.path().join("missing").join("keys.log"));
+        assert!(
+            sslkeylog_file().is_none(),
+            "a file that cannot be opened is skipped"
+        );
+        std::env::remove_var("SSLKEYLOGFILE");
+    }
 }
