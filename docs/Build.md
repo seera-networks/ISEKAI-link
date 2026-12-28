@@ -294,6 +294,13 @@ listeners), and the P2P connections they make to each other. It does not cover
 the connections to the Proxy. Those are made inside `h3-util`'s connector,
 which gives no hook before the handshake starts.
 
+Only these four apps (portal-server, portal-client, camera-server,
+camera-client) act on the variable. The libraries do not by themselves. A
+program built on `isekai-sdk` or `isekai-p2p` writes nothing unless it calls
+`isekai_link_utils::allow_sslkeylogfile()`. On unix, a file the apps create is
+readable by its owner only (0600). The first time the file is opened, the log
+says so with a `warn!`.
+
 > [!CAUTION]
 > The file decrypts every connection logged to it. Set it only while you are
 > debugging, and delete the file afterwards.

@@ -1870,6 +1870,8 @@ async fn grant_admin(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     isekai_link_utils::version_if_asked!();
+    // `SSLKEYLOGFILE` is acted on here, by the app, and not by the libraries.
+    isekai_link_utils::allow_sslkeylogfile();
     // **stderr, and `info` unless `RUST_LOG` says otherwise.**
     //
     // Two fixes in one. `fmt()` writes to *stdout* by default, which puts log
