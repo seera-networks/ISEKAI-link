@@ -145,9 +145,9 @@ pub fn allow_sslkeylogfile() {
 /// connections in parallel, 20 of 172 lines came out mixed. With one
 /// connection at a time, none did.
 ///
-/// On unix, the file is refused unless it is safe to write secrets to -- the
-/// same checks `h3-util` makes of the file it opens for the Proxy connections,
-/// so that one `SSLKEYLOGFILE` is either used by every connection or by none:
+/// On unix, the file is refused unless it is safe to write secrets to. These
+/// are the checks `h3-util` makes of the file it opens for the Proxy
+/// connections, so that a file it refuses is not written here either:
 /// - the path itself must not be a symbolic link, dangling or not, so that a
 ///   link planted there cannot send the secrets elsewhere (links in the
 ///   directories above it are still followed);
@@ -155,6 +155,12 @@ pub fn allow_sslkeylogfile() {
 ///   one does not block;
 /// - it must be owned by the effective user and have no group or other
 ///   permission bits. A file this creates is mode 0600.
+///
+/// Two more than `h3-util` makes, which it should make too: the file must
+/// have exactly one hard link, so that a link to another of the user's files
+/// cannot be planted at the path, and it is opened `O_NOCTTY`, so that a
+/// terminal named there does not become the controlling terminal before it is
+/// refused.
 ///
 /// A file that cannot be opened or is refused is reported and skipped. The
 /// connection goes ahead without it.
@@ -188,9 +194,11 @@ fn open_sslkeylog_file(path: &std::path::Path) -> std::io::Result<std::fs::File>
         // O_NOFOLLOW fails on a link in the last component, including a
         // dangling one that O_CREAT would otherwise create the target of.
         // O_NONBLOCK keeps a FIFO from blocking the open; it is refused below.
+        // O_NOCTTY keeps a terminal from becoming the process's controlling
+        // terminal in the moment before it is refused.
         options
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY);
     }
     let file = options.open(path)?;
     #[cfg(unix)]
@@ -208,6 +216,15 @@ fn open_sslkeylog_file(path: &std::path::Path) -> std::io::Result<std::fs::File>
             return Err(Error::new(
                 ErrorKind::PermissionDenied,
                 format!("owned by uid {}, not {euid}", meta.uid()),
+            ));
+        }
+        // A hard link planted at the path passes every check above when it
+        // is to one of the user's own files, and the secrets would be appended
+        // to that file.
+        if meta.nlink() != 1 {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!("has {} hard links; it must have one", meta.nlink()),
             ));
         }
         if meta.mode() & 0o077 != 0 {
@@ -886,6 +903,17 @@ mod sslkeylog_tests {
             open_sslkeylog_file(&link).is_err(),
             "a symbolic link is refused"
         );
+
+        // A hard link to a file that would pass, as another user could plant
+        // where hard links are not protected: refused, and nothing is written
+        // to the file it shares.
+        let hard = dir.path().join("hard.log");
+        std::fs::hard_link(&own, &hard).unwrap();
+        let e = open_sslkeylog_file(&hard).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        assert_eq!(std::fs::read(&own).unwrap(), b"");
+        std::fs::remove_file(&hard).unwrap();
+        open_sslkeylog_file(&own).expect("one link again: used");
 
         // A dangling link: refused, and its target is not created.
         let target = dir.path().join("elsewhere.log");
