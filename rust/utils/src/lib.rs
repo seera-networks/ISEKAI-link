@@ -147,20 +147,20 @@ pub fn allow_sslkeylogfile() {
 ///
 /// On unix, the file is refused unless it is safe to write secrets to. These
 /// are the checks `h3-util` makes of the file it opens for the Proxy
-/// connections, so that a file it refuses is not written here either:
+/// connections, so that one `SSLKEYLOGFILE` is used by every connection or by
+/// none:
 /// - the path itself must not be a symbolic link, dangling or not, so that a
 ///   link planted there cannot send the secrets elsewhere (links in the
 ///   directories above it are still followed);
 /// - it must be a regular file: a FIFO or a device is refused, and opening
 ///   one does not block;
 /// - it must be owned by the effective user and have no group or other
-///   permission bits. A file this creates is mode 0600.
-///
-/// Two more than `h3-util` makes, which it should make too: the file must
-/// have exactly one hard link, so that a link to another of the user's files
-/// cannot be planted at the path, and it is opened `O_NOCTTY`, so that a
-/// terminal named there does not become the controlling terminal before it is
-/// refused.
+///   permission bits. A file this creates is mode 0600;
+/// - it must have exactly one hard link, so that a link to another of the
+///   user's files cannot be planted at the path. The open also passes
+///   `O_NOCTTY`, so that a terminal named there does not become the
+///   controlling terminal before it is refused. (`h3-util` has made these two
+///   since 0.0.7-p6.)
 ///
 /// A file that cannot be opened or is refused is reported and skipped. The
 /// connection goes ahead without it.
