@@ -1158,8 +1158,9 @@ impl InitiatorSession {
     /// Deliberately **not** [`close`](Self::close), which is what the ordering
     /// in `portal_core::session::Connected::close` is careful about: cancelling
     /// `shutdown` makes the supervisor retire the attachment at once, and the
-    /// peer connection is still draining through that leg. This says only
-    /// "whatever happens to the leg now, let it go" and leaves the leg up.
+    /// peer connection's own close still has to cross that leg
+    /// ([`PeerSession::hang_up`](crate::peer::PeerSession::hang_up)). This says
+    /// only "whatever happens to the leg now, let it go" and leaves the leg up.
     pub fn stop_replacing_the_leg(&self) {
         self.no_replacing.cancel();
     }

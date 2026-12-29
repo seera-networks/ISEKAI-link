@@ -877,16 +877,15 @@ pub fn pair_with_code(config: PortalConfig, code: String) -> Result<PortalConfig
 /// down anyway.
 ///
 /// **Not the same 5s as `Connected::close`'s own `DRAIN_TIMEOUT`, deliberately
-/// larger.** `close()` is `peer.drain(DRAIN_TIMEOUT)` *then*
-/// `session.close().await` (the actual proxy report) — in the worst case the
-/// drain alone can spend the full `DRAIN_TIMEOUT` before the report even
-/// starts. An outer bound equal to `DRAIN_TIMEOUT` can therefore time out
-/// before the report ever runs, silently reproducing the exact failure this
-/// wait exists to prevent (the relay leg not reported closed) just with a
-/// bounded rather than unbounded wait. Confirmed live: with this at 5s, the
-/// server's connection listing never showed the leg go `Unbound` after a
-/// disconnect, even minutes later. Sized here as `DRAIN_TIMEOUT` plus real
-/// headroom for the report call itself, not just nudged past it.
+/// larger.** `close()` tells the peer (up to 1s), reports to the proxy and takes
+/// the leg down, and only then drains. An outer bound that runs out during the
+/// report silently reproduces the exact failure this wait exists to prevent
+/// (the relay leg not reported closed) just with a bounded rather than unbounded
+/// wait. Confirmed live when the drain came first and always spent its whole 5s:
+/// with this at 5s, the server's connection listing never showed the leg go
+/// `Unbound` after a disconnect, even minutes later. The drain is last now and
+/// ordinarily takes milliseconds, so what this has to cover is the report
+/// (bounded at 3s) with room to spare.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long [`connect`] waits for the peer handshake to complete before
