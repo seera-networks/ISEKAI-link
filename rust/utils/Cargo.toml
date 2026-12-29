@@ -37,6 +37,10 @@ tower = { workspace = true, features = ["util"] }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# `sslkeylog_file` refuses a key log file that is not safe to write secrets to.
+libc = { workspace = true }
+
 [target.'cfg(windows)'.dependencies]
 schannel = { workspace = true }
 windows = { workspace = true, features = ["Win32_Security_Cryptography"]}

@@ -102,6 +102,9 @@ rand = "0.8.4"
 # TCP+TLS (and h3 on QUIC, reached through the msquic transport instead).
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
 rustls = "0.23"
+# `isekai_link_utils::sslkeylog_file` on unix: `O_NOFOLLOW`, `O_NONBLOCK` and
+# `geteuid`, the same checks `h3-util` makes of the file.
+libc = "0.2"
 schannel = "0.1.27"
 serde = { version = "1.0.164", features = ["derive", "rc" ] }
 serde_json = "1"
