@@ -876,18 +876,20 @@ pub fn pair_with_code(config: PortalConfig, code: String) -> Result<PortalConfig
 /// actually report itself closed before giving up and shutting the runtime
 /// down anyway.
 ///
-/// **Not the same 5s as `Connected::close`'s own `DRAIN_TIMEOUT`, deliberately
-/// larger.** `close()` is `peer.drain(DRAIN_TIMEOUT)` *then*
-/// `session.close().await` (the actual proxy report) — in the worst case the
-/// drain alone can spend the full `DRAIN_TIMEOUT` before the report even
-/// starts. An outer bound equal to `DRAIN_TIMEOUT` can therefore time out
-/// before the report ever runs, silently reproducing the exact failure this
-/// wait exists to prevent (the relay leg not reported closed) just with a
-/// bounded rather than unbounded wait. Confirmed live: with this at 5s, the
-/// server's connection listing never showed the leg go `Unbound` after a
-/// disconnect, even minutes later. Sized here as `DRAIN_TIMEOUT` plus real
-/// headroom for the report call itself, not just nudged past it.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// **The sum of what [`Connected::close`] may do in turn**, each of which is
+/// bounded: 1s to close the peer connection, 3s to report to the proxy, 5s for
+/// the leg to stop, 5s to drain. On a network that works it is milliseconds; on
+/// one that has just gone, about three seconds. A bound that runs out inside the
+/// report silently reproduces the failure this wait exists to prevent, the relay
+/// leg not reported closed. Confirmed live with this at 5s: the server's
+/// connection listing never showed the leg go `Unbound` after a disconnect, even
+/// minutes later. Running out later than that costs a leaked registration, not
+/// a blocked thread.
+///
+/// `NETWORK_CHANGE_BLAME_MS` in the Android app has to stay longer than this.
+///
+/// [`Connected::close`]: portal_core::session::Connected::close
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(14);
 
 /// How long [`connect`] waits for the peer handshake to complete before
 /// giving up.

@@ -352,19 +352,29 @@ pub struct Connected {
 }
 
 impl Connected {
-    /// Stop the forwards, wait for msquic, report the connection closed, and
-    /// take the relay leg down.
+    /// Stop the forwards, tell the peer, take the relay leg down, and wait for
+    /// msquic.
     ///
-    /// **The order is the whole of it.** `client::forward` spawns tasks holding
-    /// `Connection` and `Stream` clones, and a registration dropped with any of
-    /// those still live blocks in `RegistrationClose` uninterruptibly — so
-    /// cancelling and then *waiting* is what makes Ctrl-C during a transfer end
-    /// the process instead of wedging it.
+    /// **The order is the whole of it**, and each step is where it is because
+    /// of the next one:
     ///
-    /// Reporting is worth doing rather than dropping for a different reason:
-    /// the listener finds who is waiting by listing connections in state
-    /// `relay`, so one nobody reports occupies its leg until the proxy expires
-    /// it.
+    /// 1. **Cancel the forwards.** `client::forward` spawns tasks holding
+    ///    `Connection` and `Stream` clones, and a registration dropped with any
+    ///    of those still live blocks in `RegistrationClose` uninterruptibly —
+    ///    so cancelling and then *waiting* is what makes Ctrl-C during a
+    ///    transfer end the process instead of wedging it.
+    /// 2. **Tell the peer, while the leg can still carry it.** Without this
+    ///    the server learns from its idle timeout, 26 seconds later.
+    /// 3. **Close the session**, which reports the connection closed and takes
+    ///    the leg down. The report is worth making because the listener finds
+    ///    who is waiting by listing connections in state `relay`, so one nobody
+    ///    reports occupies its leg until the proxy expires it.
+    /// 4. **Drain, last.** The leg's own QUIC connection is on this
+    ///    registration (this file hands it over in `RelayOptions`), so a drain
+    ///    waiting for "no live handles" before step 3 waits for something only
+    ///    step 3 can do. That was the order until this was measured: every
+    ///    disconnect took five seconds and leaked its registration, a thread
+    ///    and 0.8 MB (`docs/companion_tunnel_plan.md` §4.4).
     pub async fn close(self) {
         let Self {
             session,
@@ -377,55 +387,78 @@ impl Connected {
         // finish. Every wait below is bounded, and each of those bounds was put
         // there after something was not — so the next one that is not should
         // cost a bug report rather than a bisect.
+        //
+        // Held from the first await to the last, for a caller that stops
+        // waiting: the drain is what would leak the registration rather than
+        // block on it, and it comes last.
+        let held = NeverTheLast::new(peer.registration());
         tracing::debug!("closing: cancelling the forwards");
         shutdown.cancel();
-        // **Before anything releases the peer connection.** Doing that kills
-        // the relay leg underneath it, and a supervisor that has not been told
-        // why reads a dead leg as the relay failing: it asks the control plane
-        // for a new connection to stand a replacement on, backs off, and asks
-        // again. The far listener binds a leg for each of those rows and
-        // unbinds it moments later, so a plain disconnect arrives at the other
-        // end as a burst of connections -- measured at two per disconnect,
-        // five and eight seconds after the tap, with the session already gone.
-        //
-        // Not `session.close()`, which is still last: that cancels the
-        // supervisor's `shutdown`, which retires the attachment at once. This
-        // says only "stop replacing it" and leaves the leg where it is.
-        //
-        // **The reason it is last is not the reason this comment first gave.**
-        // It said the peer connection was still draining *through* the leg.
-        // The drain is what kills the leg: `peer.drain` is
-        // `reg.shutdown(); reg.wait_idle()`, and the leg's own QUIC connection
-        // is on that same registration (this file hands it over in
-        // `RelayOptions`). Worse, `wait_idle` then waits for a handle the leg
-        // will not release until `retire`, which `session.close()` below only
-        // reaches afterwards -- so the drain cannot succeed. Measured: seven
-        // consecutive disconnects, every one of them 5.00s from "waiting for
-        // msquic" to `msquic still had live handles after 5s`, which is
-        // `PeerSession::drain`'s failure branch and its
-        // `mem::forget(registration)`. **One leaked registration per
-        // connect/disconnect cycle**, which is the leak
-        // `portal-client-ffi`'s own doc says it is trying to avoid.
-        //
-        // Not fixed here. Reporting the leg closed has to happen before or
-        // alongside the drain, which is a different change from this one and
-        // wants its own measurement.
+        // **Before anything closes the peer connection.** A supervisor that has
+        // not been told why the leg went quiet or died reads it as the relay
+        // failing: it asks the control plane for a new connection to stand a
+        // replacement on, backs off, and asks again. The far listener binds a
+        // leg for each of those rows and unbinds it moments later, so a plain
+        // disconnect arrives at the other end as a burst of connections --
+        // measured at two per disconnect, five and eight seconds after the tap,
+        // with the session already gone.
         session.stop_replacing_the_leg();
-        // **Dropped before the wait, not after it.** `Sessions` holds a
-        // `Connection` clone of its own, and the drain below is a wait for
-        // msquic to have no live handles left — one held by a value still in
-        // scope is one that will never be released, and the wait would time out
-        // pointing at msquic rather than at this line.
+        // `Sessions` holds a `Connection` clone of its own, and one still in
+        // scope at the drain is one that will never be released.
         drop(sessions);
-        tracing::debug!("closing: waiting for msquic to release the peer connection");
-        if !peer.drain(DRAIN_TIMEOUT).await {
-            tracing::warn!("msquic still had live handles after {DRAIN_TIMEOUT:?}");
+        tracing::debug!("closing: telling the peer");
+        if !peer.hang_up(HANG_UP_TIMEOUT).await {
+            tracing::debug!("the peer connection did not close within {HANG_UP_TIMEOUT:?}");
         }
         tracing::debug!("closing: reporting the connection closed and taking the leg down");
         session.close().await;
+        tracing::debug!("closing: waiting for msquic to release its handles");
+        if peer.drain(DRAIN_TIMEOUT).await {
+            held.release();
+        } else {
+            tracing::warn!("msquic still had live handles after {DRAIN_TIMEOUT:?}");
+        }
         tracing::debug!("closed");
     }
 }
+
+/// A reference to a registration that is leaked rather than dropped, unless
+/// [`release`](Self::release) says msquic is finished with it.
+///
+/// **For the future that is dropped halfway.** Dropping the last
+/// `Arc<Registration>` runs `RegistrationClose`, which blocks its thread until
+/// every handle is gone. `PeerSession::drain` avoids that by leaking when it
+/// times out, and a [`Connected::close`] abandoned before it gets there --
+/// `portal-client-ffi` gives up after a while and shuts its runtime down --
+/// never reaches the line that does. With one of these alive, no other drop is
+/// the last.
+struct NeverTheLast(Option<Arc<Registration>>);
+
+impl NeverTheLast {
+    fn new(reg: &Arc<Registration>) -> Self {
+        Self(Some(Arc::clone(reg)))
+    }
+
+    /// Nothing is open on it any more: let it close.
+    fn release(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for NeverTheLast {
+    fn drop(&mut self) {
+        if let Some(reg) = self.0.take() {
+            std::mem::forget(reg);
+        }
+    }
+}
+
+/// How long [`Connected::close`] waits for the peer connection to close.
+///
+/// A round trip on a connection that works. On one that does not -- the network
+/// has just gone, which is a common reason to be closing -- it is time spent
+/// for nothing, so it is short.
+const HANG_UP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// How long [`Connected::close`] waits for msquic to let its handles go.
 ///
@@ -905,7 +938,7 @@ async fn open_the_peer_connection(
         }
     };
 
-    let peer = transport::connect(
+    let peer = match transport::connect(
         Some(reg),
         &host,
         session.local_addr().port(),
@@ -916,7 +949,17 @@ async fn open_the_peer_connection(
         },
         shutdown,
     )
-    .await?;
+    .await
+    {
+        Ok(peer) => peer,
+        // Closed for the reason the refusals above are: dropping the session
+        // only asks for the report, and a caller that ends on this error takes
+        // the runtime away before it is made.
+        Err(e) => {
+            session.close().await;
+            return Err(e);
+        }
+    };
 
     // The address offered above is the one the leg had a moment ago, and this
     // end's address moves: a renewed DHCP lease, SLAAC, a different network.
@@ -969,6 +1012,46 @@ const OBSERVED_ADDRESS_WAIT: std::time::Duration = std::time::Duration::from_sec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A close abandoned halfway must not block whoever abandons it.** The
+    /// connection stands for the relay leg: a handle still open when the
+    /// future holding the registration goes away. Without the leak, the last
+    /// reference drops here and `RegistrationClose` waits for that handle on
+    /// this thread, which is the one that would have to release it.
+    #[test]
+    fn a_registration_with_live_handles_is_never_closed_by_a_drop() {
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let reg = Arc::new(Registration::new(&msquic::RegistrationConfig::default()).unwrap());
+            let leg = msquic_async::Connection::new(&reg).unwrap();
+            let held = NeverTheLast::new(&reg);
+            let watching = Arc::downgrade(&reg);
+            drop(reg);
+            drop(held);
+            let _ = done.send((watching, leg));
+        });
+        let (watching, leg) = waited
+            .recv_timeout(Duration::from_secs(10))
+            .expect("dropping it blocked in RegistrationClose");
+        let reg = watching.upgrade().expect("leaked, so still there");
+        // Taken back and closed properly: msquic aborts a process that ends
+        // with a registration open.
+        drop(leg);
+        // SAFETY: the count is the one `NeverTheLast` forgot, and `reg` holds
+        // another.
+        unsafe { Arc::decrement_strong_count(Arc::as_ptr(&reg)) };
+        assert_eq!(Arc::strong_count(&reg), 1);
+    }
+
+    /// And one msquic is finished with is let go, not leaked.
+    #[test]
+    fn a_released_registration_is_dropped() {
+        let reg = Arc::new(Registration::new(&msquic::RegistrationConfig::default()).unwrap());
+        let held = NeverTheLast::new(&reg);
+        assert_eq!(Arc::strong_count(&reg), 2);
+        held.release();
+        assert_eq!(Arc::strong_count(&reg), 1);
+    }
 
     /// A pairing is recorded, and starts the server's record over -- its pin
     /// dropped -- even when Identity cannot be asked, which is the inner

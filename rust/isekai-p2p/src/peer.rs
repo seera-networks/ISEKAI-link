@@ -1021,7 +1021,33 @@ impl PeerSession {
         &self.registration
     }
 
+    /// Close the connection, and wait up to `within` for msquic to have
+    /// finished closing it: the peer answered, or did not and msquic stopped
+    /// waiting.
+    ///
+    /// **For a connection carried by a relay leg, and before the leg goes.**
+    /// The `CONNECTION_CLOSE` crosses the leg like everything else, so a leg
+    /// taken down first leaves the peer with nothing but its idle timeout:
+    /// measured at 26 seconds during which the far end holds the connection,
+    /// its streams and the leg's sockets for somebody who has left.
+    ///
+    /// **`true` does not say the peer heard.** msquic gives a close a few
+    /// probe timeouts and then reports it complete either way, and
+    /// `msquic-async` does not pass on which it was. `false` is `within`
+    /// running out first. Neither changes what comes next: take the leg down,
+    /// then [`drain`](Self::drain).
+    pub async fn hang_up(&self, within: Duration) -> bool {
+        // Either answer ends the wait: closed by this, or already gone, and
+        // then there is nobody left to tell.
+        let closed = std::future::poll_fn(|cx| self.connection.poll_shutdown(cx, 0));
+        tokio::time::timeout(within, closed).await.is_ok()
+    }
+
     /// Release everything and wait for msquic to be finished with it.
+    ///
+    /// **A relay leg opened on the same registration is one of the things it
+    /// waits for**, and it cannot be released from here. Close the session
+    /// that holds the leg first, or this waits out `timeout` every time.
     ///
     /// **Takes `self` by value because that is the mechanism, not a
     /// convenience.** `wait_idle` resolves once every tracked handle is gone,

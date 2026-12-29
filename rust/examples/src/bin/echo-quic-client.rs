@@ -72,6 +72,10 @@ use isekai_sdk::quic::{
 use isekai_sdk::{CancellationToken, Redeemed, Sdk};
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
 
+/// How long to wait for the server to acknowledge the close: a round trip, and
+/// not long on a network that has gone.
+const HANG_UP_WITHIN: Duration = Duration::from_secs(1);
+
 /// How long to wait for the relay leg to report where it is reachable.
 ///
 /// **A missing report costs a direct path, not the session.** Blocking on it
@@ -292,26 +296,24 @@ async fn run() -> Result<(), Failed> {
     // 1. cancel, so the path loop and the route printer let their `Connection`
     //    clones go;
     // 2. `stop_replacing_the_leg` and *not* `close`, because closing retires
-    //    the attachment at once and the drain below needs the leg where it is;
-    // 3. drop this scope's own clone -- a handle held by a value still in scope
+    //    the attachment at once and the next step needs the leg where it is;
+    // 3. hang up, which tells the server over that leg. Without it the server
+    //    finds out from its idle timeout;
+    // 4. close the session, which reports the connection closed and takes the
+    //    leg down. The leg's own QUIC is on this registration, so a drain
+    //    before this one waits for a handle nobody has released;
+    // 5. drop this scope's own clone -- a handle held by a value still in scope
     //    is one the drain will wait for and never get;
-    // 4. drain, which leaks the registration rather than blocking if a handle
-    //    is still live;
-    // 5. close the session **last**, which reports the connection closed and
-    //    takes the leg down.
-    //
-    // `Connected::close` also records that step 4 cannot fully succeed today --
-    // the leg's own QUIC is on this registration and does not release until
-    // `retire`, which step 5 only reaches afterwards -- so a `false` here is
-    // expected rather than alarming. That is portal's note to fix, not this
-    // example's to work around.
+    // 6. drain, which leaks the registration rather than blocking if a handle
+    //    is still live after all that.
     shutdown.cancel();
     session.stop_replacing_the_leg();
+    peer.hang_up(HANG_UP_WITHIN).await;
+    session.close().await;
     drop(conn);
     if !peer.drain(DRAIN_WITHIN).await {
         eprintln!("msquic still had live handles after {DRAIN_WITHIN:?}");
     }
-    session.close().await;
     outcome
 }
 

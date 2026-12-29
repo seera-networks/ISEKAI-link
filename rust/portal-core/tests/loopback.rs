@@ -1616,6 +1616,46 @@ async fn exchange(client: &mut TcpStream, message: &[u8; 5]) -> [u8; 5] {
     reply
 }
 
+/// **Hanging up tells the peer before the path to it goes away.**
+///
+/// The hop stands in for a relay leg: everything between the two ends crosses
+/// it, and it is taken down right after, as `session::Connected::close` does
+/// with the leg. A close that had not crossed by then never would, and the
+/// server would hold the connection until its idle timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hanging_up_reaches_the_peer_before_the_leg_goes() {
+    struct PassAll;
+    impl isekai_p2p::agent::DatapathHook for PassAll {
+        fn outbound(&self, _p: &[u8]) -> isekai_p2p::agent::Verdict {
+            isekai_p2p::agent::Verdict::Pass
+        }
+        fn inbound(&self, _p: &[u8]) -> isekai_p2p::agent::Verdict {
+            isekai_p2p::agent::Verdict::Pass
+        }
+    }
+    let mut halves = connected_through_hook(Catalogue::new(), Arc::new(PassAll)).await;
+    let server = halves.peer_side.take().expect("the server's side");
+
+    let closed = halves
+        .session
+        .as_ref()
+        .expect("not drained yet")
+        .hang_up(Duration::from_secs(5))
+        .await;
+    drop(halves._hop.take());
+    assert!(closed, "the connection did not finish closing");
+
+    // Far inside `IDLE_TIMEOUT`, which is what would end it otherwise.
+    let ended = tokio::time::timeout(Duration::from_secs(5), server.accept_inbound_stream())
+        .await
+        .expect("the server heard of the close rather than timing the client out");
+    assert!(ended.is_err(), "a stream arrived on a closed connection");
+
+    drop(ended);
+    drop(server);
+    drain(halves).await;
+}
+
 /// Release everything, then wait for msquic's handles to close.
 ///
 /// **Takes `Halves` by value**, because waiting while still holding the
