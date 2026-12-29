@@ -1456,6 +1456,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "isekai-p2p-core",
+ "libc",
  "rcgen",
  "schannel",
  "seera-h3-util",

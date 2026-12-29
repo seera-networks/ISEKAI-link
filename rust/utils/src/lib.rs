@@ -128,8 +128,7 @@ pub fn allow_sslkeylogfile() {
 /// and Wireshark use. Every listener and every peer connection this process
 /// makes then writes its TLS secrets there once the handshake completes. That
 /// is enough to decrypt the whole connection, so it is read from the
-/// environment and never from a config file or a flag. On unix, a file it
-/// creates is readable by its owner only (0600). The first time any
+/// environment and never from a config file or a flag. The first time any
 /// connection, this one or one to the Proxy, is about to write it, a `warn!`
 /// says so ([`isekai_p2p_core::sslkeylog::allowed`]).
 ///
@@ -146,29 +145,82 @@ pub fn allow_sslkeylogfile() {
 /// connections in parallel, 20 of 172 lines came out mixed. With one
 /// connection at a time, none did.
 ///
-/// A file that cannot be opened is reported and skipped. The connection goes
-/// ahead without it.
+/// On unix, the file is refused unless it is safe to write secrets to -- the
+/// same checks `h3-util` makes of the file it opens for the Proxy connections,
+/// so that one `SSLKEYLOGFILE` is either used by every connection or by none:
+/// - the path itself must not be a symbolic link, dangling or not, so that a
+///   link planted there cannot send the secrets elsewhere (links in the
+///   directories above it are still followed);
+/// - it must be a regular file: a FIFO or a device is refused, and opening
+///   one does not block;
+/// - it must be owned by the effective user and have no group or other
+///   permission bits. A file this creates is mode 0600.
+///
+/// A file that cannot be opened or is refused is reported and skipped. The
+/// connection goes ahead without it.
 pub fn sslkeylog_file() -> Option<std::fs::File> {
     if !isekai_p2p_core::sslkeylog::allowed() {
         return None;
     }
     let path = std::env::var_os("SSLKEYLOGFILE").filter(|p| !p.is_empty())?;
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    match options.open(&path) {
+    match open_sslkeylog_file(std::path::Path::new(&path)) {
         // The one-time `warn!` that says where the secrets go came from
         // `allowed()` above, which every writer of the file asks.
         Ok(file) => Some(file),
         Err(e) => {
             tracing::warn!(
-                "SSLKEYLOGFILE is set but {} could not be opened: {e}",
+                "SSLKEYLOGFILE is set but {} cannot be used: {e}",
                 std::path::Path::new(&path).display()
             );
             None
         }
     }
+}
+
+/// Opens `path` to append, and on unix refuses it unless it is safe to write
+/// secrets to (see [`sslkeylog_file`]).
+fn open_sslkeylog_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW fails on a link in the last component, including a
+        // dangling one that O_CREAT would otherwise create the target of.
+        // O_NONBLOCK keeps a FIFO from blocking the open; it is refused below.
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::MetadataExt;
+        // Checked on the open handle, so it is the file that will be written.
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        }
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!("owned by uid {}, not {euid}", meta.uid()),
+            ));
+        }
+        if meta.mode() & 0o077 != 0 {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                format!(
+                    "mode {:o} lets others in; it must be 0600 or stricter",
+                    meta.mode() & 0o7777
+                ),
+            ));
+        }
+    }
+    Ok(file)
 }
 
 pub fn make_msquic_async_listener(
@@ -798,5 +850,60 @@ mod sslkeylog_tests {
             "a file that cannot be opened is skipped"
         );
         std::env::remove_var("SSLKEYLOGFILE");
+    }
+
+    /// The files `sslkeylog_file` refuses on unix: the same ones `h3-util`
+    /// refuses for the Proxy connections. Calls the opener directly, so it
+    /// does not touch `SSLKEYLOGFILE` and cannot race the test above.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_log_file_that_is_not_safe_is_refused() {
+        use super::open_sslkeylog_file;
+        use std::io::ErrorKind;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // A file of the owner's alone is used, and one this creates is 0600.
+        let own = dir.path().join("own.log");
+        open_sslkeylog_file(&own).unwrap();
+        let mode = std::fs::metadata(&own).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        // Readable by the group or others: refused, and left as it was.
+        let shared = dir.path().join("shared.log");
+        std::fs::write(&shared, "").unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = open_sslkeylog_file(&shared).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::PermissionDenied, "{e}");
+        let mode = std::fs::metadata(&shared).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o644, "the check does not change the file");
+
+        // A link to a file that would pass: refused all the same.
+        let link = dir.path().join("link.log");
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        assert!(
+            open_sslkeylog_file(&link).is_err(),
+            "a symbolic link is refused"
+        );
+
+        // A dangling link: refused, and its target is not created.
+        let target = dir.path().join("elsewhere.log");
+        let dangling = dir.path().join("dangling.log");
+        std::os::unix::fs::symlink(&target, &dangling).unwrap();
+        assert!(open_sslkeylog_file(&dangling).is_err());
+        assert!(!target.exists(), "O_CREAT did not follow the link");
+
+        // A directory is not a regular file.
+        assert!(open_sslkeylog_file(dir.path()).is_err());
+
+        // A FIFO: the open does not block, and it is refused -- by the open
+        // itself (ENXIO, a write-only non-blocking open with no reader) or,
+        // with a reader, by the regular-file check.
+        let fifo = dir.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(open_sslkeylog_file(&fifo).is_err(), "a FIFO is refused");
     }
 }
