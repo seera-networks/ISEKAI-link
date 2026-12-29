@@ -294,7 +294,10 @@ impl MasqueH3Transport {
         // describe is the host's network, and `connect` has a dozen callers
         // that have no business knowing about it (see
         // [`crate::local_address`]).
-        .with_local_address_policies(crate::local_address::current().as_policies());
+        .with_local_address_policies(crate::local_address::current().as_policies())
+        // The TLS key log, only once the program has opted in
+        // ([`crate::sslkeylog`]).
+        .allow_sslkeylogfile(crate::sslkeylog::allowed());
         // **Both kinds of transport ask for the connections now, for opposite
         // reasons.**
         //

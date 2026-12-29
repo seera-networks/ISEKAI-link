@@ -104,10 +104,6 @@ pub struct ListenerOptions {
     pub multipath: bool,
 }
 
-/// Whether this process lets [`sslkeylog_file`] read `SSLKEYLOGFILE`. Off
-/// until [`allow_sslkeylogfile`] is called.
-static SSLKEYLOG_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Let [`sslkeylog_file`] act on `SSLKEYLOGFILE`, for the rest of the process.
 ///
 /// **Called by the apps' own `main`, not by any library.** This crate and
@@ -116,8 +112,12 @@ static SSLKEYLOG_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 /// themselves, every program built on them would write its secrets there
 /// without asking. The portal and camera binaries call this; the phone FFIs do
 /// not.
+///
+/// It covers the connections to the Proxy as well: the flag is
+/// [`isekai_p2p_core::sslkeylog`]'s, which the connectors built there and
+/// here read.
 pub fn allow_sslkeylogfile() {
-    SSLKEYLOG_ALLOWED.store(true, std::sync::atomic::Ordering::Relaxed);
+    isekai_p2p_core::sslkeylog::allow();
 }
 
 /// The file `SSLKEYLOGFILE` names, opened to append, or `None`. It is `None`
@@ -129,11 +129,14 @@ pub fn allow_sslkeylogfile() {
 /// makes then writes its TLS secrets there once the handshake completes. That
 /// is enough to decrypt the whole connection, so it is read from the
 /// environment and never from a config file or a flag. On unix, a file it
-/// creates is readable by its owner only (0600). The first time the file is
-/// opened, a `warn!` says so.
+/// creates is readable by its owner only (0600). The first time any
+/// connection, this one or one to the Proxy, is about to write it, a `warn!`
+/// says so ([`isekai_p2p_core::sslkeylog::allowed`]).
 ///
-/// It does not cover the connections to the Proxy. Those are made inside
-/// `h3-util`'s connector, which gives no hook before the handshake starts.
+/// The connections to the Proxy are made inside `h3-util`'s connector, which
+/// opens the file itself when told it may (`allow_sslkeylogfile(true)` on
+/// `H3MsQuicAsyncConnector`); the connectors built in `isekai-p2p-core` and
+/// in this crate pass it [`isekai_p2p_core::sslkeylog::allowed`].
 ///
 /// A new handle is opened on each call. With append mode, each connection's
 /// writes go to the end of the file, so they do not overwrite each other.
@@ -146,7 +149,7 @@ pub fn allow_sslkeylogfile() {
 /// A file that cannot be opened is reported and skipped. The connection goes
 /// ahead without it.
 pub fn sslkeylog_file() -> Option<std::fs::File> {
-    if !SSLKEYLOG_ALLOWED.load(std::sync::atomic::Ordering::Relaxed) {
+    if !isekai_p2p_core::sslkeylog::allowed() {
         return None;
     }
     let path = std::env::var_os("SSLKEYLOGFILE").filter(|p| !p.is_empty())?;
@@ -155,16 +158,9 @@ pub fn sslkeylog_file() -> Option<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     match options.open(&path) {
-        Ok(file) => {
-            static ANNOUNCED: std::sync::Once = std::sync::Once::new();
-            ANNOUNCED.call_once(|| {
-                tracing::warn!(
-                    "SSLKEYLOGFILE is set: TLS secrets are written to {}",
-                    std::path::Path::new(&path).display()
-                )
-            });
-            Some(file)
-        }
+        // The one-time `warn!` that says where the secrets go came from
+        // `allowed()` above, which every writer of the file asks.
+        Ok(file) => Some(file),
         Err(e) => {
             tracing::warn!(
                 "SSLKEYLOGFILE is set but {} could not be opened: {e}",
@@ -376,7 +372,8 @@ pub async fn create_normal_channel(
     is_unconnected: bool,
 ) -> anyhow::Result<channel_masque::H3Channel<H3MsQuicAsyncConnector, Full<Bytes>>> {
     let connector =
-        H3MsQuicAsyncConnector::new(uri.clone(), config, Some(config_qmux), is_unconnected, reg);
+        H3MsQuicAsyncConnector::new(uri.clone(), config, Some(config_qmux), is_unconnected, reg)
+            .allow_sslkeylogfile(isekai_p2p_core::sslkeylog::allowed());
     let channel = channel_masque::H3Channel::<_, Full<Bytes>>::new(connector, uri.clone(), None);
     Ok(channel)
 }
@@ -606,7 +603,8 @@ pub async fn create_masque_channel(
         Some(config_qmux),
         is_unconnected,
         reg,
-    );
+    )
+    .allow_sslkeylogfile(isekai_p2p_core::sslkeylog::allowed());
     // Optionally hand the underlying QUIC connection back to the caller so it
     // can poll connection events (e.g. observed-address reports).
     let connector = if let Some(conn_tx) = conn_tx {
