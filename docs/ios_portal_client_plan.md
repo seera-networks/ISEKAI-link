@@ -254,6 +254,10 @@ Endpoint 鍵は `EndpointKeyStore` で Keychain に置く。
 
 ## 7. 段 C — Packet Tunnel Provider（未検証、不足部品あり）
 
+> **段 C は `docs/companion_tunnel_plan.md` に引き継いだ。** 以下は当時の検討の記録である。
+> 今は次の 2 点が違う。§7.1 の entitlement に個別の申請は要らない。§7.3 の「名前の一覧」も、
+> 利用者が登録したサービスだけを扱う設計では前提にならない。
+
 端末全体・常時・他アプリから、を満たす唯一の道。**未知が 3 つあり、この順で潰す。**
 
 ### 7.1 entitlement が下りるか
