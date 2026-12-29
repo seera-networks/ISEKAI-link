@@ -34,10 +34,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.portal_client_ffi.PathStatus
 import uniffi.portal_client_ffi.PortalConfig
 import uniffi.portal_client_ffi.PortalException
 import uniffi.portal_client_ffi.PortalSession
 import uniffi.portal_client_ffi.ServiceForward
+import uniffi.portal_client_ffi.SessionObserver
+import uniffi.portal_client_ffi.SessionState
 import uniffi.portal_client_ffi.connectServices
 import java.io.File
 
@@ -118,9 +121,36 @@ class ShareService : Service() {
         data class Stuck(val forwards: List<ShareForward>, val why: String) : State()
     }
 
+    /**
+     * Which path the shared services are on, for the dot on the screen.
+     *
+     * **Kept apart from [State]** because the core reports it on its own
+     * schedule: the first route can arrive before `connectServices` returns,
+     * and later ones whenever the traffic moves, without the state changing.
+     */
+    enum class Route {
+        /** A direct path between the phone and the server is carrying the traffic. */
+        DIRECT,
+        /** The relay is carrying it (a direct path may still be on the way). */
+        RELAY,
+        /** The relay leg went and nothing replaced it yet. */
+        NONE,
+    }
+
     companion object {
         private val _state = MutableStateFlow<State>(State.Off)
         val state: StateFlow<State> = _state.asStateFlow()
+
+        private val _route = MutableStateFlow<Route?>(null)
+        /** `null` while not sharing, and while the core has not said yet. */
+        val route: StateFlow<Route?> = _route.asStateFlow()
+
+        /** Which [Route] a [PathStatus] is: the same reading as the chat screen's route line. */
+        fun routeOf(status: PathStatus): Route = when {
+            !status.onRelay -> Route.DIRECT
+            status.relay == null -> Route.NONE
+            else -> Route.RELAY
+        }
 
         /** Shares every one of [forwards] at once; a second start replaces the first. */
         fun start(context: Context, forwards: List<ShareForward>) {
@@ -189,6 +219,13 @@ class ShareService : Service() {
      */
     @Volatile
     private var session: PortalSession? = null
+
+    /**
+     * Which dial a route belongs to. A session being closed in the background
+     * after a network change can still report, and its route must not paint
+     * the dot of the one that replaced it.
+     */
+    private val dials = java.util.concurrent.atomic.AtomicLong()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     /** Bumped by a network arriving or a sign-in, to cut a backoff short. */
@@ -251,6 +288,7 @@ class ShareService : Service() {
             session = null
         }
         _state.value = State.Off
+        _route.value = null
         // The ongoing notification goes with the service, and the person is
         // probably in the other app, wondering why it stopped working.
         if (wasStopped(this)) notifyStopped()
@@ -347,11 +385,24 @@ class ShareService : Service() {
                 ),
                 refreshToken = stored?.refreshToken,
                 accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
-                // The foreground notification already polls isClosed().
-                observer = null,
+                // Only the route is read here. Ends of sessions are still
+                // noticed by polling isClosed(), as before.
+                observer = routeObserver(dials.incrementAndGet()),
                 forwards = forwards.map { ServiceForward(it.service, it.port.toUShort()) },
             ).also { session = it }
         }
+    }
+
+    /** Hands the core's routes for dial [dial] to [route], while that dial is the latest. */
+    private fun routeObserver(dial: Long) = object : SessionObserver {
+        override fun onState(state: SessionState, detail: String) {}
+
+        // Called on the core's threads; a StateFlow is safe to set from any.
+        override fun onPath(status: PathStatus) {
+            if (dials.get() == dial) _route.value = routeOf(status)
+        }
+
+        override fun onRtt(rttMs: Double) {}
     }
 
     private suspend fun closeSession() {
@@ -407,6 +458,8 @@ class ShareService : Service() {
 
     private fun publish(state: State, text: String) {
         _state.value = state
+        // Not on `Sharing`: its route may already have arrived (see [route]).
+        if (state !is State.Sharing) _route.value = null
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(text))
     }
 
