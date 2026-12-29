@@ -40,6 +40,7 @@ Always built:
 | `ml_dsa` | ML-DSA-65 keys as a next key (aws-lc-rs): made from a 32-byte seed, the public key as an AKP JWK. Identity never rotates to ES256, so a key history commits to ML-DSA from seq 1. Signs (pure, empty context) and verifies for the rotation: the statement, the declaration to Identity, an attestation by the new head. Verifies ML-DSA-87 as well, so a peer that rotates on to 87 stays reachable; nothing makes an 87 key yet. An Endpoint whose key was rotated to ML-DSA-65 signs PoP with it, and keeps it as a `{"alg":"ML-DSA-65","seed":…}` key file |
 | `seal` | an Endpoint's next key sealed under a password (spec §8.6.6 "次の鍵の保管"): Argon2id, XChaCha20-Poly1305, the associated data `key_log` fixes; the file shows nothing of the key |
 | `mtu` | what a peer connection's MTU leaves for a datagram |
+| `sslkeylog` | whether the program has opted in to writing its TLS secrets to `SSLKEYLOGFILE`. Off unless a `main` calls `allow`; the connectors of `transport` and `bind` read it |
 
 Behind the `msquic` feature, which is **off by default** so the crate builds and
 tests without the native stack:

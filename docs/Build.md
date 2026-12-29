@@ -290,9 +290,11 @@ SSLKEYLOGFILE=/tmp/keys.log cargo run -p portal-server
 ```
 
 It covers what the apps accept (portal-server's and camera-server's
-listeners), and the P2P connections they make to each other. It does not cover
-the connections to the Proxy. Those are made inside `h3-util`'s connector,
-which gives no hook before the handshake starts.
+listeners), the P2P connections they make to each other, and the HTTP/3
+connections they make to Identity and the Proxy: the control plane and the
+MASQUE relay legs, over QUIC or the QMUX (TCP) fallback. So one file decrypts
+both the outer connection to the Proxy and the P2P connection carried inside
+it.
 
 Only these four apps (portal-server, portal-client, camera-server,
 camera-client) act on the variable. The libraries do not by themselves. A
