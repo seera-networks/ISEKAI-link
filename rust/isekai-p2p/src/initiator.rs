@@ -1146,9 +1146,11 @@ impl InitiatorSession {
 
     /// Stop replacing the leg, without taking the one there is down.
     ///
-    /// **For a caller that is about to close the peer connection.** Releasing
-    /// it kills the leg underneath, and a supervisor that has not been told
-    /// why reads that as the relay failing and asks the control plane for a
+    /// **For a caller that is about to close the peer connection.** Between
+    /// that and [`close`](Self::close) the leg can go -- shutting down the
+    /// registration the two share kills it, and so does a network that has
+    /// just gone -- and a supervisor that has not been told the session is
+    /// ending reads that as the relay failing and asks the control plane for a
     /// new connection to stand a replacement on -- several times, backing off,
     /// while everything it is repairing is on its way out. Each attempt leaves
     /// a connection row the far listener dutifully binds a leg for and then
@@ -1440,10 +1442,11 @@ async fn supervise(
         // there to fall back to.
         published.leg_is_gone();
         if no_replacing.is_cancelled() {
-            // **The caller is closing, and took the leg out by doing it.** The
-            // peer connection is being released, which is what killed this
-            // leg; standing another one up would spend connection rows the far
-            // listener binds and unbinds for a session that is already going.
+            // **The caller is closing, and the leg went first.** It has asked
+            // for no replacement and has not called `close` yet -- it is
+            // telling the peer. Standing another leg up would spend connection
+            // rows the far listener binds and unbinds for a session that is
+            // already going.
             // Same shape as "nothing replaced it" below: keep the attachment
             // so the row stays claimed, and let `close` retire it.
             shutdown.cancelled().await;
@@ -1578,8 +1581,9 @@ async fn stand_up_again(
             // did fail, the peer connection carried on over a direct path, and
             // only then did the application disconnect -- would otherwise go
             // unseen until `shutdown`, which `Connected::close` does not
-            // cancel until after its drain. An `attach` fired in that window
-            // makes exactly the connection row this is here to stop making.
+            // cancel until it has told the peer. An `attach` fired in that
+            // window makes exactly the connection row this is here to stop
+            // making.
             _ = no_replacing.cancelled() => return None,
             _ = ended.cancelled() => {
                 // The Endpoint is refused, not the relay. A new connection id

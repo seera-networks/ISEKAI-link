@@ -876,17 +876,20 @@ pub fn pair_with_code(config: PortalConfig, code: String) -> Result<PortalConfig
 /// actually report itself closed before giving up and shutting the runtime
 /// down anyway.
 ///
-/// **Not the same 5s as `Connected::close`'s own `DRAIN_TIMEOUT`, deliberately
-/// larger.** `close()` tells the peer (up to 1s), reports to the proxy and takes
-/// the leg down, and only then drains. An outer bound that runs out during the
-/// report silently reproduces the exact failure this wait exists to prevent
-/// (the relay leg not reported closed) just with a bounded rather than unbounded
-/// wait. Confirmed live when the drain came first and always spent its whole 5s:
-/// with this at 5s, the server's connection listing never showed the leg go
-/// `Unbound` after a disconnect, even minutes later. The drain is last now and
-/// ordinarily takes milliseconds, so what this has to cover is the report
-/// (bounded at 3s) with room to spare.
-const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
+/// **The sum of what [`Connected::close`] may do in turn**, each of which is
+/// bounded: 1s to close the peer connection, 3s to report to the proxy, 5s for
+/// the leg to stop, 5s to drain. On a network that works it is milliseconds; on
+/// one that has just gone, about three seconds. A bound that runs out inside the
+/// report silently reproduces the failure this wait exists to prevent, the relay
+/// leg not reported closed. Confirmed live with this at 5s: the server's
+/// connection listing never showed the leg go `Unbound` after a disconnect, even
+/// minutes later. Running out later than that costs a leaked registration, not
+/// a blocked thread.
+///
+/// `NETWORK_CHANGE_BLAME_MS` in the Android app has to stay longer than this.
+///
+/// [`Connected::close`]: portal_core::session::Connected::close
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(14);
 
 /// How long [`connect`] waits for the peer handshake to complete before
 /// giving up.

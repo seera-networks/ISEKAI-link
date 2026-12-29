@@ -1636,14 +1636,14 @@ async fn hanging_up_reaches_the_peer_before_the_leg_goes() {
     let mut halves = connected_through_hook(Catalogue::new(), Arc::new(PassAll)).await;
     let server = halves.peer_side.take().expect("the server's side");
 
-    let told = halves
+    let closed = halves
         .session
         .as_ref()
         .expect("not drained yet")
         .hang_up(Duration::from_secs(5))
         .await;
     drop(halves._hop.take());
-    assert!(told, "the close was not acknowledged");
+    assert!(closed, "the connection did not finish closing");
 
     // Far inside `IDLE_TIMEOUT`, which is what would end it otherwise.
     let ended = tokio::time::timeout(Duration::from_secs(5), server.accept_inbound_stream())

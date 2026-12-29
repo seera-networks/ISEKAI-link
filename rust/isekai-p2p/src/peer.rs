@@ -1021,8 +1021,9 @@ impl PeerSession {
         &self.registration
     }
 
-    /// Close the connection and wait, up to `within`, for the peer to have
-    /// been told.
+    /// Close the connection, and wait up to `within` for msquic to have
+    /// finished closing it: the peer answered, or did not and msquic stopped
+    /// waiting.
     ///
     /// **For a connection carried by a relay leg, and before the leg goes.**
     /// The `CONNECTION_CLOSE` crosses the leg like everything else, so a leg
@@ -1030,8 +1031,10 @@ impl PeerSession {
     /// measured at 26 seconds during which the far end holds the connection,
     /// its streams and the leg's sockets for somebody who has left.
     ///
-    /// `false` if `within` ran out, which is ordinary on a network that has
-    /// just gone and changes nothing about what comes next: take the leg down,
+    /// **`true` does not say the peer heard.** msquic gives a close a few
+    /// probe timeouts and then reports it complete either way, and
+    /// `msquic-async` does not pass on which it was. `false` is `within`
+    /// running out first. Neither changes what comes next: take the leg down,
     /// then [`drain`](Self::drain).
     pub async fn hang_up(&self, within: Duration) -> bool {
         // Either answer ends the wait: closed by this, or already gone, and
