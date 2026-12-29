@@ -21,6 +21,22 @@ pub fn allow() {
 }
 
 /// Whether [`allow`] has been called.
+///
+/// **Every connection that is about to write the file asks this first**, so
+/// this is where the one-time `warn!` lives: the first time it answers `true`
+/// with `SSLKEYLOGFILE` set, it says where the secrets go. Not every writer
+/// could say it -- the connectors to Identity and the Proxy hand the file to
+/// `h3-util`, which opens it itself and logs only at `info!`.
 pub fn allowed() -> bool {
-    ALLOWED.load(Ordering::Relaxed)
+    let allowed = ALLOWED.load(Ordering::Relaxed);
+    if allowed && let Some(path) = std::env::var_os("SSLKEYLOGFILE").filter(|p| !p.is_empty()) {
+        static ANNOUNCED: std::sync::Once = std::sync::Once::new();
+        ANNOUNCED.call_once(|| {
+            tracing::warn!(
+                "SSLKEYLOGFILE is set: TLS secrets are written to {}",
+                std::path::Path::new(&path).display()
+            )
+        });
+    }
+    allowed
 }

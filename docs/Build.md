@@ -300,8 +300,8 @@ Only these four apps (portal-server, portal-client, camera-server,
 camera-client) act on the variable. The libraries do not by themselves. A
 program built on `isekai-sdk` or `isekai-p2p` writes nothing unless it calls
 `isekai_link_utils::allow_sslkeylogfile()`. On unix, a file the apps create is
-readable by its owner only (0600). The first time the file is opened, the log
-says so with a `warn!`.
+readable by its owner only (0600). The first time a connection of any of
+these kinds is about to write it, the log says so with a `warn!`.
 
 > [!CAUTION]
 > The file decrypts every connection logged to it. Set it only while you are

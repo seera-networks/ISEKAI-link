@@ -129,8 +129,9 @@ pub fn allow_sslkeylogfile() {
 /// makes then writes its TLS secrets there once the handshake completes. That
 /// is enough to decrypt the whole connection, so it is read from the
 /// environment and never from a config file or a flag. On unix, a file it
-/// creates is readable by its owner only (0600). The first time the file is
-/// opened, a `warn!` says so.
+/// creates is readable by its owner only (0600). The first time any
+/// connection, this one or one to the Proxy, is about to write it, a `warn!`
+/// says so ([`isekai_p2p_core::sslkeylog::allowed`]).
 ///
 /// The connections to the Proxy are made inside `h3-util`'s connector, which
 /// opens the file itself when told it may (`allow_sslkeylogfile(true)` on
@@ -157,16 +158,9 @@ pub fn sslkeylog_file() -> Option<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     match options.open(&path) {
-        Ok(file) => {
-            static ANNOUNCED: std::sync::Once = std::sync::Once::new();
-            ANNOUNCED.call_once(|| {
-                tracing::warn!(
-                    "SSLKEYLOGFILE is set: TLS secrets are written to {}",
-                    std::path::Path::new(&path).display()
-                )
-            });
-            Some(file)
-        }
+        // The one-time `warn!` that says where the secrets go came from
+        // `allowed()` above, which every writer of the file asks.
+        Ok(file) => Some(file),
         Err(e) => {
             tracing::warn!(
                 "SSLKEYLOGFILE is set but {} could not be opened: {e}",
