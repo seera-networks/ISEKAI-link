@@ -23,6 +23,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -194,6 +199,57 @@ private fun signInMismatchHint(e: Throwable): String? =
     } else {
         null
     }
+
+/** Green: direct. Blue: through a relay. */
+private val DirectGreen = Color(0xFF2E9E5B)
+private val RelayBlue = Color(0xFF2F7BE5)
+
+/**
+ * A dot and a few words saying how sharing is connected.
+ *
+ * Green is a direct path, blue the relay, a pulsing grey dot a connection
+ * being made, red one that needs the person (signed out, paired with nobody,
+ * or no path at all). **The words always say it too**, so the colour is never
+ * the only sign.
+ */
+@Composable
+private fun ShareStatus(state: ShareService.State, route: ShareService.Route?) {
+    val (color, label, pulsing) = when (state) {
+        is ShareService.State.Off -> Triple(Color.Gray, "Not sharing", false)
+        is ShareService.State.Connecting -> Triple(Color.Gray, "Connecting...", true)
+        is ShareService.State.Stuck -> Triple(MaterialTheme.colorScheme.error, "Not connected", false)
+        is ShareService.State.Sharing -> when (route) {
+            ShareService.Route.DIRECT -> Triple(DirectGreen, "Connected directly", false)
+            ShareService.Route.RELAY -> Triple(RelayBlue, "Connected through a relay", false)
+            ShareService.Route.NONE -> Triple(MaterialTheme.colorScheme.error, "Connected, but no path is left", false)
+            // Sharing has started; the core's first route is a moment behind.
+            null -> Triple(Color.Gray, "Connected", true)
+        }
+    }
+    val alpha = if (pulsing) {
+        val pulse = rememberInfiniteTransition(label = "share status")
+        pulse.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.3f,
+            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+            label = "share status alpha",
+        ).value
+    } else {
+        1f
+    }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.semantics(mergeDescendants = true) {},
+    ) {
+        Box(
+            Modifier
+                .size(12.dp)
+                .background(color.copy(alpha = color.alpha * alpha), CircleShape)
+        )
+        Text(label, style = MaterialTheme.typography.labelLarge)
+    }
+}
 
 /** "relay" or "direct", and the round trip once there is one. */
 private fun routeLine(route: PathStatus?, rttMs: Double?): String? {
@@ -1895,6 +1951,7 @@ private fun shareAddress(f: ShareForward): String =
 private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     val context = LocalContext.current
     val state by ShareService.state.collectAsState()
+    val route by ShareService.route.collectAsState()
     var rows by remember {
         mutableStateOf(ShareService.savedEntries(context).map { ShareRow(it.service, it.port.toString(), it.on) })
     }
@@ -2049,6 +2106,7 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
         Text("Sharing needs an Auth0 sign-in (the fallback token is not enough).", style = MaterialTheme.typography.bodySmall)
     }
 
+    ShareStatus(state, route)
     when (val s = state) {
         is ShareService.State.Off -> {}
         is ShareService.State.Connecting -> Text(
