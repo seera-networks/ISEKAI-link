@@ -1,0 +1,39 @@
+# Phase 0 (d) of docs/companion_tunnel_plan.md: does the Windows shape hold --
+# a SYSTEM service that owns the Wintun adapter, a named pipe, and everything
+# that parses a packet running as the ordinary user on the far end of it.
+#
+# A workspace of its own, so nothing here reaches the product's lockfiles.
+[package]
+name = "wintun-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std", "medium-ip", "proto-ipv4", "socket-tcp", "auto-icmp-echo-reply",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+debug = 1
