@@ -54,6 +54,8 @@ pub mod path;
 pub mod server;
 pub mod session;
 pub mod shutdown;
+/// A QUIC stream that says when it is full.
+pub mod stream;
 pub mod transport;
 pub mod udp;
 
