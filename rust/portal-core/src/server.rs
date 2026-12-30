@@ -43,7 +43,7 @@ pub struct Catalogue(HashMap<String, Service>);
 /// Carried per service rather than assumed, because asking for a UDP service
 /// over a TCP stream has to be refused — and refused *identically* to asking
 /// for a name that does not exist. See [`Catalogue::look_up`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Protocol {
     Tcp,
     Udp,

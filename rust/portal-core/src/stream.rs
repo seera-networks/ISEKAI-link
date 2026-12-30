@@ -142,3 +142,21 @@ impl AsyncWrite for Bounded {
         AsyncWrite::poll_shutdown(Pin::new(&mut self.stream), cx)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_write_is_counted_for_as_long_as_it_is_held() {
+        let unsent = Arc::<Mutex<Unsent>>::default();
+        let count = || unsent.lock().unwrap().bytes;
+        let first = Held::new(&[1; 30], &unsent);
+        let second = Held::new(&[2; 50], &unsent);
+        assert_eq!(count(), 80);
+        drop(first);
+        assert_eq!(count(), 50);
+        drop(second);
+        assert_eq!(count(), 0);
+    }
+}

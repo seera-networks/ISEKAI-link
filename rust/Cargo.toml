@@ -1,6 +1,6 @@
 [workspace]
 members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "isekai-sdk", "isekai-stats", "isekai-stats-report", "privacy", "utils", "webrtc-app",
-    "portal-core", "portal-server", "portal-client",
+    "portal-core", "portal-server", "portal-client", "companion-core",
     # Applications written against `isekai-sdk` alone -- see its own manifest.
     "examples",
 ]
