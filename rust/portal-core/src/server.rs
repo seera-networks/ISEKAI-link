@@ -314,7 +314,9 @@ async fn forward_tcp(
     let mut target_stream = target_stream;
     // The whole forwarder. A QUIC stream is already ordered, reliable,
     // flow-controlled bytes with an independent finish each way, which is what
-    // a TCP connection is — so this is a copy rather than a protocol.
+    // a TCP connection is — so this is a copy rather than a protocol. Bounded,
+    // or a download is as much memory as it is long.
+    let mut stream = crate::stream::Bounded::new(stream);
     let (from_client, to_client) =
         tokio::io::copy_bidirectional(&mut stream, &mut target_stream).await?;
     tracing::debug!(

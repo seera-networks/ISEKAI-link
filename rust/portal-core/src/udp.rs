@@ -59,7 +59,9 @@ use msquic_async::{Connection, DgramSendError, StreamType};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
+use crate::client::NotServed;
 use crate::datagram::{decode, encode, Drops, Push, Queue, MAX_PAYLOAD, MAX_STREAM_PAYLOAD};
 use crate::demand::server::Server;
 use crate::demand::OnDemand;
@@ -943,6 +945,19 @@ impl Sessions {
         }
     }
 
+    /// Say that a session could not be opened, the first time.
+    fn open_failed(&self, service: &str, e: &anyhow::Error) {
+        if self.open_failures.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                service,
+                "a UDP session could not be opened: {e:#}; further failures on this \
+                 connection are counted, not logged",
+            );
+        } else {
+            tracing::debug!(service, "a UDP session could not be opened: {e:#}");
+        }
+    }
+
     /// How many sessions are open. For tests and diagnostics.
     pub fn len(&self) -> usize {
         self.table.lock().expect("session table poisoned").len()
@@ -1386,6 +1401,12 @@ async fn open_on_demand(
 /// `outbound` is closed or the connection is. An error is a session that never
 /// opened. **`outbound` is closed when this returns**, so that a later push
 /// says there is nobody to take it.
+///
+/// **An open that got no answer is tried once more**, and nothing sent so far
+/// is lost by that. A peer from before oversize datagrams leaves the first one
+/// on a connection unanswered ([`open_session`]), and a forward gets over it
+/// by the application's next datagram; here there may be no next one, once the
+/// application has been told that there is nobody there.
 pub async fn carry<Replying>(
     server: &Server,
     service: &str,
@@ -1396,28 +1417,49 @@ where
     Replying: Future<Output = std::io::Result<()>>,
 {
     let sessions = &server.sessions;
+    // Whichever way this is left, a drop included.
+    struct Unsent<'a>(&'a Sessions, &'a Queue);
+    impl Drop for Unsent<'_> {
+        fn drop(&mut self) {
+            let lost = self.1.abandon() as u64;
+            let drops = &self.0.drops;
+            drops.unknown_session.fetch_add(lost, Ordering::Relaxed);
+        }
+    }
+    let _unsent = Unsent(sessions, outbound);
+
+    let mut carried = carry_once(server, service, outbound, &reply).await;
+    if let Err(e) = &carried {
+        if !e.is::<NotServed>() && !server.closing.is_cancelled() {
+            tracing::debug!(service, "opening a UDP session once more: {e:#}");
+            carried = carry_once(server, service, outbound, &reply).await;
+        }
+    }
+    carried.inspect_err(|e| sessions.open_failed(service, e))
+}
+
+async fn carry_once<Replying>(
+    server: &Server,
+    service: &str,
+    outbound: &Queue,
+    reply: &impl Fn(Bytes) -> Replying,
+) -> anyhow::Result<()>
+where
+    Replying: Future<Output = std::io::Result<()>>,
+{
+    let sessions = &server.sessions;
     let Some((id, inbound)) = sessions.open() else {
-        let lost = outbound.abandon() as u64;
-        sessions
-            .drops
-            .sessions_full
-            .fetch_add(lost, Ordering::Relaxed);
         anyhow::bail!("the connection has its {MAX_SESSIONS} UDP sessions already");
     };
-    // Whichever way this is left, a drop included: an id that stays in the
-    // table is one session fewer for as long as the connection lasts.
-    struct End<'a>(&'a Sessions, u32, &'a Queue);
+    // An id that stays in the table is one session fewer for as long as the
+    // connection lasts, so not left to the end of this function.
+    struct End<'a>(&'a Sessions, u32);
     impl Drop for End<'_> {
         fn drop(&mut self) {
             self.0.end(self.1);
-            let unsent = self.2.abandon() as u64;
-            self.0
-                .drops
-                .unknown_session
-                .fetch_add(unsent, Ordering::Relaxed);
         }
     }
-    let _end = End(sessions, id, outbound);
+    let _end = End(sessions, id);
     run_session(
         sessions,
         id,
@@ -1455,6 +1497,8 @@ async fn session(
     if let Err(e) = run_session(
         &sessions, id, &service, no_retrans, reply, &inbound, &outbound, &shutdown,
     )
+    // Which application it is: the session itself knows only its id.
+    .instrument(tracing::debug_span!("udp", %from))
     .await
     {
         // **Said once per connection and counted every time**, for the same
@@ -1465,16 +1509,7 @@ async fn session(
         // off after one would turn a transient into an outage. So the cost of
         // a wrong map is one stream open per datagram, bounded by
         // `MAX_SESSIONS`, and one log line rather than a flood.
-        if sessions.open_failures.fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::warn!(
-                %from,
-                service = %service,
-                "the UDP forward failed: {e:#}; further failures on this \
-                 connection are counted, not logged",
-            );
-        } else {
-            tracing::debug!(%from, service = %service, "the UDP forward failed: {e:#}");
-        }
+        sessions.open_failed(&service, &e);
     }
 
     sessions.end(id);
@@ -1589,8 +1624,8 @@ async fn open_session(
     }
     match status {
         Status::Ready => Ok(stream),
-        Status::Refused => anyhow::bail!("the peer does not offer `{service}` over UDP"),
-        Status::Unreachable => anyhow::bail!("the peer could not reach `{service}`"),
+        Status::Refused => Err(NotServed::refused(service, " over UDP").into()),
+        Status::Unreachable => Err(NotServed::unreachable(service).into()),
         // **The operator asked for something this peer cannot do**, and
         // `learn_takes` above has already run: the peer does take oversize
         // datagrams, it just will not take them the way this forward asked.

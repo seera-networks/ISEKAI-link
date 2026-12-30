@@ -51,6 +51,9 @@ pub trait PacketIo: Send {
 }
 
 /// A connection to a service.
+///
+/// **Writing has to wait when it gets ahead of the service**: what `stream`
+/// takes is what lets the application send more.
 pub struct Opened<S> {
     /// The application's bytes, both ways. Shutting it down is the
     /// application's FIN, and dropping it before that is its RST.
@@ -62,8 +65,9 @@ pub struct Opened<S> {
 
 /// What is behind the addresses.
 ///
-/// An error from either is a refusal, as the application hears it. What there
-/// is to say about it is said by whoever makes it.
+/// An error from either is a refusal, as the application hears it. One from
+/// `carry_udp` is also logged by whoever makes it, as only that knows which of
+/// them is worth saying: there may be one for every datagram.
 pub trait Connect: Clone + Send + Sync + 'static {
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 

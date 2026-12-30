@@ -12,7 +12,6 @@ anyhow = { workspace = true }
 bytes = { workspace = true }
 # What is behind an address: a portal server's services.
 portal-core = { workspace = true }
-msquic-async = { workspace = true }
 serde = { workspace = true }
 # TCP ends here. Nothing else of it is wanted: UDP, DNS and ICMP are handled in
 # this crate, and there is one address family and no link layer.
@@ -30,5 +29,6 @@ tracing = { workspace = true }
 [dev-dependencies]
 # A server and a connection to it, for `tests/portal.rs`.
 isekai-p2p = { workspace = true }
+msquic-async = { workspace = true }
 # A paused clock, for what waits.
 tokio = { workspace = true, features = ["test-util"] }

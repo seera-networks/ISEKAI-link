@@ -15,6 +15,7 @@ use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, Id, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 use crate::fragments::Fragments;
 use crate::packet::{read_udp, Ip, Packets, Writer};
@@ -26,6 +27,9 @@ use crate::{dns, Connect, Hosts, Opened, PacketIo, Target, ToApp};
 /// Under the 21 seconds Windows gives a `connect()`, so that the application
 /// hears an answer rather than none (`docs/companion_tunnel_plan.md` §3.1).
 const HELD_FOR: Duration = Duration::from_secs(20);
+
+/// How long the tunnel has to take what is said as it stops.
+const LAST_WORDS: Duration = Duration::from_secs(1);
 
 /// How many UDP answers may wait for the tunnel.
 const REPLIES: usize = 1024;
@@ -39,6 +43,9 @@ pub struct Settings {
     /// What each TCP connection has for each direction, in bytes.
     pub tcp_buffer: usize,
     pub tcp_connections: usize,
+    /// How many UDP conversations. **One more ends the one that has been quiet
+    /// longest**: a resolver has one for each question, and each would be kept
+    /// for a minute after its answer.
     pub udp_sessions: usize,
 }
 
@@ -49,7 +56,8 @@ impl Settings {
         tcp_connections: 1024,
         udp_sessions: 1024,
     };
-    /// At most 8 MB of buffers, for a platform that counts.
+    /// For a platform that counts: at most 8 MB of buffers here, and 4 MB on
+    /// the way into QUIC.
     pub const MOBILE: Self = Self {
         mtu: 1500,
         tcp_buffer: 32 * 1024,
@@ -81,7 +89,7 @@ pub async fn run<I: PacketIo, C: Connect>(
     }
     let (mut engine, mut replies) = Engine::new(hosts, connect, &settings);
     let mut arrived = Packets::default();
-    loop {
+    'running: loop {
         // Sent off before anything is waited for, and as often as sending made
         // room for more.
         loop {
@@ -90,7 +98,11 @@ pub async fn run<I: PacketIo, C: Connect>(
             if out.is_empty() {
                 break;
             }
-            io.send(out).await?;
+            // A tunnel nobody reads may never have room again.
+            tokio::select! {
+                sent = io.send(out) => sent?,
+                _ = shutdown.cancelled() => break 'running,
+            }
             out.clear();
         }
         let timer = engine.tcp.wait().map(|wait| Instant::now() + wait);
@@ -124,7 +136,9 @@ pub async fn run<I: PacketIo, C: Connect>(
     engine.tcp.abort();
     let out = engine.tcp.out();
     if !out.is_empty() {
-        io.send(out).await?;
+        if let Ok(sent) = tokio::time::timeout(LAST_WORDS, io.send(out)).await {
+            sent?;
+        }
     }
     Ok(())
 }
@@ -143,12 +157,19 @@ struct Over {
     refused: Option<Vec<u8>>,
 }
 
+/// A UDP conversation going on.
+struct Conversation {
+    queue: Arc<Queue>,
+    task: AbortHandle,
+    /// When something was last said, by either side.
+    last: Instant,
+}
+
 struct Udp {
     tasks: JoinSet<Over>,
-    by_flow: HashMap<FlowKey, Arc<Queue>>,
+    by_flow: HashMap<FlowKey, Conversation>,
     replies: mpsc::Sender<(FlowKey, Bytes)>,
     limit: usize,
-    full: bool,
 }
 
 struct Engine<C: Connect> {
@@ -188,7 +209,6 @@ impl<C: Connect> Engine<C> {
                 by_flow: HashMap::new(),
                 replies,
                 limit: settings.udp_sessions,
-                full: false,
             },
         };
         (engine, receiver)
@@ -314,7 +334,7 @@ impl<C: Connect> Engine<C> {
             to: SocketAddrV4::new(ip.dst, to),
         };
         if ip.dst == self.hosts.name_server() && to == 53 {
-            if let Some(answer) = dns::answer(payload, |name| self.hosts.address_of(name)) {
+            if let Some(answer) = dns::answer(payload, |name| self.hosts.look_up(name)) {
                 self.reply(flow, &answer);
             }
             return;
@@ -324,37 +344,39 @@ impl<C: Connect> Engine<C> {
         };
         let target = target.clone();
         let payload = Bytes::copy_from_slice(payload);
-        if let Some(queue) = self.udp.by_flow.get(&flow) {
-            match queue.push(payload.clone()) {
+        if let Some(conversation) = self.udp.by_flow.get_mut(&flow) {
+            conversation.last = Instant::now();
+            match conversation.queue.push(payload.clone()) {
                 Push::Queued | Push::Evicted(_) => return,
                 // Over since, which this has not heard of yet.
                 Push::Closed => {}
             }
         } else if self.udp.by_flow.len() >= self.udp.limit {
-            if !self.udp.full {
-                tracing::warn!(
-                    limit = self.udp.limit,
-                    "too many UDP conversations through the tunnel; dropping new ones"
-                );
+            let all = self.udp.by_flow.iter();
+            let quietest = all.min_by_key(|(_, conversation)| conversation.last);
+            if let Some(quietest) = quietest.map(|(&flow, _)| flow) {
+                tracing::debug!(flow = ?quietest, "ending a UDP conversation to make room");
+                if let Some(ended) = self.udp.by_flow.remove(&quietest) {
+                    ended.task.abort();
+                }
             }
-            self.udp.full = true;
-            return;
         }
-        self.udp.full = false;
         self.start_udp(flow, target, payload, ip.packet);
     }
 
     fn start_udp(&mut self, flow: FlowKey, target: Target, payload: Bytes, first: &[u8]) {
         let queue = Queue::new();
         queue.push(payload);
-        self.udp.by_flow.insert(flow, Arc::clone(&queue));
+        let conversation = Arc::clone(&queue);
         let to_app = ToApp {
             flow,
             replies: self.udp.replies.clone(),
         };
         let connect = self.connect.clone();
         let first = first.to_vec();
-        self.udp.tasks.spawn(async move {
+        // Which application, for whatever is logged on the way.
+        let span = tracing::debug_span!("udp", from = %flow.from, to = %flow.to);
+        let carrying = async move {
             // Closed however this ends, so that the next datagram starts
             // another conversation.
             let _closed = Abandon(Arc::clone(&queue));
@@ -370,13 +392,19 @@ impl<C: Connect> Engine<C> {
                 queue,
                 refused,
             }
-        });
+        };
+        let conversation = Conversation {
+            queue: conversation,
+            task: self.udp.tasks.spawn(carrying.instrument(span)),
+            last: Instant::now(),
+        };
+        self.udp.by_flow.insert(flow, conversation);
     }
 
     fn udp_over(&mut self, over: Over) {
         // Not if another has begun in its place.
         let current = self.udp.by_flow.get(&over.flow);
-        if current.is_some_and(|queue| Arc::ptr_eq(queue, &over.queue)) {
+        if current.is_some_and(|current| Arc::ptr_eq(&current.queue, &over.queue)) {
             self.udp.by_flow.remove(&over.flow);
         }
         // The application hears at once that there is nobody there, rather than
@@ -388,6 +416,9 @@ impl<C: Connect> Engine<C> {
 
     /// A datagram from the other end of `flow`.
     fn reply(&mut self, flow: FlowKey, datagram: &[u8]) {
+        if let Some(conversation) = self.udp.by_flow.get_mut(&flow) {
+            conversation.last = Instant::now();
+        }
         self.writer.udp(
             self.tcp.out(),
             (*flow.to.ip(), flow.to.port()),

@@ -1,6 +1,6 @@
 //! The names the tunnel answers for.
 
-use std::net::Ipv4Addr;
+use crate::hosts::Name;
 
 const HEADER: usize = 12;
 const TYPE_A: u16 = 1;
@@ -13,14 +13,12 @@ const TTL: u32 = 60;
 
 /// Answer `query`, or `None` if it is not one question.
 ///
-/// A name `address_of` knows has its address, and nothing under any other type:
+/// A host has its address, and nothing under any other type:
 /// **AAAA is answered "no such record"**, so that an application goes on with
-/// IPv4 at once. A name it does not know does not exist: only the names
-/// configured are sent here.
-pub(crate) fn answer(
-    query: &[u8],
-    address_of: impl Fn(&str) -> Option<Ipv4Addr>,
-) -> Option<Vec<u8>> {
+/// IPv4 at once. A name with hosts under it has no records and does exist, as
+/// "it does not" would say the same of all under it (RFC 8020). Any other does
+/// not exist: only the names configured are sent here.
+pub(crate) fn answer(query: &[u8], look_up: impl Fn(&str) -> Name) -> Option<Vec<u8>> {
     let word = |at: usize| Some(u16::from_be_bytes([*query.get(at)?, *query.get(at + 1)?]));
     // A question, of the ordinary kind, and one.
     if query.len() < HEADER || query[2] & 0xf8 != 0 || word(4)? != 1 {
@@ -52,7 +50,7 @@ pub(crate) fn answer(
     }
     let (kind, class) = (word(at)?, word(at + 2)?);
 
-    let address = address_of(&name);
+    let found = look_up(&name);
     // The question comes back as it was asked, its case included: a resolver
     // may have chosen that to know its answer by.
     let mut reply = query[..at + 4].to_vec();
@@ -60,9 +58,9 @@ pub(crate) fn answer(
     reply[2] = 0x84 | (query[2] & 1);
     // Recursion there is none of, but a stub resolver wants to hear otherwise.
     // Then no error, or no such name.
-    reply[3] = 0x80 | if address.is_some() { 0 } else { 3 };
+    reply[3] = 0x80 | if found == Name::Unknown { 3 } else { 0 };
     reply[6..HEADER].fill(0);
-    if let (Some(address), TYPE_A, CLASS_IN) = (address, kind, class) {
+    if let (Name::Host(address), TYPE_A, CLASS_IN) = (found, kind, class) {
         reply[7] = 1;
         // The name is the one in the question.
         reply.extend_from_slice(&[0xc0, HEADER as u8]);
@@ -77,6 +75,8 @@ pub(crate) fn answer(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
 
     const HOME: Ipv4Addr = Ipv4Addr::new(198, 19, 83, 10);
@@ -94,8 +94,10 @@ pub(crate) mod tests {
     }
 
     fn ask(query: &[u8]) -> Option<Vec<u8>> {
-        answer(query, |name| {
-            (name == "home.isekai.internal").then_some(HOME)
+        answer(query, |name| match name {
+            "home.isekai.internal" => Name::Host(HOME),
+            "isekai.internal" => Name::Above,
+            _ => Name::Unknown,
         })
     }
 
@@ -124,7 +126,9 @@ pub(crate) mod tests {
 
     #[test]
     fn another_name_does_not_exist() {
-        for name in ["example.com", "isekai.internal", "a.home.isekai.internal"] {
+        let above = ask(&question("isekai.internal", 1)).unwrap();
+        assert_eq!((read(&above).0, read(&above).1), (0, 0));
+        for name in ["example.com", "a.home.isekai.internal"] {
             let reply = ask(&question(name, 1)).unwrap();
             assert_eq!((read(&reply).0, read(&reply).1), (3, 0), "{name}");
         }

@@ -10,6 +10,7 @@ use anyhow::Context as _;
 use portal_core::datagram::Queue;
 use portal_core::demand::server::Server;
 use portal_core::demand::{Lease, OnDemand, State};
+use portal_core::stream::Bounded;
 use portal_core::{client, udp};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -17,17 +18,31 @@ use crate::{Connect, Opened, Target, ToApp};
 
 /// The servers, by Endpoint ID, each connected to when something is for it.
 #[derive(Clone)]
-pub struct Portals(Arc<HashMap<Arc<str>, OnDemand<Server>>>);
+pub struct Portals {
+    servers: Arc<HashMap<Arc<str>, OnDemand<Server>>>,
+    unsent: usize,
+}
 
 impl Portals {
     /// One for each of [`Hosts::servers`](crate::Hosts::servers).
-    pub fn new(servers: impl IntoIterator<Item = (Arc<str>, OnDemand<Server>)>) -> Self {
-        Self(Arc::new(servers.into_iter().collect()))
+    ///
+    /// `unsent` is how much of what an application sends each TCP connection
+    /// may have on its way into QUIC. It adds to
+    /// [`Settings::tcp_buffer`](crate::Settings::tcp_buffer), and that is a
+    /// good number for it.
+    pub fn new(
+        servers: impl IntoIterator<Item = (Arc<str>, OnDemand<Server>)>,
+        unsent: usize,
+    ) -> Self {
+        Self {
+            servers: Arc::new(servers.into_iter().collect()),
+            unsent,
+        }
     }
 
     async fn lease(&self, target: &Target) -> anyhow::Result<Lease<Server>> {
         let server = self
-            .0
+            .servers
             .get(&target.server)
             .with_context(|| format!("nothing was set up to reach {}", target.server))?;
         Ok(server.lease().await?)
@@ -42,7 +57,7 @@ impl Connect for Portals {
         let lost = server.closing.clone();
         let stream = tokio::select! {
             _ = lost.cancelled() => anyhow::bail!("the connection to the server ended"),
-            stream = client::open(&server.connection, &target.service) => stream?,
+            stream = client::open(&server.connection, &target.service, self.unsent) => stream?,
         };
         Ok(Opened {
             stream: Stream {
@@ -68,7 +83,7 @@ impl Connect for Portals {
     }
 
     fn is_connected(&self, server: &str) -> bool {
-        let server = self.0.get(server);
+        let server = self.servers.get(server);
         server.is_some_and(|server| *server.state().borrow() == State::Connected)
     }
 }
@@ -76,7 +91,7 @@ impl Connect for Portals {
 /// A stream to a service, which is what keeps the server connected.
 pub struct Stream {
     // Before the lease: it is closed first.
-    stream: msquic_async::Stream,
+    stream: Bounded,
     _server: Lease<Server>,
 }
 

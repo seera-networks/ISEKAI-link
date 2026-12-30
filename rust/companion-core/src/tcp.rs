@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future as _;
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -101,6 +102,10 @@ struct Service<S> {
     /// The application has sent its FIN. **Remembered**, because a connection
     /// that finished and one that was reset both end in `Closed`.
     fin_seen: bool,
+    /// What it sent last, taken out of the socket when its FIN came: smoltcp
+    /// clears a socket ten seconds after the end, and the service may take
+    /// longer than that. No more than the socket's buffer holds.
+    rest: VecDeque<u8>,
     /// All it sent has been passed on, the FIN too.
     sent: bool,
     /// The service has nothing more to say.
@@ -131,7 +136,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TcpStack<S> {
             rx: VecDeque::new(),
             out: Packets::default(),
         };
-        let config = Config::new(HardwareAddress::Ip);
+        let mut config = Config::new(HardwareAddress::Ip);
+        // Where its sequence numbers come from. The same ones at every start
+        // are known beforehand, and a port used again would meet its own past.
+        config.random_seed = RandomState::new().build_hasher().finish();
         let mut iface = Interface::new(config, &mut dev, SmolInstant::ZERO);
         let own = hosts.inner();
         iface.update_ip_addrs(|addresses| {
@@ -251,6 +259,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TcpStack<S> {
                 stream: opened.stream,
                 lost: Box::pin(opened.lost.cancelled_owned()),
                 fin_seen: false,
+                rest: VecDeque::new(),
                 sent: false,
                 received: false,
             }),
@@ -333,6 +342,13 @@ fn is_over<S>(socket: &mut tcp::Socket<'_>, service: &mut Option<Service<S>>) ->
             state,
             State::CloseWait | State::LastAck | State::Closing | State::TimeWait
         );
+        while service.fin_seen && socket.can_recv() {
+            let rest = &mut service.rest;
+            let _ = socket.recv(|data| {
+                rest.extend(&*data);
+                (data.len(), ())
+            });
+        }
     }
     match (state, service) {
         // It was handed its SYN as it was made, so one that listens was reset
@@ -349,6 +365,18 @@ fn is_over<S>(socket: &mut tcp::Socket<'_>, service: &mut Option<Service<S>>) ->
             service.as_ref().is_none_or(|service| service.sent)
         }
         _ => false,
+    }
+}
+
+/// Write what the stream takes of `data`, which is not empty.
+fn write_some<S: AsyncWrite + Unpin>(
+    stream: &mut S,
+    cx: &mut Context<'_>,
+    data: &[u8],
+) -> Poll<io::Result<usize>> {
+    match Pin::new(stream).poll_write(cx, data) {
+        Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+        other => other,
     }
 }
 
@@ -369,23 +397,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Service<S> {
         // From the application. What is not taken here fills its window.
         while socket.can_recv() {
             let wrote = socket
-                .recv(
-                    |data| match Pin::new(&mut self.stream).poll_write(cx, data) {
-                        Poll::Ready(Ok(0)) => {
-                            (0, Poll::Ready(Err(io::ErrorKind::WriteZero.into())))
-                        }
-                        Poll::Ready(Ok(n)) => (n, Poll::Ready(Ok(()))),
-                        other => (0, other.map_ok(|_| ())),
-                    },
-                )
+                .recv(|data| {
+                    let wrote = write_some(&mut self.stream, cx, data);
+                    let n = match &wrote {
+                        Poll::Ready(Ok(n)) => *n,
+                        _ => 0,
+                    };
+                    (n, wrote)
+                })
                 .map_err(io::Error::other)?;
             match wrote {
                 Poll::Ready(wrote) => wrote?,
                 Poll::Pending => break,
+            };
+            moved = true;
+        }
+        while !self.rest.is_empty() {
+            match write_some(&mut self.stream, cx, self.rest.as_slices().0) {
+                Poll::Ready(wrote) => drop(self.rest.drain(..wrote?)),
+                Poll::Pending => break,
             }
             moved = true;
         }
-        if self.fin_seen && !self.sent && !socket.can_recv() {
+        if self.fin_seen && !self.sent && self.rest.is_empty() {
             if let Poll::Ready(shut) = Pin::new(&mut self.stream).poll_shutdown(cx) {
                 shut?;
                 self.sent = true;

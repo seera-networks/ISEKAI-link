@@ -24,7 +24,7 @@ fn pattern(len: usize) -> Vec<u8> {
 
 /// For what has no packet to wait for.
 async fn soon(what: &str, done: impl Fn() -> bool) {
-    for _ in 0..100 {
+    for _ in 0..1000 {
         if done() {
             return;
         }
@@ -67,7 +67,8 @@ async fn bytes_go_to_the_service_and_back_and_each_side_finishes_by_itself() {
     assert_eq!(services.finished.load(SeqCst), 1);
 }
 
-/// The application's side is over long before the service has taken it all.
+/// The application's side is over long before the service has taken it all:
+/// longer than smoltcp remembers a connection that has ended.
 #[tokio::test(start_paused = true)]
 async fn what_was_sent_last_still_arrives() {
     let services = Services::default();
@@ -81,10 +82,12 @@ async fn what_was_sent_last_still_arrives() {
     })
     .await;
     assert!(services.swallowed.load(SeqCst) < 60_000);
+    let over = Instant::now();
     app.until("let go of", |_| {
         (services.dropped.load(SeqCst) == 1).then_some(())
     })
     .await;
+    assert!(over.elapsed() > Duration::from_secs(10));
     assert_eq!(services.finished.load(SeqCst), 1);
     soon("all of it", || services.swallowed.load(SeqCst) == 60_000).await;
 }
@@ -301,6 +304,34 @@ async fn stopping_tells_the_applications() {
     assert_eq!(services.dropped.load(SeqCst), 1);
 }
 
+/// Whoever has the tunnel has stopped reading it, for good.
+#[tokio::test(start_paused = true)]
+async fn stopping_does_not_wait_for_a_tunnel_that_is_stuck() {
+    let services = Services::default();
+    let (mut app, shutdown, running) = tunnel(services.clone(), hosts(), small());
+    app.connected(POUR).await;
+    app.stuck.store(true, SeqCst);
+    app.udp(5000, (HOST, ECHO), b"hello");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    shutdown.cancel();
+    let stopped = tokio::time::timeout(Duration::from_secs(5), running).await;
+    stopped.expect("it stopped").unwrap().unwrap();
+    assert_eq!(services.dropped.load(SeqCst), 1);
+}
+
+/// What is known beforehand is no protection, and a port used again after a
+/// restart would meet its own past.
+#[tokio::test(start_paused = true)]
+async fn sequence_numbers_are_not_the_same_every_time() {
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..5 {
+        let (mut app, _shutdown) = start(&Services::default());
+        app.send(&tcp(50_000, ECHO, 1, 0, SYN));
+        seen.insert(read_tcp(&app.packet().await).1);
+    }
+    assert!(seen.len() > 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn datagrams_go_to_the_service_and_back() {
     let services = Services::default();
@@ -318,6 +349,32 @@ async fn datagrams_go_to_the_service_and_back() {
     app.udp(5000, (HOST, ECHO), b"again");
     assert_eq!(read_udp(&app.packet().await).2, b"AGAIN");
     assert_eq!(services.conversations.load(SeqCst), 3);
+}
+
+/// A resolver asks each question from a port of its own.
+#[tokio::test(start_paused = true)]
+async fn one_conversation_too_many_ends_the_quietest() {
+    let services = Services::default();
+    let settings = Settings {
+        udp_sessions: 3,
+        ..small()
+    };
+    let (mut app, _shutdown, _) = tunnel(services.clone(), hosts(), settings);
+    let mut ask = async |from: u16| {
+        app.udp(from, (HOST, ECHO), b"q");
+        assert_eq!(read_udp(&app.packet().await), (ECHO, from, b"Q".to_vec()));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    for from in 5000..5003 {
+        ask(from).await;
+    }
+    // The first is not the quietest any more.
+    ask(5000).await;
+    for from in 6000..6100 {
+        ask(from).await;
+        ask(5000).await;
+    }
+    assert_eq!(services.conversations.load(SeqCst), 103);
 }
 
 #[tokio::test(start_paused = true)]

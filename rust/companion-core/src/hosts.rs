@@ -39,6 +39,15 @@ struct Host {
     ports: HashMap<(Protocol, u16), Target>,
 }
 
+/// What is known of a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Name {
+    Host(Ipv4Addr),
+    /// It is no host, and a host's name ends in it.
+    Above,
+    Unknown,
+}
+
 /// The table, on one /24.
 pub struct Hosts {
     /// Its first address, the one that ends in zero.
@@ -108,7 +117,12 @@ impl Hosts {
                 hosts.by_name.insert(name.clone(), last);
             }
         }
-        for (name, host) in entries {
+        // **All of those before any that is new**, so that what is held by no
+        // host here is known to be free.
+        let (known, new): (Vec<_>, Vec<_>) = entries
+            .into_iter()
+            .partition(|(name, _)| hosts.by_name.contains_key(name));
+        for (name, host) in known.into_iter().chain(new) {
             let last = match hosts.by_name.get(&name) {
                 Some(&last) => last,
                 None => {
@@ -181,12 +195,17 @@ impl Hosts {
             .map(|(name, &last)| (name.as_str(), self.address(last)))
     }
 
-    /// The address of a name, which is in lower case.
-    pub(crate) fn address_of(&self, name: &str) -> Option<Ipv4Addr> {
-        let last = self.by_name.get(name)?;
-        self.by_address
-            .contains_key(last)
-            .then(|| self.address(*last))
+    /// What a name is, which is in lower case.
+    pub(crate) fn look_up(&self, name: &str) -> Name {
+        let mut found = Name::Unknown;
+        for (host, address) in self.names() {
+            match host.strip_suffix(name) {
+                Some("") => return Name::Host(address),
+                Some(above) if above.ends_with('.') => found = Name::Above,
+                _ => {}
+            }
+        }
+        found
     }
 
     /// The server behind an address.
@@ -302,6 +321,15 @@ mod tests {
         Hosts::parse(text, NET, &Assigned::new())
     }
 
+    impl Hosts {
+        fn address_of(&self, name: &str) -> Option<Ipv4Addr> {
+            match self.look_up(name) {
+                Name::Host(address) => Some(address),
+                _ => None,
+            }
+        }
+    }
+
     fn at(last: u8) -> Ipv4Addr {
         Ipv4Addr::new(198, 19, 83, last)
     }
@@ -321,7 +349,13 @@ mod tests {
         // The same last part on another network.
         let elsewhere = Ipv4Addr::new(10, 0, 0, 10);
         assert!(hosts.target(Protocol::Tcp, elsewhere, 13305).is_none());
-        assert_eq!(hosts.address_of("home"), None);
+        assert_eq!(hosts.look_up("home"), Name::Unknown);
+        for above in ["isekai.internal", "internal", "corp.example"] {
+            assert_eq!(hosts.look_up(above), Name::Above, "{above}");
+        }
+        for other in ["kai.internal", "a.home.isekai.internal", ""] {
+            assert_eq!(hosts.look_up(other), Name::Unknown, "{other}");
+        }
         assert_eq!(hosts.servers().count(), 2);
     }
 
@@ -376,6 +410,17 @@ mod tests {
             .all(|(_, address)| address != full.name_server()));
         let next = Hosts::parse(&many(1, 244), NET, full.assigned()).unwrap();
         assert_eq!(next.names().count(), 243);
+        // Only the new one has moved in, whatever its name sorts before.
+        let gone_and_new = many(0, 242) + "[host.aaa]\nserver = \"ep:s\"\nports = {}\n";
+        let next = Hosts::parse(&gone_and_new, NET, full.assigned()).unwrap();
+        for i in 0..242 {
+            let name = format!("h{i}.isekai.internal");
+            assert_eq!(next.address_of(&name), full.address_of(&name), "{name}");
+        }
+        assert_eq!(
+            next.address_of("aaa.isekai.internal"),
+            full.address_of("h242.isekai.internal"),
+        );
         assert!(parse(&many(0, 244)).is_err());
     }
 

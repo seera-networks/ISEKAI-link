@@ -7,13 +7,14 @@
 use std::future::Future;
 use std::net::SocketAddr;
 
-use msquic_async::{Connection, Stream, StreamType};
+use msquic_async::{Connection, StreamType};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
 use crate::demand::server::Server;
 use crate::demand::OnDemand;
 use crate::frame::{read_status, write_open, Open, Status};
+use crate::stream::Bounded;
 
 /// How long to wait for the peer's answer to an open request.
 ///
@@ -162,7 +163,7 @@ async fn forward_one(conn: Connection, mut tcp: TcpStream, service: &str) -> any
     // Dropping `tcp` on a failure is the point: the local application sees the
     // connection close rather than an empty one that stays open, which is what
     // it would get if this were reported only in a log.
-    let mut stream = open(&conn, service).await?;
+    let mut stream = open(&conn, service, crate::stream::LIMIT).await?;
 
     let (from_local, to_local) = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
     tracing::debug!(
@@ -174,11 +175,40 @@ async fn forward_one(conn: Connection, mut tcp: TcpStream, service: &str) -> any
     Ok(())
 }
 
+/// The peer has said that it does not serve what was asked for.
+///
+/// **Told apart from every other failure to open one**, which is about the
+/// connection or about this attempt, and may be over by the next.
+#[derive(Debug)]
+pub struct NotServed(String);
+
+impl NotServed {
+    /// `over` says how it was asked for, as " over UDP".
+    pub(crate) fn refused(service: &str, over: &str) -> Self {
+        Self(format!("the peer does not offer `{service}`{over}"))
+    }
+
+    pub(crate) fn unreachable(service: &str) -> Self {
+        Self(format!("the peer could not reach `{service}`"))
+    }
+}
+
+impl std::fmt::Display for NotServed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotServed {}
+
 /// Open a stream to `service`, and wait for the peer to say it is there.
 ///
 /// What comes back carries the application's bytes and nothing else: finishing
-/// it is the application's FIN, and dropping it unfinished its RST.
-pub async fn open(conn: &Connection, service: &str) -> anyhow::Result<Stream> {
+/// it is the application's FIN, and dropping it unfinished its RST. A write
+/// waits while `unsent` bytes have not been sent ([`Bounded`]).
+///
+/// The error is a [`NotServed`] when it is the peer that said no.
+pub async fn open(conn: &Connection, service: &str, unsent: usize) -> anyhow::Result<Bounded> {
     let mut stream = conn
         .open_outbound_stream(StreamType::Bidirectional, false)
         .await?;
@@ -201,8 +231,8 @@ pub async fn open(conn: &Connection, service: &str) -> anyhow::Result<Stream> {
         .map_err(|_| anyhow::anyhow!("`{service}` did not answer the open request in time"))??;
     match status {
         Status::Ready => {}
-        Status::Refused => anyhow::bail!("the peer does not offer `{service}`"),
-        Status::Unreachable => anyhow::bail!("the peer could not reach `{service}`"),
+        Status::Refused => return Err(NotServed::refused(service, "").into()),
+        Status::Unreachable => return Err(NotServed::unreachable(service).into()),
         // Nothing on a TCP open carries an option, so reaching this means the
         // peer is answering something this build did not ask. Said plainly
         // rather than folded into `Refused`, which would send somebody to look
@@ -211,5 +241,5 @@ pub async fn open(conn: &Connection, service: &str) -> anyhow::Result<Stream> {
             anyhow::bail!("the peer could not serve the request for `{service}` as asked")
         }
     }
-    Ok(stream)
+    Ok(Bounded::with_limit(stream, unsent))
 }

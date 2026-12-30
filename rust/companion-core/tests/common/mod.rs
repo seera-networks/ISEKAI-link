@@ -143,7 +143,7 @@ impl Connect for Services {
                     let mut some = [0; 1000];
                     while let Ok(n @ 1..) = theirs.read(&mut some).await {
                         services.swallowed.fetch_add(n, SeqCst);
-                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
                     }
                 }
                 _ => {
@@ -228,6 +228,8 @@ impl AsyncWrite for Side {
 pub struct Pipe {
     from_app: mpsc::UnboundedReceiver<Vec<u8>>,
     to_app: mpsc::UnboundedSender<Vec<u8>>,
+    /// Set for a tunnel nobody reads, which takes nothing any more.
+    pub stuck: Arc<AtomicBool>,
 }
 
 impl PacketIo for Pipe {
@@ -241,6 +243,9 @@ impl PacketIo for Pipe {
     }
 
     async fn send(&mut self, packets: &Packets) -> io::Result<()> {
+        if self.stuck.load(SeqCst) {
+            std::future::pending().await
+        }
         for packet in packets.iter() {
             let _ = self.to_app.send(packet.to_vec());
         }
@@ -250,6 +255,7 @@ impl PacketIo for Pipe {
 
 /// The application's machine: its end of the tunnel, raw and as TCP sockets.
 pub struct App {
+    pub stuck: Arc<AtomicBool>,
     pub to_tunnel: mpsc::UnboundedSender<Vec<u8>>,
     from_tunnel: mpsc::UnboundedReceiver<Vec<u8>>,
     dev: Dev,
@@ -305,8 +311,13 @@ pub fn tunnel<C: Connect>(
     let (to_tunnel, from_app) = mpsc::unbounded_channel();
     let (to_app, from_tunnel) = mpsc::unbounded_channel();
     let shutdown = CancellationToken::new();
+    let stuck = Arc::new(AtomicBool::new(false));
     let running = tokio::spawn(companion_core::run(
-        Pipe { from_app, to_app },
+        Pipe {
+            from_app,
+            to_app,
+            stuck: stuck.clone(),
+        },
         hosts,
         connect,
         settings,
@@ -320,6 +331,7 @@ pub fn tunnel<C: Connect>(
     );
     iface.update_ip_addrs(|a| a.push(IpCidr::new(ME.into(), 24)).unwrap());
     let app = App {
+        stuck,
         to_tunnel,
         from_tunnel,
         dev,

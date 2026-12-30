@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::{small, tunnel, udp, HOST, ME, NET};
 use companion_core::portal::Portals;
@@ -146,17 +146,21 @@ async fn a_packet_connects_and_reaches_the_services_of_a_portal_server() {
         "tcp/80" = "web"
         "tcp/81" = "down"
         "tcp/82" = "not offered"
+        "tcp/83" = "deaf"
         "udp/53" = "dns"
         "udp/54" = "not offered"
     "#;
     let hosts = Hosts::parse(hosts, NET, &Assigned::new()).unwrap();
     let (clean_closes, lose) = (Arc::new(AtomicUsize::new(0)), CancellationToken::new());
     let stop = CancellationToken::new();
+    // Its system lets connections in, and nobody ever reads one.
+    let deaf_service = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = OnDemand::start(
         Dialer {
             catalogue: Catalogue::new()
                 .with("web", Protocol::Tcp, echo().await)
                 .with("down", Protocol::Tcp, nobody().await)
+                .with("deaf", Protocol::Tcp, deaf_service.local_addr().unwrap())
                 .with("dns", Protocol::Udp, shout().await),
             clean_closes: clean_closes.clone(),
             lose: lose.clone(),
@@ -169,6 +173,7 @@ async fn a_packet_connects_and_reaches_the_services_of_a_portal_server() {
             .servers()
             .map(|id| (id.clone(), server.clone()))
             .collect::<Vec<_>>(),
+        small().tcp_buffer,
     );
     let (mut app, _shutdown, running) = tunnel(portals, hosts, small());
     assert_eq!(*server.state().borrow(), State::Idle);
@@ -199,6 +204,21 @@ async fn a_packet_connects_and_reaches_the_services_of_a_portal_server() {
         refused.payload()[8..],
         udp(ME, 5000, (HOST, 54), b"query")[..28]
     );
+
+    // A service that does not read stops the application, though QUIC would
+    // take all it is given.
+    let deaf = app.connected(83).await;
+    let (mut wrote, mut since) = (0, Instant::now());
+    app.until("no more is taken", |app| {
+        let n = app.socket(deaf).send_slice(&[1; 16 * 1024]).unwrap();
+        if n > 0 {
+            (wrote, since) = (wrote + n, Instant::now());
+        }
+        assert!(wrote < 64 << 20, "{wrote} bytes, and nobody has read one");
+        (since.elapsed() > Duration::from_secs(2)).then_some(())
+    })
+    .await;
+    app.socket(deaf).abort();
 
     // Lost with a connection and a conversation open: the application hears of
     // it, and nothing is left holding what was lost.
