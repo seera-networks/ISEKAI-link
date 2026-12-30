@@ -2,19 +2,19 @@
 //! names of their own, connected to when something asks for one.
 //!
 //! The user's half (`docs/companion_tunnel_plan.md` §6). It has the keys and
-//! speaks to the network; what needs root is `companion-helper`'s.
+//! speaks to the network; what needs an administrator's rights is `companion-helper`'s.
 
-#[cfg(target_os = "linux")]
-mod linux;
+#[cfg(any(target_os = "linux", windows))]
+mod desktop;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    linux::main().await
+    desktop::main().await
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() {
-    eprintln!("Error: ISEKAI Companion is for Linux only, so far");
+    eprintln!("Error: ISEKAI Companion is for Linux and Windows only, so far");
     std::process::exit(1);
 }

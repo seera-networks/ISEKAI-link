@@ -11,12 +11,12 @@ name = "isekai-companion"
 path = "src/main.rs"
 
 # ISEKAI Companion on a desktop: the user's half (docs/companion_tunnel_plan.md
-# §6). Linux only so far.
-[target.'cfg(target_os = "linux")'.dependencies]
+# §6). Not on macOS yet.
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
 anyhow = { workspace = true }
 argh = { workspace = true }
 companion-core = { workspace = true }
-# The half that runs as root, as a library: how it is asked.
+# The half that opens the tunnel, as a library: how it is asked.
 companion-helper = { workspace = true }
 isekai-link-utils = { workspace = true }
 isekai-p2p = { workspace = true }
@@ -31,7 +31,7 @@ tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(any(target_os = "linux", windows))'.dev-dependencies]
 # A portal server and connections to it, for `tests/tunnel.rs`.
 msquic-async = { workspace = true }
 tempfile = { workspace = true }

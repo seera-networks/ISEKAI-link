@@ -1,17 +1,17 @@
-//! The tunnel as a program on this machine meets it: a real TUN from the real
-//! helper, names from systemd-resolved, and the kernel's own TCP and UDP. The
-//! portal server is one in this process.
+//! The tunnel as a program on this machine meets it: a real one from the real
+//! helper, names as the system finds them, and its own TCP and UDP. The portal
+//! server is one in this process.
 //!
 //! Needs a helper that allows this user, and `wiki.corp.example`:
 //!
 //! ```sh
-//! COMPANION_HELPER=/run/isekai-companion.sock \
-//!     cargo test -p companion --test tunnel -- --ignored --nocapture
+//! cargo test -p companion --test tunnel -- --ignored --nocapture
 //! ```
 //!
-//! `COMPANION_NAMES=no` where there is no systemd-resolved, and
-//! `COMPANION_MTU` for another MTU than 1500.
-#![cfg(target_os = "linux")]
+//! `COMPANION_HELPER` where it is asked somewhere else, `COMPANION_NAMES=no`
+//! where names cannot be had (Linux without systemd-resolved), and
+//! `COMPANION_MTU` for another MTU than Companion's.
+#![cfg(any(target_os = "linux", windows))]
 
 #[path = "../../companion-core/tests/loopback/mod.rs"]
 mod loopback;
@@ -19,7 +19,7 @@ mod loopback;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ use companion::addresses::Addresses;
 use companion::names;
 use companion_core::portal::Portals;
 use companion_core::{Hosts, Settings};
-use companion_helper::routes;
+use companion_helper::{routes, ASKED_AT};
 use loopback::Dialer;
 use portal_core::demand::{self, OnDemand, State};
 use portal_core::server::{Catalogue, Protocol};
@@ -150,16 +150,38 @@ async fn speed(host: IpAddr) -> (u64, u64) {
     (up, mbits(got, since))
 }
 
+/// Whether there is a tunnel on this machine.
+#[cfg(target_os = "linux")]
+fn is_open() -> bool {
+    let interfaces = std::path::Path::new("/sys/class/net");
+    interfaces.join(companion_helper::INTERFACE).exists()
+}
+
+#[cfg(windows)]
+fn is_open() -> bool {
+    let routes = routes::table().unwrap();
+    routes
+        .iter()
+        .any(|route| route.interface == companion_helper::INTERFACE)
+}
+
+/// How an application hears that nobody is at a UDP port.
+const UNREACHABLE: ErrorKind = match cfg!(windows) {
+    true => ErrorKind::ConnectionReset,
+    false => ErrorKind::ConnectionRefused,
+};
+
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs companion-helper running as root; see the top of this file"]
+#[ignore = "needs companion-helper installed; see the top of this file"]
 async fn programs_on_this_machine_reach_the_services() {
-    let helper = PathBuf::from(std::env::var_os("COMPANION_HELPER").expect("COMPANION_HELPER"));
+    let helper = std::env::var_os("COMPANION_HELPER").map_or(ASKED_AT.into(), PathBuf::from);
     let with_names = std::env::var("COMPANION_NAMES").as_deref() != Ok("no");
     let mut addresses = Addresses::default();
     addresses.make_way(&routes::table().unwrap()).unwrap();
     let hosts = || Hosts::parse(HOSTS, addresses.net, &addresses.hosts).unwrap();
     let settings = Settings {
-        mtu: std::env::var("COMPANION_MTU").map_or(1500, |mtu| mtu.parse().unwrap()),
+        mtu: std::env::var("COMPANION_MTU")
+            .map_or(Settings::DESKTOP.mtu, |mtu| mtu.parse().unwrap()),
         ..Settings::DESKTOP
     };
 
@@ -169,12 +191,11 @@ async fn programs_on_this_machine_reach_the_services() {
     let refused = companion::open(&helper, &other, &settings).await;
     let refused = refused.err().expect("not a name to have").to_string();
     assert!(refused.contains("bank.example"), "{refused}");
-    let interface = Path::new("/sys/class/net/isekai0");
-    assert!(!interface.exists());
+    assert!(!is_open());
 
     let (device, without_names) = companion::open(&helper, &hosts(), &settings).await.unwrap();
     assert_eq!(without_names.is_none(), with_names, "{without_names:?}");
-    assert!(interface.exists());
+    assert!(is_open());
     let second = companion::open(&helper, &hosts(), &settings).await;
     let second = second.err().expect("one is enough").to_string();
     assert!(second.contains("a tunnel already"), "{second}");
@@ -255,7 +276,7 @@ async fn programs_on_this_machine_reach_the_services() {
     socket.send(b"anybody?").await.unwrap();
     let refused = tokio::time::timeout(Duration::from_secs(5), socket.recv(&mut buf)).await;
     let refused = refused.expect("told at once").unwrap_err();
-    assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+    assert_eq!(refused.kind(), UNREACHABLE);
 
     let (up, down) = speed(*at).await;
     println!("{up} Mbit/s up, {down} Mbit/s down");
@@ -275,9 +296,9 @@ async fn programs_on_this_machine_reach_the_services() {
     assert_eq!(ended, ErrorKind::ConnectionReset);
     server.stopped().await;
     assert_eq!(clean_closes.load(SeqCst), 1);
-    // The kernel does this in its own time.
+    // The system does this in its own time.
     let since = Instant::now();
-    while interface.exists() {
+    while is_open() {
         assert!(since.elapsed() < Duration::from_secs(5), "it is left");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

@@ -5,8 +5,8 @@ name: ISEKAI portal
 # binaries, and the mobile workflows build the FFI crate. So the crate's green
 # checks said nothing about the crate. This is #144.
 #
-# **Linux and macOS run the tests; Windows compiles them** — #155, which is
-# understood now and is not this repository's.
+# **Linux and macOS run the tests; Windows compiles them**, and runs only
+# Companion's — #155, which is understood now and is not this repository's.
 #
 # On a GitHub-hosted windows-latest runner, the first parallel run after a build
 # has one of the two dials complete in ~11ms and the other not complete at all:
@@ -507,6 +507,48 @@ jobs:
       # worth catching here. Running them is #155.
       - name: Check
         run: cargo check -p portal-core -p portal-server -p portal-client -p companion-core -p companion -p companion-helper --all-targets
+      # **Companion's are run, though**, as this is the one Windows a real tunnel
+      # can be tried on: the runner is an administrator. Installed as
+      # docs/companion.md says to, with the scripts that are there for that, and
+      # removed again.
+      - name: Test Companion on a real tunnel
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test -p companion -p companion-helper
+          cargo build -p companion-helper
+          ../scripts/fetch-wintun.ps1 target/debug
+          ../packaging/windows/install.ps1 -From target/debug `
+            -User $env:USERNAME -HostName wiki.corp.example
+          cargo test -p companion --test tunnel -- --ignored --nocapture
+          ../packaging/windows/uninstall.ps1
+          $left = @(Get-Service IsekaiCompanionHelper -ErrorAction SilentlyContinue) +
+            @(Get-NetFirewallRule -Name IsekaiCompanionHelper -ErrorAction SilentlyContinue) +
+            @(Get-DnsClientNrptRule) +
+            @(Get-Item "$env:ProgramFiles/ISEKAI Companion" -ErrorAction SilentlyContinue)
+          if ($left) { throw "left behind: $left" }
+      - name: What the tunnel helper logged
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-WinEvent -ProviderName 'ISEKAI Companion' -Oldest -ErrorAction SilentlyContinue |
+            Format-List TimeCreated, LevelDisplayName, Message
+      # TEMPORARY, for trying the real programs in a VM. Not to be merged.
+      - name: TEMPORARY release build
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build --release -p companion -p companion-helper -p portal-client
+          cargo test --release --no-run -p companion --test tunnel
+          mkdir out
+          copy target/release/isekai-companion.exe, target/release/companion-helper.exe, target/release/portal-client.exe out
+          copy (dir target/release/deps/tunnel-*.exe | select -First 1).FullName out/tunnel.exe
+          copy (dir -Recurse target/release/build -Filter msquic.dll | select -First 1).FullName out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: companion-windows-try
+          path: rust/out
+          retention-days: 3
 
   # ------------------------------------------------------------------ Release
   #

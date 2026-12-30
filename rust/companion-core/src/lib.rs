@@ -10,8 +10,8 @@
 //!                          ▼ Connect (a portal server, or a test)
 //! ```
 //!
-//! Nothing here opens a tunnel or a socket; [`fd`] reads and writes one that
-//! somebody else has opened. [`PacketIo`] is where packets come
+//! Nothing here opens a tunnel or a socket; `fd` and [`framed`] read and write
+//! one that somebody else has opened. [`PacketIo`] is where packets come
 //! from, [`Connect`] is what is behind an address, and [`Hosts`] says which
 //! address is what.
 //!
@@ -24,6 +24,7 @@ mod engine;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod fd;
 mod fragments;
+pub mod framed;
 mod hosts;
 mod packet;
 pub mod portal;
