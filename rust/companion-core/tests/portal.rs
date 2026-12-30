@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{small, tunnel, udp, HOST, ME, NET};
+use common::{assert_pong, ping, small, tunnel, udp, HOST, ME, NET};
 use companion_core::portal::Portals;
 use companion_core::{Assigned, Hosts};
 use isekai_p2p::peer::PeerSession;
@@ -184,6 +184,9 @@ async fn a_packet_connects_and_reaches_the_services_of_a_portal_server() {
         small().tcp_buffer,
     );
     let (mut app, _shutdown, running) = tunnel(portals, hosts, small());
+    // Not there yet, and a ping is no reason to go.
+    app.send(&ping());
+    app.quiet(Duration::from_millis(300)).await;
     assert_eq!(*server.state().borrow(), State::Idle);
 
     let sent: Vec<u8> = (0..300_000_u32).map(|i| i as u8).collect();
@@ -198,6 +201,9 @@ async fn a_packet_connects_and_reaches_the_services_of_a_portal_server() {
         let refused = app.connect(port);
         app.reset(refused).await;
     }
+
+    app.send(&ping());
+    assert_pong(&app.packet().await);
 
     // One that fits a QUIC datagram, and one that takes a stream and pieces.
     app.udp(5000, (HOST, 53), b"query");

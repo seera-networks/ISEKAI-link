@@ -5,7 +5,7 @@ use crate::hosts::Name;
 const HEADER: usize = 12;
 const TYPE_A: u16 = 1;
 const CLASS_IN: u16 = 1;
-/// The longest a name may be, dots and lengths included.
+/// The longest a name may be: each label with its length, and the end.
 const MAX_NAME: usize = 255;
 /// How long an answer may be kept. An address is the same for as long as its
 /// host is configured, so this is how soon a host taken out is forgotten.
@@ -32,7 +32,7 @@ pub(crate) fn answer(query: &[u8], look_up: impl Fn(&str) -> Name) -> Option<Vec
             break;
         }
         // Longer is a pointer, which a question has nothing to point at.
-        if len > 63 || at + len > HEADER + MAX_NAME {
+        if len > 63 || at + len >= HEADER + MAX_NAME {
             return None;
         }
         if !name.is_empty() {
@@ -113,6 +113,32 @@ pub(crate) mod tests {
         assert_eq!(read(&reply), (0, 1, &HOME.octets()[..]));
         assert_eq!(reply[..2], query[..2], "the asker's id");
         assert_eq!(reply[12..query.len()], query[12..], "the asker's case");
+    }
+
+    #[test]
+    fn a_reply_says_that_it_is_one() {
+        // With the wish for recursion, and without.
+        for (wish, says) in [(1, 0x85), (0, 0x84)] {
+            let mut query = question("home.isekai.internal", 1);
+            query[2] = wish;
+            assert_eq!(ask(&query).unwrap()[2..4], [says, 0x80]);
+            let mut query = question("example.com", 1);
+            query[2] = wish;
+            assert_eq!(ask(&query).unwrap()[2..4], [says, 0x83]);
+        }
+    }
+
+    /// 63 bytes to a label, and 255 to a name.
+    #[test]
+    fn a_name_is_as_long_as_one_may_be_and_no_longer() {
+        let name = |last: usize| {
+            let label = "a".repeat(63);
+            question(&format!("{label}.{label}.{label}.{}", "a".repeat(last)), 1)
+        };
+        assert_eq!(name(61).len(), HEADER + 255 + 4);
+        assert_eq!(read(&ask(&name(61)).unwrap()).0, 3);
+        assert_eq!(ask(&name(62)), None);
+        assert_eq!(ask(&question(&"a".repeat(64), 1)), None);
     }
 
     #[test]

@@ -21,7 +21,8 @@ use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Mediu
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
-    HardwareAddress, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, UdpPacket, UdpRepr,
+    HardwareAddress, Icmpv4Packet, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, UdpPacket,
+    UdpRepr,
 };
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
@@ -44,6 +45,7 @@ pub const SLOW: u16 = 83;
 pub const POUR: u16 = 19;
 pub const STUCK: u16 = 84;
 pub const EARLY: u16 = 85;
+pub const BROKEN: u16 = 86;
 /// In no table.
 pub const NOTHING: u16 = 4444;
 
@@ -59,9 +61,11 @@ pub fn hosts() -> Hosts {
         "tcp/19" = "pour"
         "tcp/84" = "stuck"
         "tcp/85" = "early"
+        "tcp/86" = "broken"
         "udp/7" = "echo"
         "udp/81" = "refuse"
         "udp/83" = "slow"
+        "udp/86" = "broken"
     "#;
     Hosts::parse(text, NET, &Assigned::new()).unwrap()
 }
@@ -122,6 +126,7 @@ impl Connect for Services {
                 anyhow::bail!("refused");
             }
             "hang" => std::future::pending().await,
+            "broken" => panic!("as asked"),
             "slow" => tokio::time::sleep(SLOWLY).await,
             _ => {}
         }
@@ -170,6 +175,7 @@ impl Connect for Services {
         self.conversations.fetch_add(1, SeqCst);
         match &*target.service {
             "refuse" => anyhow::bail!("refused"),
+            "broken" => panic!("as asked"),
             "slow" => tokio::time::sleep(SLOWLY).await,
             _ => {}
         }
@@ -505,6 +511,25 @@ pub fn udp(src: Ipv4Addr, from: u16, to: (Ipv4Addr, u16), payload: &[u8]) -> Vec
     ip(src, to.0, IpProtocol::Udp, &datagram)
 }
 
+/// An echo request, id 1, sequence 1.
+pub fn ping() -> Vec<u8> {
+    let mut ping = vec![8, 0, 0, 0, 0, 1, 0, 1, b'h', b'i'];
+    Icmpv4Packet::new_unchecked(&mut ping[..]).fill_checksum();
+    ip(ME, HOST, IpProtocol::Icmp, &ping)
+}
+
+/// `packet` is the answer to a [`ping`].
+pub fn assert_pong(packet: &[u8]) {
+    let reply = Ipv4Packet::new_checked(packet).unwrap();
+    assert_eq!((reply.src_addr(), reply.dst_addr()), (HOST, ME));
+    assert_eq!(reply.next_header(), IpProtocol::Icmp);
+    let icmp = Icmpv4Packet::new_checked(reply.payload()).unwrap();
+    assert!(icmp.verify_checksum());
+    assert_eq!(reply.payload()[..2], [0, 0]);
+    assert_eq!(reply.payload()[4..], ping()[24..]);
+}
+
+pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
 pub const RST: u8 = 0x04;
 pub const ACK: u8 = 0x10;

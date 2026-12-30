@@ -428,7 +428,9 @@ mod tests {
     fn what_is_wrong_is_said() {
         let host = |name: &str, body: &str| format!("[host.\"{name}\"]\n{body}\n");
         let good = "server = \"ep:s\"\nports = { \"tcp/80\" = \"web\" }";
-        assert!(parse(&host("home", good)).is_ok());
+        for name in ["home", "my-home", "my_home", "home2"] {
+            assert!(parse(&host(name, good)).is_ok(), "{name}");
+        }
         for name in ["", "-a", "a-", "a..b", "a b", "caf\u{e9}", "10.0.0.1", "7"] {
             assert!(parse(&host(name, good)).is_err(), "{name}");
         }

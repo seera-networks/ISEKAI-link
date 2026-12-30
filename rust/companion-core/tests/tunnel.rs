@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::*;
 use companion_core::Settings;
 use smoltcp::socket::tcp::State;
-use smoltcp::wire::{IpProtocol, Ipv4Packet};
+use smoltcp::wire::{Icmpv4Packet, IpProtocol, Ipv4Packet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -351,6 +351,42 @@ async fn datagrams_go_to_the_service_and_back() {
     assert_eq!(services.conversations.load(SeqCst), 3);
 }
 
+/// A defect in what reaches a service costs one connection, or one datagram,
+/// and not all that follow it from the same port.
+#[tokio::test(start_paused = true)]
+async fn a_panic_is_a_refusal_and_not_the_end() {
+    let services = Services::default();
+    let (mut app, _shutdown) = start(&services);
+    let broken = app.connect(BROKEN);
+    app.reset(broken).await;
+    assert_eq!(services.opens.load(SeqCst), 1);
+    for nth in 1..=3 {
+        app.udp(5000, (HOST, BROKEN), b"hello");
+        soon("another conversation", || {
+            services.conversations.load(SeqCst) == nth
+        })
+        .await;
+        app.quiet(Duration::from_millis(100)).await;
+    }
+    app.connected(ECHO).await;
+}
+
+/// Only a SYN by itself asks for a connection.
+#[tokio::test(start_paused = true)]
+async fn what_belongs_to_no_connection_reaches_no_service() {
+    let services = Services::default();
+    let (mut app, _shutdown) = start(&services);
+    for flags in [ACK, SYN | ACK, FIN | ACK, FIN, 0] {
+        app.send(&tcp(50_000, ECHO, 9, 7, flags));
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The ones with something to acknowledge are told so.
+    while let Some(packet) = app.packet_now() {
+        assert_eq!(read_tcp(&packet).0 & RST, RST);
+    }
+    assert_eq!(services.opens.load(SeqCst), 0);
+}
+
 /// A resolver asks each question from a port of its own.
 #[tokio::test(start_paused = true)]
 async fn one_conversation_too_many_ends_the_quietest() {
@@ -460,19 +496,21 @@ async fn names_are_answered_and_a_damaged_question_is_not() {
 async fn a_ping_says_whether_the_server_is_connected() {
     let services = Services::default();
     let (mut app, _shutdown) = start(&services);
-    // An echo request, id 1, sequence 1.
-    let mut ping = vec![8, 0, 0, 0, 0, 1, 0, 1, b'h', b'i'];
-    smoltcp::wire::Icmpv4Packet::new_unchecked(&mut ping[..]).fill_checksum();
-    app.send(&ip(ME, HOST, IpProtocol::Icmp, &ping));
+    app.send(&ping());
     app.quiet(Duration::from_secs(5)).await;
 
     services.connected.store(true, SeqCst);
-    app.send(&ip(ME, HOST, IpProtocol::Icmp, &ping));
-    let packet = app.packet().await;
-    let reply = Ipv4Packet::new_checked(&packet[..]).unwrap();
-    assert_eq!(reply.src_addr(), HOST);
-    assert_eq!(reply.payload()[0], 0);
-    assert_eq!(reply.payload()[4..], ping[4..]);
+    app.send(&ping());
+    assert_pong(&app.packet().await);
+    // Damaged, and an answer rather than a question.
+    let mut damaged = ping();
+    *damaged.last_mut().unwrap() ^= 1;
+    app.send(&damaged);
+    let mut answer = ping()[20..].to_vec();
+    answer[0] = 0;
+    Icmpv4Packet::new_unchecked(&mut answer[..]).fill_checksum();
+    app.send(&ip(ME, HOST, IpProtocol::Icmp, &answer));
+    app.quiet(Duration::from_secs(5)).await;
     assert_eq!(services.opens.load(SeqCst), 0);
 }
 

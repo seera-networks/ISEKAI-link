@@ -245,6 +245,11 @@ mod tests {
             assert_eq!(take(&mut fragments, &bad), None);
             assert_eq!(fragments.partial.len(), 0);
         }
+        // An end before what is there already, and nowhere over it.
+        let mut fragments = Fragments::default();
+        assert_eq!(take(&mut fragments, &piece(24, true, &[0; 16])), None);
+        assert_eq!(take(&mut fragments, &piece(8, false, &[0; 8])), None);
+        assert_eq!(fragments.partial.len(), 0);
     }
 
     #[tokio::test]
@@ -252,8 +257,11 @@ mod tests {
         let mut fragments = Fragments::default();
         assert_eq!(take(&mut fragments, &piece(0, true, &[0; 7])), None);
         assert_eq!(take(&mut fragments, &piece(0, true, &[])), None);
-        assert_eq!(take(&mut fragments, &piece(65_512, false, &[0; 100])), None);
+        // Past what a packet can carry, by one.
+        assert_eq!(take(&mut fragments, &piece(65_512, false, &[0; 4])), None);
         assert_eq!((fragments.partial.len(), fragments.bytes), (0, 0));
+        assert_eq!(take(&mut fragments, &piece(65_512, false, &[0; 3])), None);
+        assert_eq!((fragments.partial.len(), fragments.bytes), (1, 3));
     }
 
     /// First pieces only, for as long as anybody cares to send them.

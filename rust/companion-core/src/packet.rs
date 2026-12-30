@@ -276,6 +276,46 @@ mod tests {
         }
     }
 
+    /// A good checksum does not make it one.
+    #[test]
+    fn a_header_is_of_version_4_and_as_long_as_one_is() {
+        let mut out = Packets::default();
+        Writer::new(1500).udp(&mut out, (A, 5000), (B, 53), b"query");
+        let good = out.iter().next().unwrap().to_vec();
+        let with = |version: u8, words: u8| {
+            let mut packet = good.clone();
+            let mut ip = Ipv4Packet::new_unchecked(&mut packet[..]);
+            ip.set_version(version);
+            ip.set_header_len(words * 4);
+            ip.fill_checksum();
+            Ip::read(&packet).map(|ip| ip.payload.len())
+        };
+        assert_eq!(with(4, 5), Some(13));
+        // With options.
+        assert_eq!(with(4, 6), Some(9));
+        assert_eq!(with(4, 4), None);
+        assert_eq!(with(6, 5), None);
+    }
+
+    #[test]
+    fn the_largest_datagram_is_written_and_one_larger_is_not() {
+        for (len, bytes) in [(65_507, 65_535), (65_508, 0)] {
+            let mut out = Packets::default();
+            Writer::new(65_535).udp(&mut out, (A, 1), (B, 2), &vec![7; len]);
+            assert_eq!(out.bytes(), bytes, "{len}");
+        }
+    }
+
+    /// Which need not be a multiple of eight.
+    #[test]
+    fn what_just_fits_is_not_cut() {
+        for (len, packets) in [(1285 - 28, 1), (1286 - 28, 2)] {
+            let mut out = Packets::default();
+            Writer::new(1285).udp(&mut out, (A, 1), (B, 2), &vec![7; len]);
+            assert_eq!(out.iter().count(), packets, "{len}");
+        }
+    }
+
     #[test]
     fn what_exceeds_the_mtu_is_cut_on_eights() {
         let mut out = Packets::default();
