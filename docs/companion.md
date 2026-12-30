@@ -1,0 +1,173 @@
+# ISEKAI Companion on Linux
+
+`portal-client` gives a portal server's services ports on `127.0.0.1`. ISEKAI
+Companion gives them hosts instead: a name and an address each, on a tunnel that
+only this machine has.
+
+```
+$ curl http://home.isekai.internal/
+$ ssh home.isekai.internal
+$ curl https://wiki.corp.example/          # the real name, so https works
+```
+
+- **It connects when something uses a service**, and disconnects when nothing has
+  for five minutes. Until then it only holds the addresses.
+- **An application hears what really happened.** `connect()` succeeds once the
+  service itself has answered, and is refused when the service is down, not
+  offered, or cannot be reached. A port on `127.0.0.1` accepts first and finds
+  out afterwards.
+- **Only what you list goes through.** The tunnel takes one /24 out of
+  `198.18.0.0/15`, a range set aside for testing. All other traffic of this
+  machine stays as it was, name lookups included.
+
+The server is an ordinary [`portal-server`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/portal.md),
+unchanged. This is a command-line program, for Linux only so far, and is built
+from source: no release has it yet.
+
+## The two programs
+
+| | runs as | does |
+| --- | --- | --- |
+| `isekai-companion` | you | reads your hosts, connects to the servers, handles every packet |
+| `companion-helper` | root, for a moment | makes the tunnel, hands it over and exits |
+
+The helper has no key, opens no connection and sees no packet. What it set up is
+gone when the tunnel is, however Companion ends: the address, the route and the
+names all belong to the interface, and the kernel removes that with the last
+program that has it open.
+
+## 1. Build it
+
+As in [Build.md](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/Build.md),
+and then:
+
+```sh
+cd rust
+cargo build --release -p companion -p companion-helper -p portal-client
+```
+
+## 2. Install the helper, as the administrator
+
+```sh
+sudo install -D -m 0755 target/release/companion-helper \
+    /usr/local/libexec/isekai-companion-helper
+sudo install -m 0644 ../packaging/systemd/isekai-companion-helper* \
+    /etc/systemd/system/
+target/release/companion-helper --example-config |
+    sudo tee /etc/isekai-companion.toml
+sudoedit /etc/isekai-companion.toml
+sudo systemctl daemon-reload
+sudo systemctl enable --now isekai-companion-helper.socket
+```
+
+`/etc/isekai-companion.toml` says who may have a tunnel. Nobody may until
+somebody is named:
+
+```toml
+users = ["alice"]
+names = ["wiki.corp.example"]
+```
+
+**Think about `names` before adding to it.** While the tunnel is open, a name
+listed there leads into it for *every* user of this machine, with all that is
+under it: `wiki.corp.example` takes `a.wiki.corp.example` as well, which then
+does not exist. Whoever is in `users` decides where it leads. Names under
+`isekai.internal` need no entry.
+
+There is one tunnel to a machine. A second user is told that there is one
+already.
+
+## 3. Sign in and pair
+
+Companion uses `portal-client`'s key, sign-in and pairings. In the directory
+where they are to live, for each server:
+
+```sh
+mkdir -p ~/.config/isekai-companion && cd ~/.config/isekai-companion
+portal-client --login
+portal-client --pair ABCD-1234
+```
+
+The key and the sign-in are looked for in the directory it is started from, as
+`portal-client.pem` and `portal-client-auth0.json`. `--key` names another.
+
+## 4. Say which hosts there are
+
+```sh
+isekai-companion --example-config > companion.toml
+```
+
+```toml
+[host.home]                       # home.isekai.internal
+server = "ep:…"
+ports  = { "tcp/80" = "web", "tcp/22" = "ssh", "udp/53" = "dns" }
+
+[host."wiki.corp.example"]        # that name itself
+server = "ep:…"
+ports  = { "tcp/443" = "wiki" }
+```
+
+`server` is the Endpoint ID that the server prints when it starts, and again
+beside a pairing code. `ports` says which port of the host
+is which service in the server's catalogue. Any other port is refused here,
+without asking the server.
+
+Two hosts may be on one server. That is also how two services get the same port.
+
+## 5. Run it
+
+```
+$ isekai-companion
+198.19.83.10 home.isekai.internal
+    tcp/22 ssh
+    tcp/80 web
+    udp/53 dns
+198.19.83.11 wiki.corp.example
+    tcp/443 wiki
+ready
+```
+
+The first run asks you to read and agree to the privacy policy, as every program
+here does.
+
+**A host keeps its address** from one run to the next, so it can be written down
+where a name cannot be used. They are kept in
+`~/.config/isekai-link/companion-addresses.json`. If something else on the
+machine starts to use the same /24, the hosts move to another and this is said
+at start.
+
+To have it running whenever you are signed in, put the binary at
+`~/.local/bin/isekai-companion` and:
+
+```sh
+mkdir -p ~/.config/systemd/user
+cp packaging/systemd/isekai-companion.service ~/.config/systemd/user/
+# A binary built from source needs LD_LIBRARY_PATH: the file says how to find it.
+systemctl --user edit --full isekai-companion
+systemctl --user enable --now isekai-companion
+journalctl --user -u isekai-companion -f
+```
+
+## Good to know
+
+- **Every program and every user of this machine can use the services**, as with
+  a port on `127.0.0.1`. And because Companion connects when asked, a page open
+  in a browser can make it connect. Give a service a password if it matters.
+- **Other machines cannot.** Packets that do not come from this machine's end of
+  the tunnel are dropped, even if this machine is set up as a router.
+- `ping` answers while the server is connected, and does not connect to it. No
+  answer does not mean that a service cannot be reached.
+- There is no IPv6 in the tunnel. Asking for a host's IPv6 address gets "none",
+  so programs go on with IPv4.
+- `--idle-timeout` is how many seconds a connection is kept unused.
+
+## When it does not work
+
+| | |
+| --- | --- |
+| `reach the helper that opens the tunnel` | `systemctl status isekai-companion-helper.socket` |
+| `the helper refused: …` | what `/etc/isekai-companion.toml` does not allow, or a tunnel that is open already. `journalctl -u 'isekai-companion-helper*'` has the helper's side |
+| `this machine does not find these hosts by name` | it has no systemd-resolved, or does not use it (`/etc/resolv.conf` should lead to `/run/systemd/resolve/stub-resolv.conf`). The lines printed for `/etc/hosts` do as well |
+| a browser does not find a host and `ping` does | the browser asks a name server of its own ("secure DNS"). Turn that off, or make an exception for the name |
+| `connection refused` | the log says why: the server cannot be reached, or does not offer the service, or the service is down |
+| a server was not reachable, and now is | after a failure it is tried again within 15 seconds, or a minute if it looked as though you had to do something |

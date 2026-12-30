@@ -28,6 +28,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
 pub mod server;
 
@@ -149,6 +150,9 @@ impl<H: Clone + Send + Sync + 'static> OnDemand<H> {
     ///
     /// `idle` is how long the connection is kept with no [`Lease`] out.
     /// Cancelling `shutdown` closes it; wait for [`stopped`](Self::stopped).
+    ///
+    /// What it logs is in the span this is called in, which can say which
+    /// connection it is about.
     pub fn start<D>(dialer: D, idle: Duration, shutdown: CancellationToken) -> Self
     where
         D: Dial,
@@ -166,7 +170,8 @@ impl<H: Clone + Send + Sync + 'static> OnDemand<H> {
                 closing: JoinSet::new(),
                 failures: 0,
             }
-            .run(),
+            .run()
+            .instrument(tracing::Span::current()),
         );
         Self { requests, state }
     }

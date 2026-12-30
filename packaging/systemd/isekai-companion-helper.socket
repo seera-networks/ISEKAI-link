@@ -1,0 +1,20 @@
+# Where ISEKAI Companion asks for its tunnel. Each connection starts one
+# isekai-companion-helper@.service, which is gone once it has answered: nothing
+# runs as root in between. docs/companion.md has the installation.
+
+[Unit]
+Description=ISEKAI Companion's tunnel helper
+Documentation=https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md
+
+[Socket]
+ListenStream=/run/isekai-companion.sock
+# **Anybody may connect, and that is all they may.** The helper sees who it is
+# from the kernel and refuses whoever /etc/isekai-companion.toml does not name,
+# before it reads a byte. Said there and not by the mode of a file, because a
+# refusal with a reason is worth more than "Permission denied".
+SocketMode=0666
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

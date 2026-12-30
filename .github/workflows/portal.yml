@@ -53,6 +53,8 @@ on:
       - 'rust/portal-server/**'
       - 'rust/portal-client/**'
       - 'rust/companion-core/**'
+      - 'rust/companion/**'
+      - 'rust/companion-helper/**'
       # What the forwarding now rides on. `transport` dials with
       # `isekai_p2p::peer` and binds with `isekai-link-utils`, and nothing else
       # in CI compiles `portal-core` -- migration-spike.yml tests `camera-core`
@@ -123,6 +125,8 @@ on:
       - 'rust/portal-server/**'
       - 'rust/portal-client/**'
       - 'rust/companion-core/**'
+      - 'rust/companion/**'
+      - 'rust/companion-helper/**'
       # What the forwarding now rides on. `transport` dials with
       # `isekai_p2p::peer` and binds with `isekai-link-utils`, and nothing else
       # in CI compiles `portal-core` -- migration-spike.yml tests `camera-core`
@@ -227,6 +231,29 @@ jobs:
       # memory for a tunnel; one test connects to a portal server over QUIC.
       - name: Test the Companion tunnel
         run: cargo test -p companion-core
+      # **The one runner a real tunnel can be tried on**: root to make one, and
+      # systemd-resolved for its names. Installed as docs/companion.md says to,
+      # units and all, so that the units are tried too. The test itself runs as
+      # the runner's own user, as Companion does.
+      - name: Test Companion on a real tunnel
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          cargo test -p companion -p companion-helper
+          cargo build -p companion-helper
+          sudo install -D -m 0755 target/debug/companion-helper \
+            /usr/local/libexec/isekai-companion-helper
+          printf 'users = ["%s"]\nnames = ["wiki.corp.example"]\n' "$USER" |
+            sudo tee /etc/isekai-companion.toml
+          sudo install -m 0644 ../packaging/systemd/isekai-companion-helper* \
+            /etc/systemd/system/
+          sudo systemctl daemon-reload
+          sudo systemctl start isekai-companion-helper.socket
+          COMPANION_HELPER=/run/isekai-companion.sock \
+            cargo test -p companion --test tunnel -- --ignored --nocapture
+      - name: What the tunnel helper logged
+        if: always() && runner.os == 'Linux'
+        run: journalctl --no-pager -u 'isekai-companion-helper*' || true
       # `portal-server --metrics-addr`'s HTTP, against a real socket on each
       # runner: the one piece of the usage counters that touches the network.
       - name: Test the metrics endpoint
@@ -479,7 +506,7 @@ jobs:
       # exists on one platform breaks at compile time, and that is the part
       # worth catching here. Running them is #155.
       - name: Check
-        run: cargo check -p portal-core -p portal-server -p portal-client -p companion-core --all-targets
+        run: cargo check -p portal-core -p portal-server -p portal-client -p companion-core -p companion -p companion-helper --all-targets
 
   # ------------------------------------------------------------------ Release
   #

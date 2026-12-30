@@ -1,0 +1,23 @@
+[package]
+name = "companion-helper"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+# Part of ISEKAI Companion, and of no use without it.
+publish = false
+
+# What runs as root (docs/companion_tunnel_plan.md §6). **Kept to what it needs
+# for that**: nothing here talks to a network, holds a key or reads a packet.
+# The library is what `companion` asks it with.
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = { workspace = true }
+argh = { workspace = true }
+libc = { workspace = true }
+# Passing a file descriptor over a socket, and who is at the other end of it.
+rustix = { version = "1", features = ["net"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+tempfile = { workspace = true }

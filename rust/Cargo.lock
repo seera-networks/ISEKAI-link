@@ -1435,6 +1435,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "companion"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "argh",
+ "companion-core",
+ "companion-helper",
+ "isekai-link-utils",
+ "isekai-p2p",
+ "isekai-p2p-core",
+ "isekai-privacy",
+ "isekai-stats-report",
+ "msquic-async",
+ "portal-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "companion-core"
 version = "0.11.0"
 dependencies = [
@@ -1449,6 +1473,20 @@ dependencies = [
  "tokio-util",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+]
+
+[[package]]
+name = "companion-helper"
+version = "0.11.0"
+dependencies = [
+ "anyhow",
+ "argh",
+ "libc",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
