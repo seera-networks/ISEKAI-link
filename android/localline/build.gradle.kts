@@ -25,6 +25,16 @@ val shared = project(":portal-shared")
  */
 val portalSigningKeystore: String? = System.getenv("PORTAL_SIGNING_KEYSTORE")?.ifBlank { null }
 
+/**
+ * One debug key for every CI build (ISK-296), from the environment, never from
+ * the repository. The Android workflow writes it from a secret just before
+ * building, so a new test build installs over the last one (`adb install -r`)
+ * and keeps the app's Endpoint key, pairing and sign-in. Unset (a fork, a
+ * local build) means Android's own per-machine debug key, as before. It signs
+ * debug builds only; the release key is a different one.
+ */
+val debugSigningKeystore: String? = System.getenv("ISEKAI_DEBUG_KEYSTORE")?.ifBlank { null }
+
 android {
     // Must differ from the library's (`tools.isekai.portalclient`); it only
     // names this module's own R and BuildConfig, which nothing uses.
@@ -64,6 +74,16 @@ android {
     }
 
     signingConfigs {
+        if (debugSigningKeystore != null) {
+            getByName("debug") {
+                storeFile = file(debugSigningKeystore)
+                // The standard debug-keystore values: the key is the secret,
+                // these are not.
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
         if (portalSigningKeystore != null) {
             create("release") {
                 storeFile = file(portalSigningKeystore)
