@@ -352,6 +352,12 @@ pub struct Connected {
 }
 
 impl Connected {
+    /// Cancelled once [`close`](Self::close) starts: what a forward watches to
+    /// let go of the connection.
+    pub(crate) fn closing(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
     /// Stop the forwards, tell the peer, take the relay leg down, and wait for
     /// msquic.
     ///
@@ -599,6 +605,21 @@ pub async fn connect(
     peers: Option<&PeerStore>,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<Connected> {
+    connect_with(cfg, reach, routing, peers, None, shutdown).await
+}
+
+/// [`connect`], on a token `tokens` still has when it has one.
+///
+/// Only a grant connect reuses it: a capability is for one connection, and so
+/// is the token issued beside it.
+pub(crate) async fn connect_with(
+    cfg: &P2pConfig,
+    reach: Reach<'_>,
+    routing: Routing,
+    peers: Option<&PeerStore>,
+    tokens: Option<&mut TokenCache>,
+    shutdown: &CancellationToken,
+) -> anyhow::Result<Connected> {
     // **One registration for both, and it has to be made here.** msquic looks
     // bindings up per registration, so a relay leg on one and the peer QUIC on
     // another can never share a binding: `set_share_binding` finds nothing, the
@@ -616,7 +637,7 @@ pub async fn connect(
             // named: the listing said whose it was, and the answer has to
             // agree, or an unnamed connect could be pinned to anybody.
             let (session, chosen) =
-                connect_on_a_grant(cfg, named.as_deref(), wait, reg.clone()).await?;
+                connect_on_a_grant(cfg, named.as_deref(), wait, tokens, reg.clone()).await?;
             (session, Some(chosen))
         }
         Reach::Capability {
@@ -628,6 +649,49 @@ pub async fn connect(
         ),
     };
     open_the_peer_connection(session, reg, routing, peers, expected.as_deref(), shutdown).await
+}
+
+/// The last Endpoint Token issued, for a connect that follows soon after.
+///
+/// A connection made on demand is made often, and Identity limits how many
+/// tokens it issues to one address (`docs/companion_tunnel_plan.md` §4.4).
+#[derive(Default)]
+pub(crate) struct TokenCache(Option<(String, Instant)>);
+
+/// A token with less left than this is not worth starting on: it would be
+/// renewed at once, and could run out during a slow connect.
+const TOKEN_WORTH_REUSING: Duration = Duration::from_secs(120);
+
+impl TokenCache {
+    /// What is left of the token kept, if it is worth using again.
+    fn kept(&self) -> Option<(&str, Duration)> {
+        let (token, until) = self.0.as_ref()?;
+        let left = until.saturating_duration_since(Instant::now());
+        (left >= TOKEN_WORTH_REUSING).then_some((token.as_str(), left))
+    }
+
+    /// Whether the next connect would use a token issued for an earlier one.
+    pub(crate) fn has_one(&self) -> bool {
+        self.kept().is_some()
+    }
+
+    /// Issue a new one next time.
+    pub(crate) fn forget(&mut self) {
+        self.0 = None;
+    }
+
+    async fn open(&mut self, cfg: &P2pConfig) -> anyhow::Result<PeerDirectory> {
+        if let Some((token, left)) = self.kept() {
+            tracing::debug!(?left, "using the Endpoint Token issued before");
+            return PeerDirectory::open_with_expiring_token(cfg, token, left.as_secs() as i64);
+        }
+        let issued = issue_endpoint_token(cfg).await?;
+        let until = Instant::now() + Duration::from_secs(issued.expires_in.max(0) as u64);
+        let directory =
+            PeerDirectory::open_with_expiring_token(cfg, &issued.endpoint_token, issued.expires_in);
+        self.0 = Some((issued.endpoint_token, until));
+        directory
+    }
 }
 
 /// Find the listener this client is paired with, and connect to it.
@@ -645,11 +709,14 @@ async fn connect_on_a_grant(
     cfg: &P2pConfig,
     peer: Option<&str>,
     wait: Option<Duration>,
+    tokens: Option<&mut TokenCache>,
     reg: Arc<Registration>,
 ) -> anyhow::Result<(InitiatorSession, String)> {
-    let directory = PeerDirectory::open(cfg)
-        .await
-        .context("open the proxy control plane")?;
+    let directory = match tokens {
+        None => PeerDirectory::open(cfg).await,
+        Some(tokens) => tokens.open(cfg).await,
+    }
+    .context("open the proxy control plane")?;
     let reachable = wait_for_a_grant(&directory, cfg, peer, wait).await?;
     let listener = choose_listener(&reachable, &cfg.protocol, peer)?;
     tracing::info!(
@@ -1085,6 +1152,19 @@ mod tests {
         assert!(!record.sticky, "pairing again starts the record over");
         assert!(remember_pairing_in(&store, &cfg, "").await.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A token is used again while it has time to spare, and not after it was
+    /// refused.
+    #[test]
+    fn a_token_is_kept_while_it_is_worth_starting_on() {
+        let with = |left| TokenCache(Some(("t".to_owned(), Instant::now() + left)));
+        assert!(!TokenCache::default().has_one());
+        assert!(with(TOKEN_WORTH_REUSING + Duration::from_secs(5)).has_one());
+        assert!(!with(TOKEN_WORTH_REUSING - Duration::from_secs(5)).has_one());
+        let mut refused = with(Duration::from_secs(900));
+        refused.forget();
+        assert!(!refused.has_one());
     }
 
     fn listener(owner: &str, protocol: &str, id: &str) -> ReachableListener {

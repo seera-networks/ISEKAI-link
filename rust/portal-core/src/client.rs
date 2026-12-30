@@ -4,12 +4,15 @@
 //! sessions rather than connections, and both of its ends in one module for the
 //! reason its header gives.
 
+use std::future::Future;
 use std::net::SocketAddr;
 
 use msquic_async::{Connection, StreamType};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
+use crate::demand::server::Server;
+use crate::demand::OnDemand;
 use crate::frame::{read_status, write_open, Open, Status};
 
 /// How long to wait for the peer's answer to an open request.
@@ -43,6 +46,59 @@ pub async fn forward(
     service: String,
     shutdown: CancellationToken,
 ) -> anyhow::Result<SocketAddr> {
+    listen(local, service, shutdown, move |tcp, service| {
+        let conn = conn.clone();
+        async move { forward_one(conn, tcp, &service).await }
+    })
+    .await
+}
+
+/// [`forward`] over a connection that is made when an application connects to
+/// `local`, and closed when nothing has used it for a while.
+///
+/// The application is accepted at once and then waits for the connection: that
+/// is all a local port can do. It is closed if there is none to be had.
+pub async fn forward_on_demand(
+    server: OnDemand<Server>,
+    local: SocketAddr,
+    service: String,
+    shutdown: CancellationToken,
+) -> anyhow::Result<SocketAddr> {
+    listen(local, service, shutdown, move |tcp, service| {
+        let server = server.clone();
+        async move {
+            let server = match server.lease().await {
+                Ok(server) => server,
+                // Said once by whoever tried to connect. An application that
+                // keeps retrying would have it said each time.
+                Err(refused) => {
+                    tracing::debug!(service, "no connection for a forward: {refused}");
+                    return Ok(());
+                }
+            };
+            tokio::select! {
+                _ = server.closing.cancelled() => {
+                    anyhow::bail!("the connection to the server ended")
+                }
+                forwarded = forward_one(server.connection.clone(), tcp, &service) => forwarded,
+            }
+        }
+    })
+    .await
+}
+
+/// Bind `local`, and `carry` every connection accepted on it to `service`,
+/// each on a task of its own, until `shutdown`.
+async fn listen<F, Carrying>(
+    local: SocketAddr,
+    service: String,
+    shutdown: CancellationToken,
+    carry: F,
+) -> anyhow::Result<SocketAddr>
+where
+    F: Fn(TcpStream, String) -> Carrying + Send + 'static,
+    Carrying: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
     let listener = TcpListener::bind(local).await?;
     let bound = listener.local_addr()?;
     tracing::info!(%bound, service = %service, "forwarding a local port");
@@ -59,7 +115,7 @@ pub async fn forward(
                     return;
                 }
             };
-            let conn = conn.clone();
+            let carrying = carry(tcp, service.clone());
             let service = service.clone();
             let forwarding = shutdown.clone();
             tokio::spawn(async move {
@@ -69,7 +125,7 @@ pub async fn forward(
                 // far side closes.
                 let forwarded = tokio::select! {
                     _ = forwarding.cancelled() => return,
-                    forwarded = forward_one(conn, tcp, &service) => forwarded,
+                    forwarded = carrying => forwarded,
                 };
                 if let Err(e) = forwarded {
                     tracing::warn!(%peer, service = %service, "the forward failed: {e:#}");
