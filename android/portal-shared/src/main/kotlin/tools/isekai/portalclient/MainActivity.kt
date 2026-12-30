@@ -19,6 +19,7 @@ import android.graphics.Color as AndroidColor
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
@@ -56,10 +57,12 @@ import androidx.lifecycle.LifecycleEventObserver
 import java.io.IOException
 import java.net.SocketTimeoutException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -545,6 +548,17 @@ internal fun openThisEndpoint(legacyKeyFile: File): OpenedEndpoint {
     if (legacy != null) legacyKeyFile.delete()
     return opened
 }
+
+/**
+ * Saved chats are written here, not in the screen's own scope: leaving the
+ * app (Back, or swiping it away) disposes the screen and cancels that scope,
+ * which would drop a write still in flight.
+ */
+private val chatWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/** A reply placeholder that has received nothing yet is not worth keeping. */
+private fun List<Pair<String, String>>.withoutEmptyReply(): List<Pair<String, String>> =
+    if (isNotEmpty() && last().first != "you" && last().second.isEmpty()) dropLast(1) else this
 
 @Composable
 fun PortalScreen(keyFile: File, pairedFile: File) {
@@ -1678,20 +1692,38 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         chatsLoaded = true
     }
 
-    // Saved once a reply is done (not per streamed token), and after a rename.
-    LaunchedEffect(chatLog, busy, chatTitle, chatsLoaded) {
-        if (!chatsLoaded || busy || chatLog.isEmpty()) return@LaunchedEffect
-        if (savedSnapshot == (chatLog to chatTitle)) return@LaunchedEffect
+    fun saveChat(log: List<Pair<String, String>>) {
+        if (!chatsLoaded || log.isEmpty()) return
+        if (savedSnapshot == (log to chatTitle)) return
         val now = System.currentTimeMillis()
         val id = chatId ?: chatStore.newId().also {
             chatId = it
             chatCreatedMs = now
         }
-        val chat = SavedChat(id, chatTitle, chatCreatedMs, now, backend.service, model, chatLog)
+        val chat = SavedChat(id, chatTitle, chatCreatedMs, now, backend.service, model, log)
         savedSnapshot = chat.log to chat.title
         savedChats = listOf(chat) + savedChats.filter { it.id != id }
-        // Not cancelled by the next change: a chat switched away from is still written.
-        scope.launch(Dispatchers.IO) { chatStore.save(chat) }
+        // Not cancelled by the next change or by leaving the app: a chat
+        // switched away from, or closed mid-reply, is still written.
+        chatWriteScope.launch { chatStore.save(chat) }
+    }
+
+    // Saved once a reply is done (not per streamed token), and after a rename.
+    LaunchedEffect(chatLog, busy, chatTitle, chatsLoaded) {
+        if (!busy) saveChat(chatLog)
+    }
+    // Mid-reply, the question is saved as soon as it is sent, and whatever
+    // has arrived of the reply when the app leaves the screen, so closing
+    // the app during a reply does not lose the turn.
+    LaunchedEffect(busy) {
+        if (busy) saveChat(chatLog.withoutEmptyReply())
+    }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) saveChat(chatLog.withoutEmptyReply())
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     // One reply at a time: no switching while one is being written.
@@ -1736,6 +1768,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // as a reply streams in, with nothing to recompute per token.
     val chatScroll = rememberScrollState()
     LaunchedEffect(chatLog.size) { chatScroll.animateScrollTo(0) }
+
+    // Back closes the Chats panel, rather than leaving the app.
+    BackHandler(enabled = drawerState.isOpen) { scope.launch { drawerState.close() } }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
