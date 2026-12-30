@@ -1870,6 +1870,41 @@ async fn losing_the_connection_ends_the_forwards_over_it() {
     server.stopped().await;
 }
 
+/// An application that asked and was gone before the answer does not take the
+/// port with it.
+///
+/// **It is Windows that this is about**: a reply sent to a closed UDP port
+/// there comes back as an error from the next receive, and the forward used to
+/// stop for good on it. Elsewhere the reply just vanishes.
+#[tokio::test]
+async fn an_application_that_left_before_the_reply_does_not_end_the_port() {
+    let halves =
+        connected(Catalogue::new().with("dns", Protocol::Udp, shouting_datagram_service().await))
+            .await;
+    let udp = udp::forward(
+        Arc::clone(halves.sessions()),
+        "127.0.0.1:0".parse().unwrap(),
+        "dns".to_owned(),
+        false,
+        halves.teardown.shutdown.clone(),
+    )
+    .await
+    .expect("forward a UDP port");
+
+    let gone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    gone.connect(udp).await.unwrap();
+    // The session is up, so the next answer is one round trip away.
+    assert_eq!(&say(&gone, b"query").await, b"QUERY");
+    gone.send(b"query").await.unwrap();
+    drop(gone);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    source.connect(udp).await.unwrap();
+    assert_eq!(&say(&source, b"query").await, b"QUERY");
+    drain(halves).await;
+}
+
 /// Release everything, then wait for msquic's handles to close.
 ///
 /// **Takes `Halves` by value**, because waiting while still holding the

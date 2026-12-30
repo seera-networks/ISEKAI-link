@@ -1129,8 +1129,8 @@ pub async fn forward(
             let (n, from) = match read {
                 Ok(pair) => pair,
                 Err(e) => {
-                    tracing::warn!(%bound, "stopped receiving on the forwarded port: {e}");
-                    break;
+                    crate::client::carry_on_after(e, bound).await;
+                    continue;
                 }
             };
             // **Refused here rather than at the send.** A payload over
@@ -1258,8 +1258,8 @@ pub async fn forward_on_demand(
             let (n, from) = match read {
                 Ok(pair) => pair,
                 Err(e) => {
-                    tracing::warn!(%bound, "stopped receiving on the forwarded port: {e}");
-                    break;
+                    crate::client::carry_on_after(e, bound).await;
+                    continue;
                 }
             };
             // Not measured against what the peer takes, as `forward` does:
@@ -1343,12 +1343,24 @@ async fn open_on_demand(
         }
     };
     let Some((id, inbound)) = server.sessions.open() else {
-        server
+        // The limit is the connection's, and other ports share it: this one
+        // can be far from its own.
+        let lost = outbound.abandon() as u64;
+        if server
             .sessions
             .drops
             .sessions_full
-            .fetch_add(1, Ordering::Relaxed);
-        outbound.abandon();
+            .fetch_add(lost, Ordering::Relaxed)
+            == 0
+        {
+            tracing::warn!(
+                %from,
+                service = %service,
+                limit = MAX_SESSIONS,
+                "not opening another UDP session; further datagrams \
+                 turned away on this connection are counted, not logged",
+            );
+        }
         return forget(&sources, from, &outbound);
     };
     session(

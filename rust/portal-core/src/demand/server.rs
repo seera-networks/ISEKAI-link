@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{Dial, Failure, Link};
 use crate::path::PathReports;
-use crate::session::{connect_with, Connected, Reach, Routing, TokenCache};
+use crate::session::{connect_with, Connected, NameTheServer, Reach, Routing, TokenCache};
 use crate::udp::Sessions;
 
 /// How long a connect may take. What the phone app allows for its own.
@@ -32,8 +32,6 @@ pub struct ServerDialer {
     cfg: P2pConfig,
     /// Which server, by its Endpoint ID, when there could be more than one.
     peer: Option<String>,
-    /// [`Reach::Grant`]'s `wait`.
-    wait: Option<Duration>,
     routing: Routing,
     peers: Option<PeerStore>,
     tokens: TokenCache,
@@ -47,7 +45,6 @@ impl ServerDialer {
     pub fn new(
         cfg: P2pConfig,
         peer: Option<String>,
-        wait: Option<Duration>,
         routing: Routing,
         peers: Option<PeerStore>,
         shutdown: CancellationToken,
@@ -55,7 +52,6 @@ impl ServerDialer {
         Self {
             cfg,
             peer,
-            wait,
             routing,
             peers,
             tokens: TokenCache::default(),
@@ -71,7 +67,9 @@ impl ServerDialer {
             &self.cfg,
             Reach::Grant {
                 peer: self.peer.as_deref(),
-                wait: self.wait,
+                // A client paired before is what this is for, and its grant
+                // has stood since then.
+                wait: None,
             },
             self.routing,
             self.peers.as_ref(),
@@ -151,7 +149,7 @@ fn needs_a_person(error: &anyhow::Error) -> bool {
             // The one call a connect makes that is not wrapped: the listing.
             settled(Outcome::of_proxy(e, &reading::LISTENER_LIST))
         } else {
-            false
+            e.is::<NameTheServer>()
         }
     })
 }

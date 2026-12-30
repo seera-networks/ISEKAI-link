@@ -31,6 +31,7 @@ fn a_refusal_needs_a_person_and_a_failure_does_not() {
         no_token(RefreshError::SignInRequired("revoked".to_owned()).into()),
         no_token(anyhow::anyhow!("the Auth0 session has ended")),
         PinRefused::NameThePeer { pinned: Vec::new() }.into(),
+        NameTheServer(vec!["ep:a".to_owned(), "ep:b".to_owned()]).into(),
     ] {
         assert!(needs_a_person(&error), "{error:#}");
     }

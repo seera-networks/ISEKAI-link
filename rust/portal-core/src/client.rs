@@ -111,8 +111,8 @@ where
             let (tcp, peer) = match accepted {
                 Ok(pair) => pair,
                 Err(e) => {
-                    tracing::warn!("stopped accepting on the forwarded port: {e}");
-                    return;
+                    carry_on_after(e, bound).await;
+                    continue;
                 }
             };
             let carrying = carry(tcp, service.clone());
@@ -134,6 +134,28 @@ where
         }
     });
     Ok(bound)
+}
+
+/// Deal with an error from a forwarded port's `accept` or `recv_from`, which
+/// are not the port failing, so that the caller can go on.
+///
+/// Some are news about one application: it hung up before it was accepted, or,
+/// on Windows, had closed its UDP socket by the time a reply reached it. The
+/// rest are this process being short of something, file descriptors above all,
+/// and are given a moment to pass. **Ending the forward instead would leave the
+/// port dead for as long as the client runs**, which with `--on-demand` is
+/// until somebody stops it.
+pub(crate) async fn carry_on_after(error: std::io::Error, port: SocketAddr) {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
+    if matches!(
+        error.kind(),
+        ConnectionAborted | ConnectionRefused | ConnectionReset | Interrupted
+    ) {
+        tracing::debug!(%port, "an application went away: {error}");
+        return;
+    }
+    tracing::warn!(%port, "the forwarded port failed, trying again in a second: {error}");
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 }
 
 async fn forward_one(conn: Connection, mut tcp: TcpStream, service: &str) -> anyhow::Result<()> {

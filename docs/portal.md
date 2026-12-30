@@ -661,7 +661,10 @@ It changes when you find out that something is wrong:
   server that is not running, or that you never paired with, is found out by
   the first use. Leave `--on-demand` out of a script that has to know.
 - The application is let in at once and then waits while the connection is made,
-  usually a second or two. If it cannot be made, its connection is closed.
+  usually a second or two. If it cannot be made, its connection is closed. One
+  that gives up while waiting may still have what it sent delivered once the
+  connection is up, so a request that must not run twice should not be retried
+  on a short timeout.
 - After a failure the client waits 1, 2, 4, 8 and then 15 seconds before trying
   again, and closes what arrives in between at once. A failure that needs you
   (a sign-in that has ended, a server to pair with again) is tried again after a
@@ -669,7 +672,8 @@ It changes when you find out that something is wrong:
   read the old sign-in when it started.
 
 It needs a standing grant, so not `--capability`, which is good for one
-connection.
+connection. Nor does it go with `--enroll` or `--agent`: those Endpoints last
+for one task, and an enrolled one is retired when it goes quiet.
 
 ### Which server answers is checked
 

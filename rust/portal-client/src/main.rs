@@ -254,7 +254,7 @@ struct Args {
     /// something first uses one, and disconnect when nothing has for a while
     /// (--idle-timeout). A server that cannot be reached is then found out by
     /// the first use rather than at start. Needs --map and a standing grant,
-    /// so not with --capability
+    /// so not with --capability, nor with --enroll or --agent
     #[argh(switch)]
     on_demand: bool,
     /// with --on-demand, how many seconds the connection is kept with nothing
@@ -1228,14 +1228,13 @@ async fn run(
         false => portal_core::session::Routing::PreferDirect,
     };
     if let Some(idle) = idle {
-        let portal_core::session::Reach::Grant { peer, wait } = reach else {
+        let portal_core::session::Reach::Grant { peer, .. } = reach else {
             unreachable!("`on_demand` refuses --capability and --listener");
         };
         let server = OnDemand::start(
             ServerDialer::new(
                 cfg.clone(),
                 peer.map(str::to_owned),
-                wait,
                 routing,
                 peers.clone(),
                 shutdown.clone(),
@@ -1257,9 +1256,9 @@ async fn run(
             _ = &mut terminate => {}
         }
         drop(cross_checking);
-        // In this order for the reasons given at the end of this function.
+        // Nothing to revoke or give back: `on_demand` refuses the runs that
+        // would have.
         portal_core::shutdown::hard_exit_on_second_signal();
-        revoke_if_pending(task).await;
         shutdown.cancel();
         server.stopped().await;
         return Ok(());
@@ -1423,6 +1422,16 @@ fn on_demand(args: &Args) -> anyhow::Result<Option<std::time::Duration>> {
         args.capability.is_none() && args.listener.is_none(),
         "--on-demand connects again and again, and a --capability is good for one connection \
          within seconds of being issued; pair with the server instead",
+    );
+    // **These Endpoints depend on the connection being up.** An enrolled one
+    // is retired once its token goes unrenewed for long enough, and only a
+    // connection renews it: a quiet spell would end the run's access for good.
+    // An agent's is revoked on the way out, which has to know whether it was
+    // registered, and here registering waits for the first use.
+    anyhow::ensure!(
+        !args.enroll && !args.agent,
+        "--on-demand is for a client left running under its own key, and an --enroll or --agent \
+         run's Endpoint lasts for one task; leave --on-demand out",
     );
     let idle = args.idle_timeout.map(std::time::Duration::from_secs);
     anyhow::ensure!(
@@ -2879,6 +2888,8 @@ mod tests {
             &["--on-demand", "--idle-timeout", "0", "--map", "5432:db"],
             &["--on-demand", "--map", "5432:db", "--listener", "pl_x"],
             &["--on-demand", "--map", "5432:db", "--capability", "c"],
+            &["--on-demand", "--map", "5432:db", "--enroll"],
+            &["--on-demand", "--map", "5432:db", "--agent"],
         ] {
             assert!(ask(refused).is_err(), "{refused:?}");
         }

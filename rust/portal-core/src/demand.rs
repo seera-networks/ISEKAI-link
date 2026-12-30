@@ -373,9 +373,7 @@ impl<D: Dial> Keeper<D> {
                     Some(reply) = self.asked.recv() => hand_out(reply),
                     // Never an error: `count` is right here.
                     _ = held.changed() => unused_since = Instant::now(),
-                    _ = tokio::time::sleep_until(unused_since + self.idle), if unused => {
-                        break Ending::Unused;
-                    }
+                    _ = unused_for(unused_since, self.idle), if unused => break Ending::Unused,
                 }
             }
         };
@@ -422,6 +420,15 @@ impl<D: Dial> Keeper<D> {
                 },
             }
         }
+    }
+}
+
+/// Wait until `idle` has passed since `since`: never, if that is further off
+/// than a clock can say.
+async fn unused_for(since: Instant, idle: Duration) {
+    match since.checked_add(idle) {
+        Some(until) => tokio::time::sleep_until(until).await,
+        None => std::future::pending().await,
     }
 }
 

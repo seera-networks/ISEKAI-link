@@ -167,6 +167,18 @@ async fn using_it_again_starts_the_wait_over() {
     assert_eq!((world.dials(), world.closed()), (1, 0));
 }
 
+/// "Never" is said with a number too large for a clock.
+#[tokio::test(start_paused = true)]
+async fn an_idle_time_past_the_end_of_the_clock_is_never() {
+    let world = World::default();
+    let shutdown = CancellationToken::new();
+    let demand = OnDemand::start(Dialer(world.clone()), Duration::MAX, shutdown.clone());
+    drop(demand.lease().await.unwrap());
+    after(IDLE_FOR * 100).await;
+    assert_eq!(*demand.lease().await.unwrap(), 1);
+    assert_eq!(world.closed(), 0);
+}
+
 /// An application that gave up before the connection was made is not using it.
 #[tokio::test(start_paused = true)]
 async fn whoever_stopped_waiting_does_not_hold_it() {

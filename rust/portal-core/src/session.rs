@@ -905,17 +905,32 @@ fn choose_listener<'a>(
             peer.unwrap_or_default(),
             several.len(),
         ),
-        several => anyhow::bail!(
-            "paired with {} portal servers; name one with --peer: {}",
-            several.len(),
-            several
-                .iter()
-                .map(|l| l.owner_endpoint.as_str())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
+        several => Err(NameTheServer(
+            several.iter().map(|l| l.owner_endpoint.clone()).collect(),
+        )
+        .into()),
     }
 }
+
+/// More than one server could be meant, and none was named.
+///
+/// A type of its own because trying again does not settle it, which
+/// [`crate::demand`] has to know.
+#[derive(Debug)]
+pub(crate) struct NameTheServer(pub(crate) Vec<String>);
+
+impl std::fmt::Display for NameTheServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "paired with {} portal servers; name one with --peer: {}",
+            self.0.len(),
+            self.0.join(", "),
+        )
+    }
+}
+
+impl std::error::Error for NameTheServer {}
 
 /// Connect with a hand-carried capability, which names its own listener.
 async fn connect_on_a_capability(
