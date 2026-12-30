@@ -201,7 +201,9 @@ class ShareService : Service() {
                 Log.w(TAG, "the saved share list could not be read; starting over: $it")
                 emptyList()
             }
-            return saved.ifEmpty { listOf(ShareEntry(DEFAULT_SHARE_SERVICE, DEFAULT_SHARE_PORT)) }
+            // Nothing saved yet: one empty row, not ticked, so a first run does not
+            // offer a service the person never chose.
+            return saved.ifEmpty { listOf(ShareEntry("", DEFAULT_SHARE_PORT, on = false)) }
         }
 
         fun saveEntries(context: Context, entries: List<ShareEntry>) {
