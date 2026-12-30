@@ -14,6 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::demand::server::Server;
 use crate::demand::OnDemand;
 use crate::frame::{read_status, write_open, Open, Status};
+use crate::stream::Bounded;
 
 /// How long to wait for the peer's answer to an open request.
 ///
@@ -195,6 +196,8 @@ async fn forward_one(conn: Connection, mut tcp: TcpStream, service: &str) -> any
         }
     }
 
+    // Bounded, or an upload is as much memory as it is long.
+    let mut stream = Bounded::new(stream);
     let (from_local, to_local) = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
     tracing::debug!(
         service,

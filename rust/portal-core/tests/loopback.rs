@@ -1905,6 +1905,84 @@ async fn an_application_that_left_before_the_reply_does_not_end_the_port() {
     drain(halves).await;
 }
 
+/// How much a writer gets rid of toward somebody who does not read, over
+/// `forward` and both of its ends: what it takes for "no more" to be true.
+async fn written_until_stuck(stream: &mut TcpStream) -> usize {
+    let chunk = [7; 64 * 1024];
+    let mut written = 0;
+    // A forward that never says "wait" has no end to this.
+    while written < 256 << 20 {
+        match tokio::time::timeout(Duration::from_secs(2), stream.write(&chunk)).await {
+            Ok(n) => written += n.expect("write"),
+            Err(_) => break,
+        }
+    }
+    written
+}
+
+/// **Neither end keeps what the other is not taking.** msquic takes whatever it
+/// is given and holds it until it can be sent, so a forward that only waits for
+/// msquic never waits: a large file over a slow path was all in memory, on the
+/// server for a download and on the client for an upload.
+#[tokio::test]
+async fn whoever_does_not_read_stops_whoever_writes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let halves = connected(Catalogue::new().with("db", Protocol::Tcp, target)).await;
+    let local = client::forward(
+        halves.connection().clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        "db".to_owned(),
+        halves.teardown.shutdown.clone(),
+    )
+    .await
+    .expect("forward a local port");
+    let mut client = TcpStream::connect(local).await.expect("connect");
+    let (mut service, _) = listener.accept().await.expect("accept");
+
+    let up = written_until_stuck(&mut client).await;
+    let down = written_until_stuck(&mut service).await;
+    eprintln!("taken without being read: up {up}, down {down}");
+    // The sockets of both ends, QUIC's window, and what a forward may hold.
+    assert!(up < 32 << 20, "an upload nobody reads: {up} bytes");
+    assert!(down < 32 << 20, "a download nobody reads: {down} bytes");
+
+    // And it was only waiting: all of it arrives.
+    let mut left = up;
+    let mut some = vec![0; 1 << 20];
+    while left > 0 {
+        let read = tokio::time::timeout(Duration::from_secs(10), service.read(&mut some));
+        left -= read.await.expect("the rest arrives").expect("read");
+    }
+    drop((client, service));
+    drain(halves).await;
+}
+
+/// A service that has stopped reading does not keep a client that has gone.
+///
+/// The copy is waiting for the service then, and reads nothing it could hear
+/// the end of the connection from: every one of these stayed for as long as the
+/// server ran, with the connection it was on.
+#[tokio::test]
+async fn a_service_that_does_not_read_does_not_hold_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let halves = connected(Catalogue::new().with("db", Protocol::Tcp, target)).await;
+    let local = client::forward(
+        halves.connection().clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        "db".to_owned(),
+        halves.teardown.shutdown.clone(),
+    )
+    .await
+    .expect("forward a local port");
+    let mut client = TcpStream::connect(local).await.expect("connect");
+    let (_service, _) = listener.accept().await.expect("accept");
+    written_until_stuck(&mut client).await;
+    // Which says so if a handle is left.
+    drain(halves).await;
+}
+
 /// Release everything, then wait for msquic's handles to close.
 ///
 /// **Takes `Halves` by value**, because waiting while still holding the

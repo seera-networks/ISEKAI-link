@@ -263,7 +263,7 @@ async fn forward_one(
     // usually the response, so honouring `no-retrans` only for the opener's own
     // sends would have done half of what was asked for.
     let (session, no_retrans) = match open {
-        Open::Tcp { .. } => return forward_tcp(stream, &service, target).await,
+        Open::Tcp { .. } => return forward_tcp(stream, &service, target, shutdown).await,
         Open::Udp {
             session, oversize, ..
         } => {
@@ -287,11 +287,17 @@ async fn forward_one(
     .await
 }
 
+/// How long a target has to take what a client that has gone sent last.
+///
+/// Under the five seconds a connection's handles are waited for when it closes.
+const LAST_BYTES: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// One forwarded TCP connection, from the status byte to the last byte copied.
 async fn forward_tcp(
     mut stream: msquic_async::Stream,
     service: &str,
     target: SocketAddr,
+    shutdown: CancellationToken,
 ) -> anyhow::Result<()> {
     let target_stream = match tokio::time::timeout(CONNECT_DEADLINE, TcpStream::connect(target))
         .await
@@ -314,9 +320,21 @@ async fn forward_tcp(
     let mut target_stream = target_stream;
     // The whole forwarder. A QUIC stream is already ordered, reliable,
     // flow-controlled bytes with an independent finish each way, which is what
-    // a TCP connection is — so this is a copy rather than a protocol.
-    let (from_client, to_client) =
-        tokio::io::copy_bidirectional(&mut stream, &mut target_stream).await?;
+    // a TCP connection is — so this is a copy rather than a protocol. Bounded,
+    // or a download is as much memory as it is long.
+    let mut stream = crate::stream::Bounded::new(stream);
+    let copying = tokio::io::copy_bidirectional(&mut stream, &mut target_stream);
+    // **The copy cannot be left to notice that the client has gone.** While the
+    // target does not read, nothing reads the stream either, and that is where
+    // it would be heard: the forward would stay, and the connection with it.
+    let gone = async {
+        shutdown.cancelled().await;
+        tokio::time::sleep(LAST_BYTES).await;
+    };
+    let (from_client, to_client) = tokio::select! {
+        copied = copying => copied?,
+        _ = gone => anyhow::bail!("the client has gone, and `{service}` is not reading"),
+    };
     tracing::debug!(
         service,
         %target,
