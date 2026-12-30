@@ -39,6 +39,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
@@ -1931,9 +1932,10 @@ private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
 
 /**
  * A row being edited: the port as typed, so a half-typed one can be shown as an error.
- * [savedPort] is the last valid one, kept while the field is half-typed so the row is
- * not lost if Android ends the app then. [id] keeps a row's fields with it when
- * another row is removed.
+ * [savedPort] is the port the row had when its field was last left, kept while the
+ * field is half-typed so the row is not lost if Android ends the app then. It is not
+ * updated on each key: deleting 13305 passes through 1330, a valid port. [id] keeps
+ * a row's fields with it when another row is removed.
  */
 private data class ShareRow(
     val service: String,
@@ -1944,9 +1946,11 @@ private data class ShareRow(
 ) {
     val port: Int? get() = portText.toIntOrNull()?.takeIf { it in 1024..65535 }
 
-    /** The port as typed, remembering it when it is valid. */
-    fun withPortText(text: String): ShareRow =
-        copy(portText = text).let { r -> r.port?.let { r.copy(savedPort = it) } ?: r }
+    /** The port as typed. */
+    fun withPortText(text: String): ShareRow = copy(portText = text)
+
+    /** On leaving the field: a valid port becomes the one kept. */
+    fun committed(): ShareRow = port?.let { copy(savedPort = it) } ?: this
 }
 
 private val nextShareRowId = java.util.concurrent.atomic.AtomicLong()
@@ -2082,7 +2086,14 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
                         save(rows.toMutableList().also { it[i] = row.withPortText(v.filter(Char::isDigit).take(5)) })
                     },
                     label = { Text("Port") },
-                    modifier = Modifier.width(96.dp),
+                    modifier = Modifier.width(96.dp).onFocusChanged { f ->
+                        if (!f.isFocused) {
+                            val cur = rows.getOrNull(i)
+                            if (cur != null && cur.id == row.id && cur.committed() != cur) {
+                                save(rows.toMutableList().also { it[i] = cur.committed() })
+                            }
+                        }
+                    },
                     singleLine = true,
                     enabled = !on,
                     isError = row.on && (row.port ?: -1).let { it == -1 || it in duplicatePorts },
