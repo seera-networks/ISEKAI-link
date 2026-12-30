@@ -1958,6 +1958,31 @@ async fn whoever_does_not_read_stops_whoever_writes() {
     drain(halves).await;
 }
 
+/// A service that has stopped reading does not keep a client that has gone.
+///
+/// The copy is waiting for the service then, and reads nothing it could hear
+/// the end of the connection from: every one of these stayed for as long as the
+/// server ran, with the connection it was on.
+#[tokio::test]
+async fn a_service_that_does_not_read_does_not_hold_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let halves = connected(Catalogue::new().with("db", Protocol::Tcp, target)).await;
+    let local = client::forward(
+        halves.connection().clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        "db".to_owned(),
+        halves.teardown.shutdown.clone(),
+    )
+    .await
+    .expect("forward a local port");
+    let mut client = TcpStream::connect(local).await.expect("connect");
+    let (_service, _) = listener.accept().await.expect("accept");
+    written_until_stuck(&mut client).await;
+    // Which says so if a handle is left.
+    drain(halves).await;
+}
+
 /// Release everything, then wait for msquic's handles to close.
 ///
 /// **Takes `Halves` by value**, because waiting while still holding the
