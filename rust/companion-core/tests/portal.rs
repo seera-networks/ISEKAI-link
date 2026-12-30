@@ -25,6 +25,10 @@ use tokio_util::sync::CancellationToken;
 /// Makes a portal server, and a connection to it, every time.
 struct Dialer {
     catalogue: Catalogue,
+    /// The server leaves the first stream of a connection without an answer,
+    /// as one from before oversize datagrams does with an open that asks
+    /// whether it takes them.
+    old: bool,
     clean_closes: Arc<AtomicUsize>,
     lose: CancellationToken,
 }
@@ -45,12 +49,15 @@ impl demand::Dial for Dialer {
         let (_, listener, bound) =
             transport::bind(Some(reg.clone()), "127.0.0.1:0".parse().unwrap(), None).unwrap();
         let closing = CancellationToken::new();
-        let (catalogue, serving) = (self.catalogue.clone(), closing.clone());
+        let (catalogue, serving, old) = (self.catalogue.clone(), closing.clone(), self.old);
         tokio::spawn(async move {
             let conn = tokio::select! {
                 _ = serving.cancelled() => return,
                 conn = listener.accept() => conn.unwrap(),
             };
+            if old {
+                drop(conn.accept_inbound_stream().await.unwrap());
+            }
             let _ = server::serve(conn, catalogue, serving).await;
         });
         let session = transport::connect(
@@ -162,6 +169,7 @@ async fn a_packet_connects_and_reaches_the_services_of_a_portal_server() {
                 .with("down", Protocol::Tcp, nobody().await)
                 .with("deaf", Protocol::Tcp, deaf_service.local_addr().unwrap())
                 .with("dns", Protocol::Udp, shout().await),
+            old: false,
             clean_closes: clean_closes.clone(),
             lose: lose.clone(),
         },
@@ -231,6 +239,31 @@ async fn a_packet_connects_and_reaches_the_services_of_a_portal_server() {
     })
     .await;
     assert!(!running.is_finished());
+    stop.cancel();
+    server.stopped().await;
+}
+
+/// The application is not told that nobody is there by a server that only does
+/// not know the question.
+#[tokio::test]
+async fn an_older_server_answers_the_first_datagram_too() {
+    let hosts = "[host.home]\nserver = \"ep:home\"\nports = { \"udp/53\" = \"dns\" }";
+    let hosts = Hosts::parse(hosts, NET, &Assigned::new()).unwrap();
+    let stop = CancellationToken::new();
+    let server = OnDemand::start(
+        Dialer {
+            catalogue: Catalogue::new().with("dns", Protocol::Udp, shout().await),
+            old: true,
+            clean_closes: Arc::default(),
+            lose: CancellationToken::new(),
+        },
+        demand::IDLE,
+        stop.clone(),
+    );
+    let portals = Portals::new([(Arc::from("ep:home"), server.clone())], small().tcp_buffer);
+    let (mut app, _shutdown, _) = tunnel(portals, hosts, small());
+    app.udp(5000, (HOST, 53), b"query");
+    assert_eq!(common::read_udp(&app.packet().await).2, b"QUERY");
     stop.cancel();
     server.stopped().await;
 }

@@ -143,7 +143,7 @@ impl Connect for Services {
                     let mut some = [0; 1000];
                     while let Ok(n @ 1..) = theirs.read(&mut some).await {
                         services.swallowed.fetch_add(n, SeqCst);
-                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        tokio::time::sleep(Duration::from_millis(400)).await;
                     }
                 }
                 _ => {
