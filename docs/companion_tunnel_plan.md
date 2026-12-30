@@ -228,8 +228,17 @@ TCP は端末の中で終端するので、**TUN の MTU は QUIC の経路の M
 2 パケットずつ送り返し、そのたびに Windows を起こすためである。`companion-core` では、ACK を
 0.3 ms ほどためてから送る。これで 1500 のままでも約 5 倍になった。
 
-**ACK をためる処理は、まだ入れていない。** 効果はメモリ上の試験では測れないので、実際の TUN が
-できてから（P3、P6）測って入れる。
+**ACK をためる処理は、まだ入れていない。Linux では要らなかった（2026-12-30）。** 1 台の中で、
+実際の TUN と QUIC を通して測った結果である（リリースビルド、3 回ずつ、2 秒）。
+
+| MTU | 上り（アプリ→サービス） | 下り（サービス→アプリ） |
+| --- | --- | --- |
+| 1500 | 4.2〜4.3 Gbit/s | 2.7〜3.0 Gbit/s |
+| 9000 | 3.1〜5.6 Gbit/s | 2.8〜4.5 Gbit/s |
+| 65535 | 4.0〜5.0 Gbit/s | 3.4〜4.3 Gbit/s |
+
+1500 でも実際の回線より十分に速いので、**Linux は 1500 のままにする**。Windows は P6 で測って
+決める。
 
 ### 3.5 ICMP
 
@@ -380,10 +389,28 @@ Wintun を選ぶ理由は、アダプタの作成がアプリから行えて別�
 
 ### 6.2 Linux
 
-- `/dev/net/tun` を使う。ヘルパーは systemd サービス（`CAP_NET_ADMIN` のみ）で、作った TUN の
-  ファイル記述子を Unix ソケットで本体に渡す。以後、パケットはヘルパーを通らない。
-- 本体は systemd のユーザーサービスにする。`docs/portal.md` の systemd の節と同じ流儀である。
-- 性能が必要になれば、smoltcp 0.14 と `tun-rs` の両方にある TSO/GSO を使う。
+**実装した（P3）。** 使い方は
+[`docs/companion.md`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md)
+にある。
+
+- `/dev/net/tun` を使う。ヘルパー（`companion-helper`）は、作った TUN のファイル記述子を Unix
+  ソケットで本体に渡す。以後、パケットはヘルパーを通らない。
+- **ヘルパーは常駐しない。** systemd のソケットが接続ごとに 1 つ起動し、1 つの要求に答えて終わる。
+  root で動くが、権限は `CAP_NET_ADMIN` だけに絞る。root なのは、systemd-resolved がリンクの
+  設定を root 以外から受け付けないためである。
+- **片付けは要らない。** アドレス、経路、名前の設定はすべてインターフェースに付いていて、本体が
+  どう終わっても、カーネルが TUN と一緒に消す。
+- **使える利用者と、`isekai.internal` 以外の名前は、管理者が `/etc/isekai-companion.toml` に書く。**
+  名前の設定は端末の全利用者に効くためで、Windows（§6.1）と同じ考え方である。
+- **トンネルは端末に 1 つだけ**（`isekai0`）。2 つあると、同じ名前に両方が答えてしまう。
+- 名前の設定は `resolvectl` で行う。systemd-resolved がない、または使われていない端末では、
+  `/etc/hosts` に書く行を表示する。
+- 本体（`isekai-companion`）は systemd のユーザーサービスにできる。鍵、サインイン、ペアリングは
+  `portal-client` のものを使い、自分では鍵を作らない。
+- TSO/GSO は使っていない。§3.4 のとおり、いまは要らない。
+
+**まだリリースには含めていない。** プライバシーポリシーの改定（§8）を先に済ませる。それまでは
+ソースからビルドして使う。
 
 ### 6.3 macOS
 
@@ -471,8 +498,8 @@ Wintun を選ぶ理由は、アダプタの作成がアプリから行えて別�
 rust/
   portal-core/              demand（オンデマンド接続）を追加。TCP と UDP の口を一般化
   companion-core/           【新】振り分け、TCP、UDP、DNS、ICMP、アドレス表、PacketIo
-  companion/                【新】デスクトップの本体。まず CLI、次に GUI（eframe）
-  companion-helper/         【新】特権ヘルパー（Windows / Linux / macOS）
+  companion/                【新】デスクトップの本体。まず CLI、次に GUI（eframe）。いまは Linux のみ
+  companion-helper/         【新】特権ヘルパー（Windows / Linux / macOS）。いまは Linux のみ
   portal-client-ffi/        トンネル用の口を追加（Android と iOS）
 android/companion/          VpnService を追加
 ios/IsekaiCompanion/        【新】アプリと Packet Tunnel 拡張
@@ -510,7 +537,7 @@ ios/IsekaiCompanion/        【新】アプリと Packet Tunnel 拡張
 | **S0** | **App Store の手配**。§6.6 の開発者登録とログイン方法を確かめ、足りなければ動く。P0 と並行 | 登録が組織であること、ログイン方法の対応方針が決まっていること |
 | **P1** | `portal-core` にオンデマンド接続を作り、**localhost のまま** `portal-client` と Android 版に入れる。§4.4 を直す（**完了**）。`portal-client` は `--on-demand` で**対応済み**。Android 版は PR #563 の後に行う | 起動時に接続せず、最初の要求で接続し、使わなければ切れる。200 回の繰り返しで漏れない |
 | **P2** | `companion-core`。TUN なしで、メモリ上のパケットだけで試験できるようにする（**完了**） | §10 の自動テストが通る |
-| **P3** | **Linux** 版（ヘルパー、CLI、systemd-resolved） | CI の中で、実際の TUN 越しに HTTP と DNS が通る |
+| **P3** | **Linux** 版（ヘルパー、CLI、systemd-resolved）。**実装済み**。残りは §10 の実機の確認と、プライバシーポリシーの改定、リリースへの追加 | CI の中で、実際の TUN 越しに HTTP と DNS が通る |
 | **P4** | **Android** 版。localhost 方式と切り替えられるようにする | 実機で Lemonade Mobile が動く。他の通信に影響しない |
 | **P5** | **iOS** 版。TestFlight で配る | 実機で、アプリを閉じて 24 時間後にも使える。メモリが上限内 |
 | **S1** | **App Store に提出**。§6.6 の残りを揃える | 公開される |
@@ -542,6 +569,12 @@ ios/IsekaiCompanion/        【新】アプリと Packet Tunnel 拡張
 - 接続管理：同時の要求で接続は 1 本、アイドル切断、待機、要対応。時刻は仮想時計で進める。
 - 送信元が不正なパケットを捨てること。パケット解釈の fuzz（いまは、正しいパケットを乱数で壊した
   20 万個を毎回流している。カバレッジを見ながら探す本格的な fuzz ではない）。
+
+**自動（P3 から CI で、Linux のみ）**
+
+- 実際のヘルパーを systemd のユニットごと入れ、TUN と systemd-resolved を使って、名前の解決、
+  HTTP、UDP、接続拒否、終了後に何も残らないことを確かめる。サーバは同じプロセスの中の QUIC
+  サーバで、本番にはつながらない。
 
 **実機（各 OS の完了条件）**
 

@@ -10,7 +10,8 @@
 //!                          ▼ Connect (a portal server, or a test)
 //! ```
 //!
-//! Nothing here opens a tunnel or a socket. [`PacketIo`] is where packets come
+//! Nothing here opens a tunnel or a socket; [`fd`] reads and writes one that
+//! somebody else has opened. [`PacketIo`] is where packets come
 //! from, [`Connect`] is what is behind an address, and [`Hosts`] says which
 //! address is what.
 //!
@@ -20,6 +21,8 @@
 
 mod dns;
 mod engine;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub mod fd;
 mod fragments;
 mod hosts;
 mod packet;
@@ -36,7 +39,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::sync::CancellationToken;
 
 pub use engine::{run, Settings};
-pub use hosts::{Assigned, Hosts, Target};
+pub use hosts::{Assigned, Hosts, Target, DOMAIN};
 pub use packet::Packets;
 
 /// Where packets come from and go to: a TUN device, or whatever stands for one.

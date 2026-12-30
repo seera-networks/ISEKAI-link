@@ -10,7 +10,7 @@ use portal_core::server::Protocol;
 use serde::Deserialize;
 
 /// What a name without a dot in it is put under.
-const DOMAIN: &str = "isekai.internal";
+pub const DOMAIN: &str = "isekai.internal";
 
 /// The last parts of the addresses that are not a host's: the tunnel's own, the
 /// name server's, and smoltcp's, which nothing is ever sent to.
@@ -61,6 +61,9 @@ pub struct Hosts {
 struct File {
     #[serde(default)]
     host: BTreeMap<String, Entry>,
+    /// For [`portal_core::network::section_of`], and so not a mistake here.
+    #[serde(default, rename = "network")]
+    _network: serde::de::IgnoredAny,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +85,8 @@ impl Hosts {
     /// server = "ep:…"
     /// ports  = { "tcp/443" = "wiki" }
     /// ```
+    ///
+    /// A `[network]` section may be there too, and is for others to read.
     ///
     /// `net` is any address of the /24 to use. A host in `assigned` keeps its
     /// address, and a new one gets one that was never given to another: see
@@ -157,6 +162,11 @@ impl Hosts {
         &self.by_name
     }
 
+    /// The /24, by its first address.
+    pub fn network(&self) -> Ipv4Addr {
+        self.net
+    }
+
     /// The address the tunnel itself has, and so the source of every packet
     /// that is an application's.
     pub fn tunnel(&self) -> Ipv4Addr {
@@ -195,6 +205,18 @@ impl Hosts {
             .map(|(name, &last)| (name.as_str(), self.address(last)))
     }
 
+    /// The services at `address`, in the order of their ports.
+    pub fn services(&self, address: Ipv4Addr) -> Vec<(Protocol, u16, &Target)> {
+        let ports = self.host(address).map(|host| &host.ports);
+        let mut services: Vec<_> = ports
+            .into_iter()
+            .flatten()
+            .map(|(&(protocol, port), target)| (protocol, port, target))
+            .collect();
+        services.sort_by_key(|&(protocol, port, _)| (protocol == Protocol::Udp, port));
+        services
+    }
+
     /// What a name is, which is in lower case.
     pub(crate) fn look_up(&self, name: &str) -> Name {
         let mut found = Name::Unknown;
@@ -221,6 +243,13 @@ impl Hosts {
         port: u16,
     ) -> Option<&Target> {
         self.host(address)?.ports.get(&(protocol, port))
+    }
+
+    /// The names of the hosts whose services `server` has.
+    pub fn of_server<'a>(&'a self, server: &'a str) -> impl Iterator<Item = &'a str> {
+        self.names()
+            .filter(move |&(_, address)| self.server(address).is_some_and(|it| **it == *server))
+            .map(|(name, _)| name)
     }
 
     /// Every server a host names, once.
@@ -422,6 +451,29 @@ mod tests {
             full.address_of("h242.isekai.internal"),
         );
         assert!(parse(&many(0, 244)).is_err());
+    }
+
+    #[test]
+    fn what_a_host_has_can_be_listed() {
+        let hosts = parse(TWO).unwrap();
+        let list = |address| {
+            let services = hosts.services(address).into_iter();
+            services
+                .map(|(protocol, port, target)| format!("{protocol}/{port} {}", target.service))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(list(at(10)), ["tcp/13305 lemonade", "udp/53 dns"]);
+        assert_eq!(list(at(12)), [""; 0]);
+        assert_eq!(
+            hosts.of_server("ep:corp").collect::<Vec<_>>(),
+            ["wiki.corp.example"]
+        );
+    }
+
+    #[test]
+    fn the_network_section_is_somebody_elses() {
+        assert!(parse(&format!("{TWO}\n[network]\nexclude_local = []")).is_ok());
+        assert!(parse(&format!("{TWO}\n[netowrk]\nexclude_local = []")).is_err());
     }
 
     #[test]
