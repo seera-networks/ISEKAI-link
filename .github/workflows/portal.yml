@@ -52,6 +52,7 @@ on:
       - 'rust/portal-core/**'
       - 'rust/portal-server/**'
       - 'rust/portal-client/**'
+      - 'rust/companion-core/**'
       # What the forwarding now rides on. `transport` dials with
       # `isekai_p2p::peer` and binds with `isekai-link-utils`, and nothing else
       # in CI compiles `portal-core` -- migration-spike.yml tests `camera-core`
@@ -121,6 +122,7 @@ on:
       - 'rust/portal-core/**'
       - 'rust/portal-server/**'
       - 'rust/portal-client/**'
+      - 'rust/companion-core/**'
       # What the forwarding now rides on. `transport` dials with
       # `isekai_p2p::peer` and binds with `isekai-link-utils`, and nothing else
       # in CI compiles `portal-core` -- migration-spike.yml tests `camera-core`
@@ -221,6 +223,10 @@ jobs:
       # tests found — so the timeout above is the backstop, not the plan.
       - name: Test
         run: cargo test -p portal-core -- --nocapture
+      # The Companion tunnel's packets (docs/companion_tunnel_plan.md §10), with
+      # memory for a tunnel; one test connects to a portal server over QUIC.
+      - name: Test the Companion tunnel
+        run: cargo test -p companion-core
       # `portal-server --metrics-addr`'s HTTP, against a real socket on each
       # runner: the one piece of the usage counters that touches the network.
       - name: Test the metrics endpoint
@@ -473,7 +479,7 @@ jobs:
       # exists on one platform breaks at compile time, and that is the part
       # worth catching here. Running them is #155.
       - name: Check
-        run: cargo check -p portal-core -p portal-server -p portal-client --all-targets
+        run: cargo check -p portal-core -p portal-server -p portal-client -p companion-core --all-targets
 
   # ------------------------------------------------------------------ Release
   #

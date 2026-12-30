@@ -47,6 +47,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1378,6 +1379,58 @@ async fn open_on_demand(
     .await;
 }
 
+/// One UDP session, for something other than a local port: what is pushed to
+/// `outbound` goes to `service`, and what comes back is handed to `reply`.
+///
+/// Runs until the session goes quiet for [`IDLE`], either end finishes it,
+/// `outbound` is closed or the connection is. An error is a session that never
+/// opened. **`outbound` is closed when this returns**, so that a later push
+/// says there is nobody to take it.
+pub async fn carry<Replying>(
+    server: &Server,
+    service: &str,
+    outbound: &Queue,
+    reply: impl Fn(Bytes) -> Replying,
+) -> anyhow::Result<()>
+where
+    Replying: Future<Output = std::io::Result<()>>,
+{
+    let sessions = &server.sessions;
+    let Some((id, inbound)) = sessions.open() else {
+        let lost = outbound.abandon() as u64;
+        sessions
+            .drops
+            .sessions_full
+            .fetch_add(lost, Ordering::Relaxed);
+        anyhow::bail!("the connection has its {MAX_SESSIONS} UDP sessions already");
+    };
+    // Whichever way this is left, a drop included: an id that stays in the
+    // table is one session fewer for as long as the connection lasts.
+    struct End<'a>(&'a Sessions, u32, &'a Queue);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.end(self.1);
+            let unsent = self.2.abandon() as u64;
+            self.0
+                .drops
+                .unknown_session
+                .fetch_add(unsent, Ordering::Relaxed);
+        }
+    }
+    let _end = End(sessions, id, outbound);
+    run_session(
+        sessions,
+        id,
+        service,
+        false,
+        reply,
+        &inbound,
+        outbound,
+        &server.closing,
+    )
+    .await
+}
+
 /// Which local source address has which session's outbound queue.
 type Sources = Arc<Mutex<HashMap<SocketAddr, Arc<Queue>>>>;
 
@@ -1395,8 +1448,12 @@ async fn session(
     sources: Sources,
     shutdown: CancellationToken,
 ) {
+    let reply = |payload: Bytes| {
+        let socket = Arc::clone(&socket);
+        async move { socket.send_to(&payload, from).await.map(|_| ()) }
+    };
     if let Err(e) = run_session(
-        &sessions, id, &service, no_retrans, from, &socket, &inbound, &outbound, &shutdown,
+        &sessions, id, &service, no_retrans, reply, &inbound, &outbound, &shutdown,
     )
     .await
     {
@@ -1559,19 +1616,23 @@ async fn open_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_session(
+async fn run_session<Replying>(
     sessions: &Arc<Sessions>,
     id: u32,
     service: &str,
     no_retrans: bool,
-    from: SocketAddr,
-    socket: &UdpSocket,
+    // `send_to` and not `send`, for a socket: it is shared with every other
+    // source.
+    reply: impl Fn(Bytes) -> Replying,
     inbound: &Queue,
     outbound: &Queue,
     shutdown: &CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    Replying: Future<Output = std::io::Result<()>>,
+{
     let mut stream = open_session(sessions, id, service, no_retrans).await?;
-    tracing::debug!(%from, service, id, "a UDP session opened");
+    tracing::debug!(service, id, "a UDP session opened");
 
     let mut unexpected = [0_u8; 1];
     let ended = loop {
@@ -1582,10 +1643,9 @@ async fn run_session(
                 Some(payload) => { sessions.send(id, &payload, no_retrans); }
                 None => break "the forwarded port closed".to_owned(),
             },
-            // From the peer, back to the application. `send_to` and not `send`:
-            // the socket is shared with every other source.
+            // From the peer, back to the application.
             payload = inbound.pop() => match payload {
-                Some(payload) => if let Err(e) = socket.send_to(&payload, from).await {
+                Some(payload) => if let Err(e) = reply(payload).await {
                     break format!("the local application stopped accepting: {e}");
                 },
                 None => break "the connection ended".to_owned(),
@@ -1599,7 +1659,7 @@ async fn run_session(
         }
     };
 
-    tracing::debug!(%from, service, id, "a UDP session closed: {ended}");
+    tracing::debug!(service, id, "a UDP session closed: {ended}");
     let _ = stream.shutdown().await;
     Ok(())
 }

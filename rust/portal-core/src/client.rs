@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::net::SocketAddr;
 
-use msquic_async::{Connection, StreamType};
+use msquic_async::{Connection, Stream, StreamType};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
 
@@ -159,6 +159,26 @@ pub(crate) async fn carry_on_after(error: std::io::Error, port: SocketAddr) {
 }
 
 async fn forward_one(conn: Connection, mut tcp: TcpStream, service: &str) -> anyhow::Result<()> {
+    // Dropping `tcp` on a failure is the point: the local application sees the
+    // connection close rather than an empty one that stays open, which is what
+    // it would get if this were reported only in a log.
+    let mut stream = open(&conn, service).await?;
+
+    let (from_local, to_local) = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
+    tracing::debug!(
+        service,
+        from_local,
+        to_local,
+        "a forwarded connection finished"
+    );
+    Ok(())
+}
+
+/// Open a stream to `service`, and wait for the peer to say it is there.
+///
+/// What comes back carries the application's bytes and nothing else: finishing
+/// it is the application's FIN, and dropping it unfinished its RST.
+pub async fn open(conn: &Connection, service: &str) -> anyhow::Result<Stream> {
     let mut stream = conn
         .open_outbound_stream(StreamType::Bidirectional, false)
         .await?;
@@ -181,9 +201,6 @@ async fn forward_one(conn: Connection, mut tcp: TcpStream, service: &str) -> any
         .map_err(|_| anyhow::anyhow!("`{service}` did not answer the open request in time"))??;
     match status {
         Status::Ready => {}
-        // Dropping `tcp` here is the point: the local application sees the
-        // connection close rather than an empty one that stays open, which is
-        // what it would get if this were reported only in a log.
         Status::Refused => anyhow::bail!("the peer does not offer `{service}`"),
         Status::Unreachable => anyhow::bail!("the peer could not reach `{service}`"),
         // Nothing on a TCP open carries an option, so reaching this means the
@@ -194,13 +211,5 @@ async fn forward_one(conn: Connection, mut tcp: TcpStream, service: &str) -> any
             anyhow::bail!("the peer could not serve the request for `{service}` as asked")
         }
     }
-
-    let (from_local, to_local) = tokio::io::copy_bidirectional(&mut tcp, &mut stream).await?;
-    tracing::debug!(
-        service,
-        from_local,
-        to_local,
-        "a forwarded connection finished"
-    );
-    Ok(())
+    Ok(stream)
 }

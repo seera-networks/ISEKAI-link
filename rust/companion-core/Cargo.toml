@@ -1,0 +1,34 @@
+[package]
+name = "companion-core"
+version.workspace = true
+license.workspace = true
+edition = "2021"
+# Part of ISEKAI Companion, and of no use without it.
+publish = false
+
+# The tunnel's packets, without the tunnel (docs/companion_tunnel_plan.md §3).
+[dependencies]
+anyhow = { workspace = true }
+bytes = { workspace = true }
+# What is behind an address: a portal server's services.
+portal-core = { workspace = true }
+msquic-async = { workspace = true }
+serde = { workspace = true }
+# TCP ends here. Nothing else of it is wanted: UDP, DNS and ICMP are handled in
+# this crate, and there is one address family and no link layer.
+smoltcp = { version = "0.14", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+] }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+# A server and a connection to it, for `tests/portal.rs`.
+isekai-p2p = { workspace = true }
+# A paused clock, for what waits.
+tokio = { workspace = true, features = ["test-util"] }
