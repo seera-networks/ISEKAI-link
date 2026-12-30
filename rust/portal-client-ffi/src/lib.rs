@@ -1281,13 +1281,19 @@ fn connect_forwards(
                     Err(e) => {
                         // The listeners bound so far go with the session,
                         // and the session is reported closed to the proxy
-                        // rather than left to its lease.
+                        // rather than left to its lease. `close` waits for
+                        // every clone of the connection to go, so ours goes
+                        // first: held here, the wait would run out and leak
+                        // the registration.
                         shutdown.cancel();
+                        drop(conn);
                         connected.close().await;
                         return Err(e);
                     }
                 }
             }
+            // The forwards hold their own clones; this one has no further use.
+            drop(conn);
 
             tell(
                 &observer,
