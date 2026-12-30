@@ -48,7 +48,7 @@ const NRPT: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters\DnsPo
 ///
 /// **One key with a fixed name**, so that what a crash left behind is found and
 /// removed by the next start without a record of it having been kept.
-pub fn set_names(names: &[String], server: Ipv4Addr) -> Result<()> {
+fn set_names(names: &[String], server: Ipv4Addr) -> Result<()> {
     let list: Vec<u16> = names.iter().flat_map(|n| wide(n)).chain([0]).collect();
     let server = wide(&server.to_string());
     unsafe {
@@ -87,6 +87,22 @@ pub fn set_names(names: &[String], server: Ipv4Addr) -> Result<()> {
             .and_then(|_| set("Version", REG_DWORD, 2u32.to_le_bytes().as_ptr(), 4));
         RegCloseKey(k);
         r
+    }
+}
+
+/// The rule for as long as this lives, however its owner comes to leave.
+pub struct Names(());
+impl Names {
+    pub fn set(names: &[String], server: Ipv4Addr) -> Result<Self> {
+        // Before the first write: one that fails halfway is undone too.
+        let guard = Self(());
+        set_names(names, server)?;
+        Ok(guard)
+    }
+}
+impl Drop for Names {
+    fn drop(&mut self) {
+        clear_names();
     }
 }
 

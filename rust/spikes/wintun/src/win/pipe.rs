@@ -75,11 +75,17 @@ impl Pipe {
 
     /// `false` when told to stop first.
     pub fn accept(&self) -> Result<bool> {
-        match self.io(|o| unsafe { ConnectNamedPipe(self.h, o) }) {
-            Ok(_) => Ok(true),
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) => Ok(true),
-            Err(e) if e.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => Ok(false),
-            Err(e) => Err(e).context("ConnectNamedPipe"),
+        loop {
+            let Err(e) = self.io(|o| unsafe { ConnectNamedPipe(self.h, o) }) else {
+                return Ok(true);
+            };
+            match e.raw_os_error().map(|e| e as u32) {
+                Some(ERROR_PIPE_CONNECTED) => return Ok(true),
+                Some(ERROR_OPERATION_ABORTED) => return Ok(false),
+                // Somebody came and went before this was called.
+                Some(ERROR_NO_DATA) => self.disconnect(),
+                _ => return Err(e).context("ConnectNamedPipe"),
+            }
         }
     }
 
@@ -87,12 +93,22 @@ impl Pipe {
     pub fn disconnect(&self) {
         unsafe { DisconnectNamedPipe(self.h) };
     }
-    /// Waits until the client has read everything.
-    pub fn flush(&self) {
-        unsafe { FlushFileBuffers(self.h) };
+    /// Waits for the client to leave, so that it can read what it was sent.
+    ///
+    /// **Not `FlushFileBuffers`**: nothing ends that but the client, and one
+    /// that never reads would keep the service from stopping.
+    pub fn wait_gone(&self) {
+        while self.read(&mut [0; 256]).is_ok() {}
     }
 
     fn io(&self, start: impl FnOnce(*mut OVERLAPPED) -> i32) -> std::io::Result<usize> {
+        // Asked first: a peer that always has something ready is never waited
+        // for below, and would otherwise outlast every request to stop.
+        if super::is_set(&self.stop) {
+            return Err(std::io::Error::from_raw_os_error(
+                ERROR_OPERATION_ABORTED as i32,
+            ));
+        }
         let done = Event::new().map_err(std::io::Error::other)?;
         unsafe {
             let mut o: OVERLAPPED = std::mem::zeroed();

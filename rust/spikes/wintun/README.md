@@ -38,6 +38,8 @@ What an application sees, which decided more than the rest:
 - **UDP's "port unreachable" is stopped by Windows Firewall.** The application
   waits instead of getting an error. One inbound rule for ICMPv4 3:3 from the
   range fixes it.
+- **UDP larger than the MTU arrives in fragments.** The prototype drops them; the
+  real thing has to put them together.
 
 Throughput in Mbit/s (median of three runs), `direct` being the same code with
 no pipe:
@@ -94,6 +96,9 @@ $sid = (Get-LocalUser alice).SID.Value
 New-Service IsekaiCompanionSpike -BinaryPathName "`"$exe`" service --user $sid --name wiki.corp.example"
 sc.exe failure IsekaiCompanionSpike reset= 60 actions= restart/1000
 Start-Service IsekaiCompanionSpike
+# So that an application hears of a refused UDP port.
+New-NetFirewallRule -Name IsekaiCompanionSpike -DisplayName 'ISEKAI Companion spike' `
+    -Direction Inbound -Protocol ICMPv4 -IcmpType 3:3 -RemoteAddress 198.19.83.0/24
 ```
 
 And as that user:
@@ -105,4 +110,5 @@ wintun-spike bench connect 198.19.83.10:7010    # held for 10 s, then accepted
 wintun-spike bench down 198.19.83.10:19 5 1
 ```
 
-To remove it: stop and `sc.exe delete` the service, then `wintun-spike delete-driver`.
+To remove it: stop and `sc.exe delete` the service, then `wintun-spike delete-driver`
+and `Remove-NetFirewallRule IsekaiCompanionSpike`.

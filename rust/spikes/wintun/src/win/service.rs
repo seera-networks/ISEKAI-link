@@ -4,7 +4,12 @@
 //! process ends, however it ends, the pipe breaks and everything it asked for
 //! is undone here.
 
-use super::{net, pipe::Pipe, wintun::Adapter, Event};
+use super::{
+    net,
+    pipe::Pipe,
+    wintun::{Adapter, Session},
+    Event,
+};
 use crate::log;
 use crate::stack::{DNS, TUN};
 use anyhow::{bail, Result};
@@ -110,6 +115,19 @@ fn rules(asked: &str, allowed: &[String]) -> Result<Vec<String>> {
     Ok(rules)
 }
 
+/// The adapter and the names. **Dropping them is the clean-up**, on every way
+/// out of `client`: the names first, so that none points at an adapter gone.
+fn bring_up(rules: &[String], mtu: u32) -> Result<(Session, net::Names, String)> {
+    let t = Instant::now();
+    let adapter = Adapter::create()?;
+    let created = t.elapsed();
+    net::configure(adapter.luid(), TUN, mtu)?;
+    let session = adapter.start()?;
+    let names = net::Names::set(rules, DNS)?;
+    let took = format!("ok adapter={created:?} all={:?}", t.elapsed());
+    Ok((session, names, took))
+}
+
 fn client(pipe: &Arc<Pipe>, allowed: &[String]) -> Result<()> {
     let hello = pipe.read_text()?;
     let mut mtu = 0;
@@ -122,37 +140,38 @@ fn client(pipe: &Arc<Pipe>, allowed: &[String]) -> Result<()> {
             _ => bail!("greeting {hello:?}"),
         }
     }
-    let answer = match rules(names, allowed) {
-        _ if !(576..=65535).contains(&mtu) => Err(anyhow::anyhow!("mtu {mtu}")),
-        other => other,
+    let up = if (576..=65535).contains(&mtu) {
+        rules(names, allowed).and_then(|rules| bring_up(&rules, mtu))
+    } else {
+        Err(anyhow::anyhow!("mtu {mtu}"))
     };
-    let rules = match answer {
-        Ok(r) => r,
+    let (session, names) = match up {
+        Ok((session, names, took)) => {
+            log(&took);
+            pipe.send_text(&took)?;
+            (session, names)
+        }
         Err(e) => {
-            pipe.send_text(&format!("refused: {e}"))?;
+            pipe.send_text(&format!("refused: {e:#}"))?;
             // Closing the pipe would throw away what was not read yet.
-            pipe.flush();
+            pipe.wait_gone();
             return Err(e);
         }
     };
 
-    let t = Instant::now();
-    let adapter = Adapter::create()?;
-    let created = t.elapsed();
-    net::configure(adapter.luid(), TUN, mtu)?;
-    let session = adapter.start()?;
-    net::set_names(&rules, DNS)?;
-    let up = format!("ok adapter={created:?} all={:?}", t.elapsed());
-    log(&up);
-    pipe.send_text(&up)?;
-
     let gone = Event::new()?;
     let r = std::thread::scope(|s| {
         let out = s.spawn(|| -> Result<()> {
-            while let Some(batch) = session.batch(&gone)? {
-                pipe.write_all(&batch)?;
-            }
-            Ok(())
+            let r = (|| {
+                while let Some(batch) = session.batch(&gone)? {
+                    pipe.write_all(&batch)?;
+                }
+                Ok(())
+            })();
+            // Without this direction the tunnel is dead. This ends the read
+            // below, and tells the client by breaking its pipe.
+            pipe.disconnect();
+            r
         });
         // Ends when the client does, or when the service is told to stop.
         let r = (|| -> Result<()> {
@@ -168,14 +187,16 @@ fn client(pipe: &Arc<Pipe>, allowed: &[String]) -> Result<()> {
         gone.set();
         // It may be inside a write nobody will read.
         pipe.disconnect();
-        let _ = out.join();
+        if let Ok(Err(e)) = out.join() {
+            log(&format!("from the adapter to the client: {e:#}"));
+        }
         r
     });
     log(&format!(
         "{} packets found no room in the ring",
         session.dropped.load(Relaxed)
     ));
-    net::clear_names();
+    drop(names);
     let t = Instant::now();
     drop(session);
     log(&format!("adapter closed in {:?}", t.elapsed()));

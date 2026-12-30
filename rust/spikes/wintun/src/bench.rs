@@ -29,15 +29,18 @@ pub fn run(args: &[&str]) -> Result<()> {
             let up = *way == "up";
             let threads: Vec<_> = (0..streams).map(|_| {
                 let mut s = TcpStream::connect(to).unwrap();
-                std::thread::spawn(move || {
+                std::thread::spawn(move || -> Result<u64> {
                     let (mut b, mut n) = (vec![0; 256 * 1024], 0u64);
                     while Instant::now() < end {
-                        n += if up { s.write(&b).unwrap() } else { s.read(&mut b).unwrap() } as u64;
+                        match if up { s.write(&b)? } else { s.read(&mut b)? } {
+                            0 => bail!("the other end closed after {n} bytes"),
+                            moved => n += moved as u64,
+                        }
                     }
-                    n
+                    Ok(n)
                 })
             }).collect();
-            let n: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
+            let n = threads.into_iter().map(|t| t.join().unwrap()).sum::<Result<u64>>()?;
             println!("{way} x{streams}: {:.0} Mbit/s", n as f64 * 8.0 / t.elapsed().as_secs_f64() / 1e6);
         }
         ["rtt", to, count] => {
@@ -50,6 +53,9 @@ pub fn run(args: &[&str]) -> Result<()> {
                 s.write_all(&b)?;
                 s.read_exact(&mut b)?;
                 us.push(t.elapsed().as_micros());
+            }
+            if us.is_empty() {
+                bail!("a count of at least 1");
             }
             us.sort();
             println!("rtt: median {} us, 99% {} us, max {} us", us[us.len() / 2], us[us.len() * 99 / 100], us[us.len() - 1]);

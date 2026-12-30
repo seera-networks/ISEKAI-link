@@ -147,11 +147,13 @@ pub fn direct(args: &[&str]) -> Result<()> {
     ));
     let (batches, rx) = sync_channel(16);
     let (reader, never) = (session.clone(), Event::new()?);
-    std::thread::spawn(move || {
-        while let Ok(Some(batch)) = reader.batch(&never) {
-            if batches.send(batch).is_err() {
-                return;
-            }
+    std::thread::spawn(move || loop {
+        let batch = match reader.batch(&never) {
+            Ok(Some(batch)) => batch,
+            other => return log(&format!("the adapter ended: {:?}", other.err())),
+        };
+        if batches.send(batch).is_err() {
+            return;
         }
     });
     Stack::new(a.mtu, a.names).run(rx, |out| {

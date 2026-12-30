@@ -14,7 +14,7 @@
 //! | anything else | refused at once |
 
 use crate::{frames, log, push_frame};
-use anyhow::Result;
+use anyhow::{bail, Result};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
@@ -204,6 +204,17 @@ impl Stack {
             }
             return;
         }
+        // **Not put together again**, which the real thing has to do: answering
+        // the first piece alone would be answering something nobody sent.
+        if h.fragment {
+            if self.seen.insert((h.proto, h.dst, 0)) {
+                log(&format!(
+                    "dropped: fragments, proto {} to {}",
+                    h.proto, h.dst
+                ));
+            }
+            return;
+        }
         match h.proto {
             6 if h.syn => self.syn(&h, p),
             17 if h.dst == DNS && h.dst_port == 53 => {
@@ -259,6 +270,7 @@ impl Stack {
         let slow = !held.due.duration_since(held.since).is_zero();
         // What is queued already goes first: it must not meet the new listener.
         self.poll();
+        self.reap();
         if let Verdict::Icmp(code) = held.verdict {
             let h = Header::read(&held.syn).unwrap();
             return self.unreachable(&h, &held.syn, code);
@@ -300,9 +312,26 @@ impl Stack {
         self.poll();
     }
 
+    /// Forgets the connections that are over.
+    ///
+    /// **`Listen` is one of them.** `decide` hands a socket its SYN at once, so
+    /// one that listens again was reset before it opened: the application had
+    /// stopped waiting. Left there, it would also take the next SYN for its
+    /// address and port, whoever sent it.
+    fn reap(&mut self) {
+        self.flows.retain(|_, flow| {
+            use tcp::State::*;
+            let state = self.sockets.get::<tcp::Socket>(flow.handle).state();
+            let over = matches!(state, Listen | Closed | TimeWait);
+            if over {
+                self.sockets.remove(flow.handle);
+            }
+            !over
+        });
+    }
+
     /// Moves data between the sockets and the services they stand for.
     fn serve(&mut self) {
-        let mut done = Vec::new();
         for (key, flow) in &mut self.flows {
             let s = self.sockets.get_mut::<tcp::Socket>(flow.handle);
             match flow.kind {
@@ -360,14 +389,8 @@ impl Stack {
             {
                 s.close();
             }
-            if matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait) {
-                done.push(*key);
-            }
         }
-        for key in done {
-            let flow = self.flows.remove(&key).unwrap();
-            self.sockets.remove(flow.handle);
-        }
+        self.reap();
     }
 
     fn udp_reply(&mut self, h: &Header, payload: &[u8]) {
@@ -442,7 +465,8 @@ impl Stack {
         (*t, *turns) = (Instant::now(), [0; 6]);
     }
 
-    /// Runs until the packets stop coming. `tx` takes framed batches.
+    /// Runs until it fails, as it does when no more packets can come. `tx` takes
+    /// framed batches.
     pub fn run(
         mut self,
         rx: Receiver<Vec<u8>>,
@@ -462,7 +486,7 @@ impl Stack {
             let mut next = match rx.recv_timeout(wait) {
                 Ok(batch) => Some(batch),
                 Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(RecvTimeoutError::Disconnected) => bail!("the tunnel is gone"),
             };
             turns[0] += 1;
             turns[1] += next.is_none() as u64;
@@ -508,6 +532,8 @@ struct Header {
     src_port: u16,
     dst_port: u16,
     syn: bool,
+    /// Part of a packet: the ports of any but the first are not to be believed.
+    fragment: bool,
     /// Where the UDP payload starts.
     payload: usize,
 }
@@ -515,15 +541,15 @@ impl Header {
     fn read(p: &[u8]) -> Option<Self> {
         let ip = Ipv4Packet::new_checked(p).ok()?;
         let (at, proto) = (ip.header_len() as usize, u8::from(ip.next_header()));
-        let first = ip.frag_offset() == 0;
+        let fragment = ip.more_frags() || ip.frag_offset() != 0;
         let word = |i: usize| {
             p.get(at + i..at + i + 2)
                 .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]))
         };
-        let ports = first && matches!(proto, 6 | 17);
+        let ports = !fragment && matches!(proto, 6 | 17);
         // SYN without ACK: the start of a connection and nothing else.
-        let syn = first && proto == 6 && p.get(at + 13).is_some_and(|f| f & 0x12 == 0x02);
-        if proto == 17 && p.len() < at + 8 {
+        let syn = !fragment && proto == 6 && p.get(at + 13).is_some_and(|f| f & 0x12 == 0x02);
+        if proto == 17 && !fragment && p.len() < at + 8 {
             return None;
         }
         Some(Self {
@@ -533,6 +559,7 @@ impl Header {
             src_port: if ports { word(0) } else { 0 },
             dst_port: if ports { word(2) } else { 0 },
             syn,
+            fragment,
             payload: at + 8,
         })
     }
@@ -577,6 +604,7 @@ fn dns(q: &[u8], names: &HashMap<String, Ipv4Addr>) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smoltcp::wire::TcpPacket;
 
     fn question(name: &str, kind: u8) -> Vec<u8> {
         let mut q = vec![0xab, 0xcd, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
@@ -586,6 +614,64 @@ mod tests {
         }
         q.extend_from_slice(&[0, 0, kind, 0, 1]);
         q
+    }
+
+    fn stack() -> Stack {
+        Stack::new(1500, HashMap::new())
+    }
+    /// An IPv4 packet to .10, with the flags and offset word given.
+    fn ip(proto: u8, frag: u16, payload: &[u8]) -> Vec<u8> {
+        let len = (20 + payload.len()) as u16;
+        let mut p = vec![0x45, 0, 0, 0, 0, 1, 0, 0, 64, proto, 0, 0];
+        p[2..4].copy_from_slice(&len.to_be_bytes());
+        p[6..8].copy_from_slice(&frag.to_be_bytes());
+        p.extend_from_slice(&TUN.octets());
+        p.extend_from_slice(&[NET[0], NET[1], NET[2], 10]);
+        Ipv4Packet::new_unchecked(&mut p[..]).fill_checksum();
+        p.extend_from_slice(payload);
+        p
+    }
+    fn tcp_to(port: u16, from: u16, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
+        let mut t = Vec::new();
+        t.extend_from_slice(&from.to_be_bytes());
+        t.extend_from_slice(&port.to_be_bytes());
+        t.extend_from_slice(&seq.to_be_bytes());
+        t.extend_from_slice(&ack.to_be_bytes());
+        t.extend_from_slice(&[0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+        let dst = Ipv4Addr::new(NET[0], NET[1], NET[2], 10);
+        TcpPacket::new_unchecked(&mut t[..]).fill_checksum(&TUN.into(), &dst.into());
+        ip(6, 0, &t)
+    }
+
+    #[test]
+    fn a_connection_reset_before_it_opened_is_forgotten() {
+        let mut s = stack();
+        s.packet(&tcp_to(7, 50000, 1, 0, 2));
+        assert_eq!((s.flows.len(), s.sockets.iter().count()), (1, 1));
+        let range = frames(&s.dev.out).0[0].clone();
+        let syn_ack = &s.dev.out[range][20..];
+        assert_eq!(syn_ack[13], 0x12);
+        let ack = u32::from_be_bytes(syn_ack[4..8].try_into().unwrap()) + 1;
+        s.packet(&tcp_to(7, 50000, 2, ack, 4));
+        // Before anything is served: this SYN must not meet the old socket.
+        s.packet(&tcp_to(7, 50001, 1, 0, 2));
+        assert_eq!((s.flows.len(), s.sockets.iter().count()), (1, 1));
+        assert!(s.flows.keys().all(|k| k.0 == 50001));
+        s.serve();
+        assert_eq!(s.flows.len(), 1);
+    }
+
+    #[test]
+    fn fragments_are_not_answered() {
+        let udp = [0xc3, 0x50, 0, 7, 0, 16, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut s = stack();
+        s.packet(&ip(17, 0, &udp));
+        assert!(!s.dev.out.is_empty());
+        let mut s = stack();
+        s.packet(&ip(17, 0x2000, &udp));
+        s.packet(&ip(17, 0x2001, &udp));
+        s.packet(&ip(17, 2, &[1, 2, 3]));
+        assert!(s.dev.out.is_empty());
     }
 
     #[test]
