@@ -43,9 +43,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use msquic_async::StreamType;
 use msquic_async::{msquic, Registration};
-use portal_core::datagram::{MAX_PAYLOAD, MAX_STREAM_PAYLOAD};
+use portal_core::datagram::{Push, Queue, MAX_PAYLOAD, MAX_STREAM_PAYLOAD};
 use portal_core::server::{Catalogue, Protocol};
 use portal_core::udp::Sessions;
 use portal_core::{client, demand, frame, server, transport, udp};
@@ -1234,6 +1235,46 @@ async fn a_quiet_session_is_swept_and_the_next_datagram_opens_another() {
     );
     assert_eq!(halves.sessions().len(), 1);
 
+    drain(halves).await;
+}
+
+/// Refused, or dropped with the conversation going on: the session is not left
+/// in the table, which holds so many and no more, and whoever pushes hears that
+/// nobody takes it.
+#[tokio::test]
+async fn a_session_without_a_port_leaves_nothing_behind_however_it_ends() {
+    let target = shouting_datagram_service().await;
+    let halves = connected(Catalogue::new().with("dns", Protocol::Udp, target)).await;
+    let server = demand::server::Server {
+        connection: halves.connection().clone(),
+        sessions: Arc::clone(halves.sessions()),
+        closing: halves.teardown.shutdown.clone(),
+    };
+    let later = || Bytes::from_static(b"later");
+
+    let queue = Queue::new();
+    queue.push(Bytes::from_static(b"hello"));
+    let refused = udp::carry(&server, "nothing", &queue, |_| std::future::ready(Ok(()))).await;
+    let refused = refused.expect_err("not offered");
+    assert!(refused.is::<client::NotServed>(), "{refused:#}");
+    assert!(halves.sessions().is_empty());
+    assert_eq!(queue.push(later()), Push::Closed);
+
+    let queue = Queue::new();
+    queue.push(Bytes::from_static(b"hello"));
+    let (answer, mut answered) = tokio::sync::mpsc::unbounded_channel();
+    tokio::select! {
+        over = udp::carry(&server, "dns", &queue, |datagram| {
+            answer.send(datagram).unwrap();
+            std::future::ready(Ok(()))
+        }) => panic!("it is still wanted: {over:?}"),
+        datagram = answered.recv() => assert_eq!(datagram.unwrap(), "HELLO"),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("no answer"),
+    }
+    assert!(halves.sessions().is_empty());
+    assert_eq!(queue.push(later()), Push::Closed);
+
+    drop(server);
     drain(halves).await;
 }
 

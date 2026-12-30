@@ -371,6 +371,21 @@ async fn a_panic_is_a_refusal_and_not_the_end() {
     app.connected(ECHO).await;
 }
 
+/// A tunnel may drop a packet as any network may, and nothing else comes to
+/// remind this end of it.
+#[tokio::test(start_paused = true)]
+async fn what_the_application_does_not_acknowledge_is_sent_again() {
+    let services = Services::default();
+    let (mut app, _shutdown) = start(&services);
+    app.send(&tcp(50_000, ECHO, 1, 0, SYN));
+    let first = read_tcp(&app.packet().await);
+    assert_eq!(first.0, SYN | ACK);
+    let since = Instant::now();
+    assert_eq!(read_tcp(&app.packet().await), first);
+    assert!(since.elapsed() < Duration::from_secs(5));
+    assert_eq!(services.opens.load(SeqCst), 1);
+}
+
 /// Only a SYN by itself asks for a connection.
 #[tokio::test(start_paused = true)]
 async fn what_belongs_to_no_connection_reaches_no_service() {
