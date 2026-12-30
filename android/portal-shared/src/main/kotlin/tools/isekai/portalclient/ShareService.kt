@@ -82,6 +82,12 @@ private const val PORT_RELEASE_MS = 200L
 private const val PAIRING_POLL_MS = 5_000L
 private val BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
 
+/** Attempts in a row that find a port taken before the dot says stuck instead of connecting. */
+private const val PORT_IN_USE_STUCK_AFTER = 3
+
+/** Sharing was asked for with no server paired (the pairing went while sharing). */
+private class NotPaired(message: String) : Exception(message)
+
 /**
  * Keeps services from the paired `portal-server` on fixed local ports for
  * **other apps on this phone** -- several at once, each on its own port, over
@@ -142,6 +148,21 @@ class ShareService : Service() {
         val state: StateFlow<State> = _state.asStateFlow()
 
         private val _route = MutableStateFlow<Route?>(null)
+
+        /**
+         * Which dial a route belongs to. A session being closed in the
+         * background after a network change can still report, and its route
+         * must not paint the dot of the one that replaced it. **Here, with
+         * [_route]**, not on the service instance, so the reports of an
+         * instance that was stopped are refused too; and bumped whenever a
+         * session is let go (see [letGo]), not only on the next dial.
+         */
+        private val dials = java.util.concurrent.atomic.AtomicLong()
+
+        /** From now on, no route of the sessions dialled so far is shown. */
+        private fun letGo() {
+            dials.incrementAndGet()
+        }
         /** `null` while not sharing, and while the core has not said yet. */
         val route: StateFlow<Route?> = _route.asStateFlow()
 
@@ -220,12 +241,6 @@ class ShareService : Service() {
     @Volatile
     private var session: PortalSession? = null
 
-    /**
-     * Which dial a route belongs to. A session being closed in the background
-     * after a network change can still report, and its route must not paint
-     * the dot of the one that replaced it.
-     */
-    private val dials = java.util.concurrent.atomic.AtomicLong()
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     /** Bumped by a network arriving or a sign-in, to cut a backoff short. */
@@ -284,9 +299,11 @@ class ShareService : Service() {
         @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
         GlobalScope.launch(Dispatchers.IO + NonCancellable) {
             running?.join()
+            letGo()
             session?.disconnect()
             session = null
         }
+        letGo()
         _state.value = State.Off
         _route.value = null
         // The ongoing notification goes with the service, and the person is
@@ -300,11 +317,14 @@ class ShareService : Service() {
         // never refresh against each other.
         val authStore = AuthStore.shared(applicationContext)
         var attempt = 0
+        // Consecutive attempts that found a port taken.
+        var portInUse = 0
         while (scope.isActive) {
             val waking = wake.value
             val why = try {
                 val s = connectOnce(authStore, forwards)
                 attempt = 0
+                portInUse = 0
                 publish(State.Sharing(forwards), "Sharing " + forwards.joinToString { "${it.service} on :${it.port}" })
                 Log.i(TAG, "sharing $forwards")
                 // Until it ends on its own (a revoked Grant, a dead peer) or a
@@ -343,18 +363,38 @@ class ShareService : Service() {
                 while (scope.isActive && paired.lastModified() == seen) delay(PAIRING_POLL_MS)
                 attempt = 0
                 continue
+            } catch (e: NotPaired) {
+                // The screen does not start unpaired, so the pairing went
+                // while sharing. Waiting does not help: say so, and wait for
+                // a new one the same way as above.
+                publish(State.Stuck(forwards, e.message ?: "not paired"), "Pair with a server in ${getString(R.string.app_name)} to share")
+                val paired = File(filesDir, "paired_endpoint")
+                val seen = paired.lastModified()
+                while (scope.isActive && paired.lastModified() == seen) delay(PAIRING_POLL_MS)
+                attempt = 0
+                portInUse = 0
+                continue
             } catch (e: PortalException.PortInUse) {
+                portInUse++
                 // The message names the port, which matters with several.
                 e.message ?: "a port is already in use"
             } catch (e: Exception) {
                 e.message ?: e.toString()
             }
+            if (why == "the session ended" || why == "the network changed") portInUse = 0
             attempt++
             val wait = BACKOFF_MS[minOf(attempt - 1, BACKOFF_MS.lastIndex)]
             // A wake already in (a network change, a sign-in) means no wait at all.
             val now = wake.value != waking
             Log.w(TAG, "share $forwards: $why; " + if (now) "retrying now" else "retrying in ${wait}ms")
-            publish(State.Connecting(forwards, why), "Reconnecting (\"$why\")")
+            // Another app holding a port for good looks like this: still
+            // retried, in case it lets go, but shown as stuck once it has
+            // held through a few attempts, since waiting is unlikely to help.
+            if (portInUse >= PORT_IN_USE_STUCK_AFTER) {
+                publish(State.Stuck(forwards, why), "A port is taken by another app (\"$why\")")
+            } else {
+                publish(State.Connecting(forwards, why), "Reconnecting (\"$why\")")
+            }
             withTimeoutOrNull(wait) { wake.first { it != waking } }
         }
     }
@@ -362,7 +402,7 @@ class ShareService : Service() {
     private suspend fun connectOnce(authStore: AuthStore, forwards: List<ShareForward>): PortalSession {
         val pairedEndpoint = File(filesDir, "paired_endpoint").takeIf { it.exists() }?.readText()?.trim().orEmpty()
         if (pairedEndpoint.isEmpty()) {
-            throw IllegalStateException("not paired yet: pair in ${getString(R.string.app_name)} first")
+            throw NotPaired("not paired yet: pair in ${getString(R.string.app_name)} first")
         }
         withContext(Dispatchers.IO) { openThisEndpoint(File(filesDir, "endpoint_key.pem")) }
         val token = authStore.accessToken()
@@ -408,6 +448,7 @@ class ShareService : Service() {
     private suspend fun closeSession() {
         val s = session ?: return
         session = null
+        letGo()
         withContext(Dispatchers.IO + NonCancellable) { s.disconnect() }
     }
 
@@ -437,6 +478,7 @@ class ShareService : Service() {
                     // Before the wake: the loop tells this case from a session
                     // that ended on its own by `session` no longer being its.
                     session = null
+                    if (old != null) letGo()
                     wake.value++
                     if (old == null) return@launch
                     Log.i(TAG, "default network changed: closing the session and redialling")

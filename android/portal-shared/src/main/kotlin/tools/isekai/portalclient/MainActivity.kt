@@ -1929,10 +1929,27 @@ private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
     }
 }
 
-/** A row being edited: the port as typed, so a half-typed one can be shown as an error. */
-private data class ShareRow(val service: String, val portText: String, val on: Boolean) {
+/**
+ * A row being edited: the port as typed, so a half-typed one can be shown as an error.
+ * [savedPort] is the last valid one, kept while the field is half-typed so the row is
+ * not lost if Android ends the app then. [id] keeps a row's fields with it when
+ * another row is removed.
+ */
+private data class ShareRow(
+    val service: String,
+    val portText: String,
+    val on: Boolean,
+    val savedPort: Int = portText.toIntOrNull() ?: DEFAULT_SHARE_PORT,
+    val id: Long = nextShareRowId.getAndIncrement(),
+) {
     val port: Int? get() = portText.toIntOrNull()?.takeIf { it in 1024..65535 }
+
+    /** The port as typed, remembering it when it is valid. */
+    fun withPortText(text: String): ShareRow =
+        copy(portText = text).let { r -> r.port?.let { r.copy(savedPort = it) } ?: r }
 }
+
+private val nextShareRowId = java.util.concurrent.atomic.AtomicLong()
 
 /** What a person types into the other app: a web address, except for SSH. */
 private fun shareAddress(f: ShareForward): String =
@@ -1957,11 +1974,11 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     }
     val save: (List<ShareRow>) -> Unit = { next ->
         rows = next
-        // Only rows with a usable port are kept; a half-typed one is not
-        // worth remembering.
+        // A row whose port is half-typed is kept with its last valid port:
+        // Android can end the app before the typing is done.
         ShareService.saveEntries(
             context,
-            next.mapNotNull { r -> r.port?.let { ShareEntry(r.service.trim(), it, r.on) } },
+            next.map { r -> ShareEntry(r.service.trim(), r.port ?: r.savedPort, r.on) },
         )
     }
     val chosen = rows.filter { it.on }
@@ -2039,42 +2056,44 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
         style = MaterialTheme.typography.bodySmall,
     )
     rows.forEachIndexed { i, row ->
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Checkbox(
-                checked = row.on,
-                onCheckedChange = { checked -> save(rows.toMutableList().also { it[i] = row.copy(on = checked) }) },
-                enabled = !on,
-                modifier = Modifier.semantics { contentDescription = "Share ${row.service.ifBlank { "this service" }}" },
-            )
-            OutlinedTextField(
-                value = row.service,
-                onValueChange = { v -> save(rows.toMutableList().also { it[i] = row.copy(service = v) }) },
-                label = { Text("Service") },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                enabled = !on,
-                isError = row.on && row.service.isBlank(),
-            )
-            OutlinedTextField(
-                value = row.portText,
-                onValueChange = { v ->
-                    save(rows.toMutableList().also { it[i] = row.copy(portText = v.filter(Char::isDigit).take(5)) })
-                },
-                label = { Text("Port") },
-                modifier = Modifier.width(96.dp),
-                singleLine = true,
-                enabled = !on,
-                isError = row.on && (row.port ?: -1).let { it == -1 || it in duplicatePorts },
-            )
-            if (rows.size > 1) {
-                TextButton(
-                    onClick = { save(rows.toMutableList().also { it.removeAt(i) }) },
+        key(row.id) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(
+                    checked = row.on,
+                    onCheckedChange = { checked -> save(rows.toMutableList().also { it[i] = row.copy(on = checked) }) },
                     enabled = !on,
-                    modifier = Modifier.semantics { contentDescription = "Remove ${row.service.ifBlank { "this row" }}" },
-                ) { Text("✕") }
+                    modifier = Modifier.semantics { contentDescription = "Share ${row.service.ifBlank { "this service" }}" },
+                )
+                OutlinedTextField(
+                    value = row.service,
+                    onValueChange = { v -> save(rows.toMutableList().also { it[i] = row.copy(service = v) }) },
+                    label = { Text("Service") },
+                    modifier = Modifier.weight(1f),
+                    singleLine = true,
+                    enabled = !on,
+                    isError = row.on && row.service.isBlank(),
+                )
+                OutlinedTextField(
+                    value = row.portText,
+                    onValueChange = { v ->
+                        save(rows.toMutableList().also { it[i] = row.withPortText(v.filter(Char::isDigit).take(5)) })
+                    },
+                    label = { Text("Port") },
+                    modifier = Modifier.width(96.dp),
+                    singleLine = true,
+                    enabled = !on,
+                    isError = row.on && (row.port ?: -1).let { it == -1 || it in duplicatePorts },
+                )
+                if (rows.size > 1) {
+                    TextButton(
+                        onClick = { save(rows.toMutableList().also { it.removeAt(i) }) },
+                        enabled = !on,
+                        modifier = Modifier.semantics { contentDescription = "Remove ${row.service.ifBlank { "this row" }}" },
+                    ) { Text("✕") }
+                }
             }
         }
     }
@@ -2087,7 +2106,10 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     }
     TextButton(
         onClick = {
-            val next = ((rows.mapNotNull { it.port }.maxOrNull() ?: DEFAULT_SHARE_PORT) + 1).coerceAtMost(65535)
+            // The first port from the default up that no row has, so the new
+            // row never starts on a port that is already taken.
+            val used = rows.map { it.port ?: it.savedPort }.toSet()
+            val next = (DEFAULT_SHARE_PORT..65535).firstOrNull { it !in used } ?: DEFAULT_SHARE_PORT
             save(rows + ShareRow("", next.toString(), on = true))
         },
         enabled = !on,
