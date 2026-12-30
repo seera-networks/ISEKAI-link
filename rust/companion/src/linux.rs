@@ -89,6 +89,10 @@ struct Args {
 /// The name this program's agreement to the privacy policy is recorded under.
 const APP: &str = "isekai-companion";
 
+/// What a run exits with that has not been told of an agreement. **Of its own**,
+/// for `isekai-companion.service` not to start another.
+const NOT_AGREED: i32 = 78;
+
 /// And the one its usage is counted under. **portal-client's for now**: the
 /// server takes only names it knows, and this does what that does.
 const COUNTED_AS: &str = "portal-client";
@@ -117,7 +121,7 @@ const EXAMPLE: &str = r#"# The hosts ISEKAI Companion makes, and the services th
 # ports = { "tcp/80" = "web", "tcp/22" = "ssh", "udp/53" = "dns" }
 
 # Which of this machine's own addresses must not carry the connections, as in
-# portal-client's configuration.
+# portal-client's configuration. At most 15: the tunnel's own are one more.
 [network]
 exclude_local = []
 "#;
@@ -148,7 +152,7 @@ pub async fn main() -> anyhow::Result<()> {
         Ok(portal_core::consent::Decision::Printed) => portal_core::shutdown::leave(0).await,
         Err(e) => {
             eprintln!("Error: {e:#}");
-            portal_core::shutdown::leave(1).await
+            portal_core::shutdown::leave(NOT_AGREED).await
         }
     }
     let usage = isekai_stats_report::Session::start(COUNTED_AS, env!("CARGO_PKG_VERSION"), false);
@@ -181,7 +185,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
     let mut excluded = args.exclude_local.clone();
     excluded.push(format!("{}/24", hosts.tunnel()));
     let network = portal_core::network::load_section(&args.config)?;
-    set_excluded_local_prefixes(ExcludedPrefixes::union(&excluded, &network.exclude_local)?)?;
+    let excluded = ExcludedPrefixes::union(&excluded, &network.exclude_local)
+        .context("the addresses not to connect from, one of which is the tunnel's own")?;
+    set_excluded_local_prefixes(excluded)?;
 
     // **Not made here if it is missing**: a new key is a new device, which is
     // paired with nobody.
@@ -238,6 +244,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     print_hosts(&hosts);
     let names = names::of(&hosts);
+    // Not the end of this: the other VPN may be turned off, and then it is.
+    let way = companion::check_way(&hosts);
     let mut tunnel = tokio::spawn(companion_core::run(
         device,
         hosts,
@@ -255,7 +263,10 @@ async fn run(args: Args) -> anyhow::Result<()> {
         args.key.clone(),
     ));
     let mut beside = tokio::task::JoinSet::new();
-    beside.spawn(tell_of_names(names, without_names));
+    match way {
+        Ok(()) => drop(beside.spawn(tell_of_names(names, without_names))),
+        Err(e) => tracing::warn!("{e:#}"),
+    }
     if let Some(peers) = peers {
         beside.spawn(isekai_p2p::cross_check::keep_checking(
             isekai_p2p::enrollment::Identity::new(cfg.identity_url.clone(), cfg.identity_http3),
@@ -374,10 +385,8 @@ fn print_hosts(hosts: &Hosts) {
 
 /// Say which hosts can be reached by address only, and what to do about it.
 async fn tell_of_names(names: names::Names, without: Option<String>) {
-    let missing = match &without {
-        Some(_) => names,
-        None => names::not_found(names).await,
-    };
+    // Looked up whatever the helper said: they may be in /etc/hosts by now.
+    let missing = names::not_found(names).await;
     if missing.is_empty() {
         return;
     }

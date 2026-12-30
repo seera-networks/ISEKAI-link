@@ -2,6 +2,7 @@
 //! `VpnService` gives on Android.
 //!
 //! Each read is one packet and each write is one, with nothing before them.
+//! macOS's is not like that, nor does it say in the same way that it is full.
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
@@ -155,12 +156,14 @@ mod tests {
         }
         let sending = tokio::spawn(async move { device.send(&packets).await });
         let mut got = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while got.len() < 2000 {
             let mut packet = [0; 10];
             match app.recv(&mut packet) {
                 Ok(len) => got.push(u32::from_be_bytes(packet[..len].try_into().unwrap())),
                 Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
             }
+            assert!(tokio::time::Instant::now() < deadline, "{} came", got.len());
         }
         assert!(got.into_iter().eq(0..2000), "in order, and none missing");
         sending.await.unwrap().unwrap();

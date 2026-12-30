@@ -2,13 +2,13 @@
 //!
 //! Each is a line of JSON. The descriptor comes with the reply's first byte.
 
-use std::io::{BufRead as _, BufReader, IoSlice, IoSliceMut, Read as _, Write as _};
+use std::io::{BufRead as _, BufReader, ErrorKind, IoSlice, IoSliceMut, Read as _, Write as _};
 use std::mem::MaybeUninit;
 use std::net::Ipv4Addr;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context as _};
 use rustix::net::{
@@ -23,6 +23,9 @@ const MAX_LINE: u64 = 64 * 1024;
 /// How long the other side may take. For the helper to answer it is
 /// systemd-resolved that takes the time, when it has yet to start.
 const PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long whoever asks has to have asked.
+const TO_ASK: Duration = Duration::from_secs(5);
 
 /// The tunnel wanted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,10 +103,22 @@ fn write_line<T: Serialize>(stream: &mut UnixStream, message: &T) -> anyhow::Res
 
 /// The request at the other end of `stream`.
 pub(crate) fn read_request(stream: &UnixStream) -> anyhow::Result<Request> {
-    // One allowed to ask is still not allowed to keep this waiting.
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut line = Vec::new();
-    BufReader::new(stream.take(MAX_LINE)).read_until(b'\n', &mut line)?;
+    // One allowed to ask is still not allowed to keep this waiting, and so has
+    // this long for all of it: not for each byte.
+    let deadline = Instant::now() + TO_ASK;
+    let (mut line, mut some) = (Vec::new(), [0; 4096]);
+    while !line.ends_with(b"\n") && line.len() < MAX_LINE as usize {
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "no whole request within {TO_ASK:?}");
+        stream.set_read_timeout(Some(left))?;
+        match (&mut &*stream).read(&mut some) {
+            Ok(0) => break,
+            Ok(len) => line.extend_from_slice(&some[..len]),
+            // The time is up, or it was a signal: the next look says which.
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
     ensure!(line.ends_with(b"\n"), "no whole request came");
     serde_json::from_slice(&line).context("not a request this helper knows")
 }
@@ -201,6 +216,23 @@ mod tests {
             let _ = write_line(&mut ours, &request());
         });
         assert!(read_request(&theirs).is_err());
+        drop(theirs);
+        writing.join().unwrap();
+    }
+
+    #[test]
+    fn a_request_that_dribbles_in_is_not_waited_for() {
+        let (mut ours, theirs) = UnixStream::pair().unwrap();
+        // Until the other end is gone.
+        let writing = std::thread::spawn(move || {
+            while ours.write_all(b" ").is_ok() {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        });
+        let since = Instant::now();
+        let refused = read_request(&theirs).unwrap_err().to_string();
+        assert!(refused.contains("no whole request within"), "{refused}");
+        assert!(since.elapsed() < TO_ASK + Duration::from_secs(2));
         drop(theirs);
         writing.join().unwrap();
     }

@@ -15,6 +15,11 @@ ListenStream=/run/isekai-companion.sock
 SocketMode=0666
 Accept=yes
 MaxConnections=8
+# **No limit that ends in this being switched off.** With systemd's own, 200
+# connections in two seconds fail the socket until root starts it again, and
+# anybody can make those. From systemd 255 on, too many only have to wait
+# (PollLimitIntervalSec=).
+TriggerLimitIntervalSec=0
 
 [Install]
 WantedBy=sockets.target

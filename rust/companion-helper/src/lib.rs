@@ -12,6 +12,10 @@
 //! helper, and nothing it set up outlives the tunnel: the device is gone with
 //! the last descriptor of it, and its address, its route and its names with
 //! the device. So there is nothing to undo, however the user's side ends.
+//!
+//! (Whoever holds a TUN device may also tell the kernel to keep it. Companion
+//! does not, and one that somebody else has left is taken away when the next
+//! tunnel is asked for.)
 #![cfg(target_os = "linux")]
 
 pub mod protocol;

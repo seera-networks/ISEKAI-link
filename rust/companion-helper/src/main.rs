@@ -16,8 +16,10 @@ fn main() {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::FileTypeExt as _;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use anyhow::Context as _;
     use argh::FromArgs;
@@ -43,6 +45,26 @@ mod linux {
         version: bool,
     }
 
+    /// Listen at `path`, over the socket of one that has gone: stopping leaves
+    /// its own there.
+    fn listen(path: &Path) -> std::io::Result<UnixListener> {
+        match UnixListener::bind(path) {
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+                // **Only a socket that nobody answers at.** Any other file, and
+                // a helper that is running, stay as they are.
+                let left = UnixStream::connect(path)
+                    .is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+                    && std::fs::symlink_metadata(path)?.file_type().is_socket();
+                if !left {
+                    return Err(e);
+                }
+                std::fs::remove_file(path)?;
+                UnixListener::bind(path)
+            }
+            bound => bound,
+        }
+    }
+
     pub fn main() -> anyhow::Result<()> {
         let args: Args = argh::from_env();
         if args.version {
@@ -60,8 +82,7 @@ mod linux {
                 "answer the request on standard input (isekai-companion-helper.socket starts this)",
             );
         };
-        let listener =
-            UnixListener::bind(&path).with_context(|| format!("listen at {}", path.display()))?;
+        let listener = listen(&path).with_context(|| format!("listen at {}", path.display()))?;
         let anybody = std::os::unix::fs::PermissionsExt::from_mode(0o666);
         std::fs::set_permissions(&path, anybody)?;
         loop {
@@ -69,6 +90,27 @@ mod linux {
             if let Err(e) = setup::answer(&connection, &args.config) {
                 eprintln!("refused: {e:#}");
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_socket_left_behind_is_taken_over_and_nothing_else_is() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("helper.sock");
+            let first = listen(&path).unwrap();
+            assert!(listen(&path).is_err(), "one is running");
+            drop(first);
+            assert!(path.exists());
+            listen(&path).unwrap();
+
+            let file = dir.path().join("file");
+            std::fs::write(&file, "kept").unwrap();
+            assert!(listen(&file).is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), b"kept");
         }
     }
 }

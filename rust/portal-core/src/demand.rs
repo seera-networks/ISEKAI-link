@@ -382,7 +382,8 @@ impl<D: Dial> Keeper<D> {
                 }
             }
         };
-        self.closing.spawn(link.close());
+        self.closing
+            .spawn(link.close().instrument(tracing::Span::current()));
         ending
     }
 

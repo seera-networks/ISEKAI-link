@@ -69,6 +69,16 @@ mod tests {
         assert_eq!(DOMAIN, companion_helper::DOMAIN);
     }
 
+    #[tokio::test]
+    async fn a_name_found_elsewhere_is_not_found() {
+        let at = |last| ("localhost".to_owned(), IpAddr::from([127, 0, 0, last]));
+        assert_eq!(not_found(vec![at(1), at(2)]).await, [at(2)]);
+        assert_eq!(
+            for_etc_hosts(&[at(1), at(2)]),
+            "  127.0.0.1 localhost\n  127.0.0.2 localhost\n"
+        );
+    }
+
     #[test]
     fn a_name_of_ours_is_asked_for_by_the_domain() {
         let host = |name: &str| format!("[host.\"{name}\"]\nserver = \"ep:a\"\nports = {{}}\n");
@@ -85,5 +95,6 @@ mod tests {
             domains(&hosts),
             ["isekai.internal", "notisekai.internal", "wiki.corp.example"]
         );
+        assert_eq!(of(&hosts).len(), 4);
     }
 }

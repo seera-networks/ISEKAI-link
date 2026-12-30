@@ -114,7 +114,8 @@ mod tests {
         assert_eq!(Addresses::load(&path).unwrap(), kept);
 
         std::fs::write(&path, "{").unwrap();
-        assert!(Addresses::load(&path).is_err());
+        assert!(Addresses::load(&path).is_err(), "damaged");
+        assert!(Addresses::load(dir.path()).is_err(), "not a file");
     }
 
     #[test]

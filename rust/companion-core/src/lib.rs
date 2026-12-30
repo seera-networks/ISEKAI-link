@@ -21,7 +21,7 @@
 
 mod dns;
 mod engine;
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod fd;
 mod fragments;
 mod hosts;

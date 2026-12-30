@@ -180,25 +180,53 @@ fn check(request: &Request, config: &Config) -> anyhow::Result<()> {
 }
 
 fn create() -> anyhow::Result<OwnedFd> {
+    let in_use = |e: &std::io::Error| e.raw_os_error() == Some(libc::EBUSY);
+    let mut made = attach(libc::IFF_TUN_EXCL);
+    if made.as_ref().is_err_and(in_use) && remove_left_over()? {
+        made = attach(libc::IFF_TUN_EXCL);
+    }
+    made.map_err(|e| match in_use(&e) {
+        true => anyhow::anyhow!("there is a tunnel already, {INTERFACE}: is Companion running?"),
+        false => anyhow::Error::new(e).context(format!("make {INTERFACE}")),
+    })
+}
+
+/// Remove [`INTERFACE`] if nobody has it open. `false` if somebody has.
+///
+/// A device usually goes with whoever had it. One they told the kernel to keep
+/// does not, and would be in the way of every tunnel after it.
+fn remove_left_over() -> anyhow::Result<bool> {
+    // Refused while another has it.
+    let Ok(left) = attach(0) else {
+        return Ok(false);
+    };
+    // SAFETY: TUNSETPERSIST takes a number, and 0 is not to keep it.
+    let done = unsafe { libc::ioctl(left.as_raw_fd(), libc::TUNSETPERSIST as _, 0) };
+    if done < 0 {
+        return Err(std::io::Error::last_os_error()).context(format!("remove a left {INTERFACE}"));
+    }
+    eprintln!("removed an {INTERFACE} that somebody had left");
+    Ok(true)
+}
+
+/// Open [`INTERFACE`], making it if it is not there. With `IFF_TUN_EXCL`, only
+/// if it is not.
+fn attach(only: libc::c_int) -> std::io::Result<OwnedFd> {
     let device = File::options()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NONBLOCK)
         .open("/dev/net/tun")
-        .context("open /dev/net/tun")?;
+        .map_err(|e| std::io::Error::new(e.kind(), format!("open /dev/net/tun: {e}")))?;
     let mut request = named();
-    // Whole IP packets and nothing before them, and a device of our own making.
-    request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | libc::IFF_TUN_EXCL) as _;
+    // Whole IP packets, and nothing before them.
+    request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI | only) as _;
     // SAFETY: TUNSETIFF reads and writes an `ifreq`, which this is.
     let made = unsafe { libc::ioctl(device.as_raw_fd(), libc::TUNSETIFF as _, &mut request) };
-    if made < 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EBUSY) {
-            bail!("there is a tunnel already, {INTERFACE}: is Companion running?");
-        }
-        return Err(e).context(format!("make {INTERFACE}"));
+    match made {
+        0.. => Ok(device.into()),
+        _ => Err(std::io::Error::last_os_error()),
     }
-    Ok(device.into())
 }
 
 /// The address, its route with it, and up.
@@ -336,6 +364,7 @@ mod tests {
             users: vec!["nobody-has-this-name".to_owned(), "daemon".to_owned()],
             names: Vec::new(),
         };
+        assert_eq!(uid_of("root"), Some(0));
         let daemon = uid_of("daemon").expect("every Linux has one");
         assert!(config.check_user(daemon).is_ok());
         for other in [0, daemon + 1, u32::MAX] {

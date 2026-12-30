@@ -79,8 +79,8 @@ already.
 
 ## 3. Sign in and pair
 
-Companion uses `portal-client`'s key, sign-in and pairings. In the directory
-where they are to live, for each server:
+Companion uses `portal-client`'s key, sign-in and pairings, and these are made
+in the directory where they are to stay. Pair with each server:
 
 ```sh
 mkdir -p ~/.config/isekai-companion && cd ~/.config/isekai-companion
@@ -94,6 +94,7 @@ The key and the sign-in are looked for in the directory it is started from, as
 ## 4. Say which hosts there are
 
 ```sh
+cd ~/.config/isekai-companion
 isekai-companion --example-config > companion.toml
 ```
 
@@ -116,6 +117,10 @@ Two hosts may be on one server. That is also how two services get the same port.
 
 ## 5. Run it
 
+In the same directory. **The first time, it prints the privacy policy and
+exits**: read it, and if you agree, say so with `--accept-privacy-policy`. That
+is recorded, and asked again only when the policy changes.
+
 ```
 $ isekai-companion
 198.19.83.10 home.isekai.internal
@@ -127,21 +132,19 @@ $ isekai-companion
 ready
 ```
 
-The first run asks you to read and agree to the privacy policy, as every program
-here does.
-
 **A host keeps its address** from one run to the next, so it can be written down
 where a name cannot be used. They are kept in
 `~/.config/isekai-link/companion-addresses.json`. If something else on the
 machine starts to use the same /24, the hosts move to another and this is said
 at start.
 
-To have it running whenever you are signed in, put the binary at
-`~/.local/bin/isekai-companion` and:
+To have it running whenever you are signed in, once it has run by hand. From the
+root of the repository:
 
 ```sh
-mkdir -p ~/.config/systemd/user
-cp packaging/systemd/isekai-companion.service ~/.config/systemd/user/
+install -D rust/target/release/isekai-companion ~/.local/bin/isekai-companion
+install -D -m 0644 packaging/systemd/isekai-companion.service \
+    ~/.config/systemd/user/isekai-companion.service
 # A binary built from source needs LD_LIBRARY_PATH: the file says how to find it.
 systemctl --user edit --full isekai-companion
 systemctl --user enable --now isekai-companion
@@ -167,6 +170,7 @@ journalctl --user -u isekai-companion -f
 | --- | --- |
 | `reach the helper that opens the tunnel` | `systemctl status isekai-companion-helper.socket` |
 | `the helper refused: …` | what `/etc/isekai-companion.toml` does not allow, or a tunnel that is open already. `journalctl -u 'isekai-companion-helper*'` has the helper's side |
+| `what is sent to … does not go into the tunnel` | another VPN takes all traffic before this machine's own routes are looked at. Leave `198.18.0.0/15` out of it there, or turn it off |
 | `this machine does not find these hosts by name` | it has no systemd-resolved, or does not use it (`/etc/resolv.conf` should lead to `/run/systemd/resolve/stub-resolv.conf`). The lines printed for `/etc/hosts` do as well |
 | a browser does not find a host and `ping` does | the browser asks a name server of its own ("secure DNS"). Turn that off, or make an exception for the name |
 | `connection refused` | the log says why: the server cannot be reached, or does not offer the service, or the service is down |
