@@ -532,12 +532,33 @@ impl PeerDirectory {
 
     /// Open with a token already in hand.
     pub fn open_with_token(cfg: &P2pConfig, endpoint_token: &str) -> anyhow::Result<Self> {
+        Self::open_for(cfg, endpoint_token, None)
+    }
+
+    /// [`open_with_token`](Self::open_with_token) for a caller that knows how
+    /// many seconds the token has left, so that it is renewed before then.
+    ///
+    /// For a token used a second time: without this, renewal waits as long as
+    /// is safe for a token just issued, which one near its end does not have.
+    pub fn open_with_expiring_token(
+        cfg: &P2pConfig,
+        endpoint_token: &str,
+        expires_in: i64,
+    ) -> anyhow::Result<Self> {
+        Self::open_for(cfg, endpoint_token, Some(expires_in))
+    }
+
+    fn open_for(
+        cfg: &P2pConfig,
+        endpoint_token: &str,
+        expires_in: Option<i64>,
+    ) -> anyhow::Result<Self> {
         let proxy = ProxyClient::new(
             MasqueH3Transport::connect(&cfg.proxy_url)?,
             cfg.endpoint.clone(),
             endpoint_token,
         );
-        let renewal = Arc::new(spawn_token_renewal(cfg.clone(), proxy.clone(), None));
+        let renewal = Arc::new(spawn_token_renewal(cfg.clone(), proxy.clone(), expires_in));
         Ok(Self { proxy, renewal })
     }
 

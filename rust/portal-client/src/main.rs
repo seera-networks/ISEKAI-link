@@ -20,6 +20,8 @@ use anyhow::Context as _;
 use argh::FromArgs;
 use isekai_p2p::agent::{set_excluded_local_prefixes, ExcludedPrefixes};
 use isekai_p2p::P2pConfig;
+use portal_core::demand::server::{Server, ServerDialer};
+use portal_core::demand::OnDemand;
 use portal_core::server::Protocol;
 use tokio_util::sync::CancellationToken;
 
@@ -248,6 +250,17 @@ struct Args {
     /// server's services
     #[argh(option, default = "std::net::IpAddr::from([127, 0, 0, 1])")]
     bind: std::net::IpAddr,
+    /// bind the mapped ports without connecting to the server, connect when
+    /// something first uses one, and disconnect when nothing has for a while
+    /// (--idle-timeout). A server that cannot be reached is then found out by
+    /// the first use rather than at start. Needs --map and a standing grant,
+    /// so not with --capability, nor with --enroll or --agent
+    #[argh(switch)]
+    on_demand: bool,
+    /// with --on-demand, how many seconds the connection is kept with nothing
+    /// using it. Default 300
+    #[argh(option)]
+    idle_timeout: Option<u64>,
     /// stay on the relay: offer no direct-path candidate, so no direct path is
     /// probed and every byte crosses the relay. For reproducing what a session
     /// behind two unpunchable NATs does, on a machine where punching works
@@ -573,6 +586,8 @@ fn check_key_logs_alone(args: &Args) -> anyhow::Result<()> {
         ("--listener", args.listener.is_some()),
         ("--capability", args.capability.is_some()),
         ("--map", !args.map.is_empty()),
+        ("--on-demand", args.on_demand),
+        ("--idle-timeout", args.idle_timeout.is_some()),
         ("--relay-only", args.relay_only),
         ("--enroll", args.enroll),
         ("--enrollment-key-file", args.enrollment_key_file.is_some()),
@@ -650,6 +665,8 @@ fn key_log_alone(args: &Args) -> anyhow::Result<()> {
         ("--listener", args.listener.is_some()),
         ("--capability", args.capability.is_some()),
         ("--map", !args.map.is_empty()),
+        ("--on-demand", args.on_demand),
+        ("--idle-timeout", args.idle_timeout.is_some()),
         ("--relay-only", args.relay_only),
         (
             "--provisioning-key-file (or its environment variable)",
@@ -911,6 +928,7 @@ async fn run(
                 && args.pair.is_none()
                 && args.redeem.is_none()
                 && args.peer.is_none()
+                && !args.on_demand
                 && !provisioning_named,
             "--relays only measures and prints; it forwards nothing, so drop the rest of the run",
         );
@@ -1071,6 +1089,7 @@ async fn run(
         .transpose()?;
 
     let maps = maps(&args.map, args.bind)?;
+    let idle = on_demand(&args)?;
     let letting_in = args.pair.is_some() || ticket.is_some() || provisioning.is_some();
     // `--relays` forwards nothing on purpose: it is a question about the
     // network, asked before deciding to trust it with a session.
@@ -1208,6 +1227,42 @@ async fn run(
         true => portal_core::session::Routing::RelayOnly,
         false => portal_core::session::Routing::PreferDirect,
     };
+    if let Some(idle) = idle {
+        let portal_core::session::Reach::Grant { peer, .. } = reach else {
+            unreachable!("`on_demand` refuses --capability and --listener");
+        };
+        let server = OnDemand::start(
+            ServerDialer::new(
+                cfg.clone(),
+                peer.map(str::to_owned),
+                routing,
+                peers.clone(),
+                shutdown.clone(),
+            ),
+            idle,
+            shutdown.clone(),
+        );
+        if let Err(e) = start_forwards(&Via::OnDemand(server.clone()), maps, &shutdown).await {
+            shutdown.cancel();
+            server.stopped().await;
+            return Err(e);
+        }
+        println!("ready");
+        let cross_checking = keep_cross_checking(&cfg, peers);
+        // Only a signal ends this: a connection that ends is made again when
+        // something asks.
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = &mut terminate => {}
+        }
+        drop(cross_checking);
+        // Nothing to revoke or give back: `on_demand` refuses the runs that
+        // would have.
+        portal_core::shutdown::hard_exit_on_second_signal();
+        shutdown.cancel();
+        server.stopped().await;
+        return Ok(());
+    }
     // **A stop during the connect ends the connect.** `terminate_signal` is an
     // `async fn`, so nothing is registered until it is first polled, and that
     // used to be the `select!` further down. A SIGTERM during the connect met
@@ -1244,7 +1299,7 @@ async fn run(
     // leg stays reserved until the proxy expires it), and the registration
     // dropped during the unwind, which is the `RegistrationClose` this whole
     // change is about.
-    if let Err(e) = start_forwards(&connected, maps, &shutdown).await {
+    if let Err(e) = start_forwards(&Via::Connected(&connected), maps, &shutdown).await {
         connected.close().await;
         return Err(e);
     }
@@ -1253,16 +1308,7 @@ async fn run(
     // knowing how many to expect. `camera-core`'s `synthetic_server` prints the
     // same word and `ios-ffi.yml` waits on it with `grep -q '^ready$'`.
     println!("ready");
-    // **The daily cross-check with Identity** (`isekai_p2p::cross_check`),
-    // for as long as this runs. It moves the kept heads past anything the
-    // proxy withheld, for the next connect; this connection is already
-    // pinned. Aborted on the way out, so that nothing is mid-request then.
-    let cross_checking = peers.clone().map(|store| {
-        AbortOnDrop(tokio::spawn(isekai_p2p::cross_check::keep_checking(
-            isekai_p2p::enrollment::Identity::new(cfg.identity_url.clone(), cfg.identity_http3),
-            store,
-        )))
-    });
+    let cross_checking = keep_cross_checking(&cfg, peers);
 
     // **Both ways this can end without us**, and watching only one of them is
     // the worse failure: the forwarded ports stay bound over a connection that
@@ -1353,6 +1399,65 @@ async fn run(
         revoke_if_pending(task).await;
     }
     Ok(())
+}
+
+/// How long an on-demand connection is kept unused, or `None` for a run that
+/// connects at start.
+///
+/// Refuses, on the arguments alone, what connecting later cannot do.
+fn on_demand(args: &Args) -> anyhow::Result<Option<std::time::Duration>> {
+    if !args.on_demand {
+        anyhow::ensure!(
+            args.idle_timeout.is_none(),
+            "--idle-timeout is how long an --on-demand connection is kept, and this run \
+             connects at start and stays connected",
+        );
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        !args.map.is_empty(),
+        "--on-demand connects when a mapped port is used; pass at least one --map port:service",
+    );
+    anyhow::ensure!(
+        args.capability.is_none() && args.listener.is_none(),
+        "--on-demand connects again and again, and a --capability is good for one connection \
+         within seconds of being issued; pair with the server instead",
+    );
+    // **These Endpoints depend on the connection being up.** An enrolled one
+    // is retired once its token goes unrenewed for long enough, and only a
+    // connection renews it: a quiet spell would end the run's access for good.
+    // An agent's is revoked on the way out, which has to know whether it was
+    // registered, and here registering waits for the first use.
+    anyhow::ensure!(
+        !args.enroll && !args.agent,
+        "--on-demand is for a client left running under its own key, and an --enroll or --agent \
+         run's Endpoint lasts for one task; leave --on-demand out",
+    );
+    let idle = args.idle_timeout.map(std::time::Duration::from_secs);
+    anyhow::ensure!(
+        idle != Some(std::time::Duration::ZERO),
+        "--idle-timeout is in seconds, and at least 1",
+    );
+    Ok(Some(idle.unwrap_or(portal_core::demand::IDLE)))
+}
+
+/// **The daily cross-check with Identity** (`isekai_p2p::cross_check`), until
+/// what this returns is dropped.
+///
+/// It moves the kept heads past anything the proxy withheld, for the next
+/// connect; a connection already up is already pinned. Aborted on the way out,
+/// so that nothing is mid-request then.
+fn keep_cross_checking(
+    cfg: &P2pConfig,
+    peers: Option<isekai_p2p::peer_store::PeerStore>,
+) -> Option<AbortOnDrop> {
+    let store = peers?;
+    Some(AbortOnDrop(tokio::spawn(
+        isekai_p2p::cross_check::keep_checking(
+            isekai_p2p::enrollment::Identity::new(cfg.identity_url.clone(), cfg.identity_http3),
+            store,
+        ),
+    )))
 }
 
 /// Revoke the task's Endpoint if there is one, leaving it for the way out if
@@ -1859,11 +1964,19 @@ fn check_ticket(args: &Args, ticket: &str) -> anyhow::Result<isekai_p2p::agent::
     Ok(transfer)
 }
 
+/// What the mapped ports are forwarded over.
+enum Via<'a> {
+    /// The connection made at start.
+    Connected(&'a portal_core::session::Connected),
+    /// One made when a port is used (`--on-demand`).
+    OnDemand(OnDemand<Server>),
+}
+
 /// Bind each mapped port and start forwarding it.
 ///
 /// Separate so the caller can close the session when one fails; see there.
 async fn start_forwards(
-    connected: &portal_core::session::Connected,
+    via: &Via<'_>,
     maps: Vec<Mapped>,
     shutdown: &CancellationToken,
 ) -> anyhow::Result<()> {
@@ -1874,28 +1987,25 @@ async fn start_forwards(
         no_retrans,
     } in maps
     {
-        let forwarding = match protocol {
-            Protocol::Tcp => {
-                portal_core::client::forward(
-                    connected.peer.connection().clone(),
-                    local,
-                    service.clone(),
-                    shutdown.clone(),
-                )
-                .await
+        let (name, shutdown) = (service.clone(), shutdown.clone());
+        let forwarding = match (via, protocol) {
+            (Via::Connected(connected), Protocol::Tcp) => {
+                let conn = connected.peer.connection().clone();
+                portal_core::client::forward(conn, local, name, shutdown).await
             }
             // `Arc::clone` and not a binding kept here: `Connected::close`
             // drops the last one before it waits for msquic, and one held by
             // this loop would make that wait time out.
-            Protocol::Udp => {
-                portal_core::udp::forward(
-                    std::sync::Arc::clone(&connected.sessions),
-                    local,
-                    service.clone(),
-                    no_retrans,
-                    shutdown.clone(),
-                )
-                .await
+            (Via::Connected(connected), Protocol::Udp) => {
+                let sessions = std::sync::Arc::clone(&connected.sessions);
+                portal_core::udp::forward(sessions, local, name, no_retrans, shutdown).await
+            }
+            (Via::OnDemand(server), Protocol::Tcp) => {
+                portal_core::client::forward_on_demand(server.clone(), local, name, shutdown).await
+            }
+            (Via::OnDemand(server), Protocol::Udp) => {
+                let server = server.clone();
+                portal_core::udp::forward_on_demand(server, local, name, no_retrans, shutdown).await
             }
         }
         .with_context(|| format!("forward {protocol} {local} to `{service}`"))?;
@@ -2738,6 +2848,8 @@ mod tests {
             &["--task", "t"],
             &["--register"],
             &["--map", "5432:db"],
+            &["--on-demand"],
+            &["--idle-timeout", "20"],
             &["--key", "k.pem"],
         ] {
             let mut given = vec!["--check-key-logs"];
@@ -2751,6 +2863,36 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("--key-log"), "{e}");
+    }
+
+    /// What cannot connect later, and what would be accepted and do nothing,
+    /// is refused on the arguments.
+    #[test]
+    fn on_demand_needs_a_port_and_a_grant() {
+        let ask = |rest: &[&str]| {
+            on_demand(&argh::FromArgs::from_args(&["portal-client"], rest).expect("parses"))
+        };
+        let seconds = |n| Some(std::time::Duration::from_secs(n));
+        assert_eq!(ask(&["--map", "5432:db"]).unwrap(), None);
+        assert_eq!(
+            ask(&["--on-demand", "--map", "5432:db"]).unwrap(),
+            seconds(300)
+        );
+        assert_eq!(
+            ask(&["--on-demand", "--idle-timeout", "20", "--map", "5432:db"]).unwrap(),
+            seconds(20),
+        );
+        for refused in [
+            &["--on-demand"][..],
+            &["--idle-timeout", "20", "--map", "5432:db"],
+            &["--on-demand", "--idle-timeout", "0", "--map", "5432:db"],
+            &["--on-demand", "--map", "5432:db", "--listener", "pl_x"],
+            &["--on-demand", "--map", "5432:db", "--capability", "c"],
+            &["--on-demand", "--map", "5432:db", "--enroll"],
+            &["--on-demand", "--map", "5432:db", "--agent"],
+        ] {
+            assert!(ask(refused).is_err(), "{refused:?}");
+        }
     }
 
     /// `--key-log` runs alone too: what signing in to hand the history over
