@@ -71,11 +71,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_name_found_elsewhere_is_not_found() {
-        let at = |last| ("localhost".to_owned(), IpAddr::from([127, 0, 0, last]));
+        // An address for a name, as it is found there and nowhere else on any
+        // machine. `localhost` is `::1` too on some.
+        let at = |last| ("127.0.0.1".to_owned(), IpAddr::from([127, 0, 0, last]));
         assert_eq!(not_found(vec![at(1), at(2)]).await, [at(2)]);
+    }
+
+    #[test]
+    fn a_line_for_etc_hosts_has_the_address_first() {
+        let at = |name: &str, last| (name.to_owned(), IpAddr::from([198, 19, 83, last]));
         assert_eq!(
-            for_etc_hosts(&[at(1), at(2)]),
-            "  127.0.0.1 localhost\n  127.0.0.2 localhost\n"
+            for_etc_hosts(&[at("home", 1), at("wiki.corp.example", 2)]),
+            "  198.19.83.1 home\n  198.19.83.2 wiki.corp.example\n"
         );
     }
 
