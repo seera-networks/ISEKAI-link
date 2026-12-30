@@ -47,10 +47,11 @@ class AuthStore(private val context: Context) {
 
     val isSignedIn: Boolean get() = _tokens.value != null
 
-    suspend fun signIn() {
+    /** [from]: the Activity the user tapped Sign in on (see Auth0Client.logIn). */
+    suspend fun signIn(from: Context? = null) {
         _isWorking.value = true
         try {
-            store(client.logIn())
+            store(if (from != null) client.logIn(from) else client.logIn())
         } finally {
             _isWorking.value = false
         }
