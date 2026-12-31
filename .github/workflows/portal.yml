@@ -621,8 +621,12 @@ jobs:
       # else's machine, so the image is the floor it will run above: built on
       # `ubuntu-latest`, which became 26.04 on 2026-11-14, these binaries stop
       # running on the 24.04 LTS where v0.8.5's did. Pinning keeps that floor
-      # where it was, at the cost of renaming the asset to
-      # `portal-ubuntu-24.04.zip`.
+      # where it was, at the cost of renaming the asset after the image.
+      #
+      # **The x86-64 zip is built on 22.04, as the arm64 one is**, for the same
+      # floor: glibc 2.35. Built on 24.04 it needed glibc 2.38, so it did not
+      # start on Debian 12 (2.36), which is what a Chromebook's Linux runs, nor
+      # on Ubuntu 22.04. The asset is `portal-ubuntu-22.04.zip`.
       #
       # The tests stay on `ubuntu-latest` on purpose: they are the thing that
       # should meet a new image first, and they are not shipped to anybody.
@@ -637,7 +641,7 @@ jobs:
       # ran on none of them; built here the floor is glibc 2.35, so the one zip
       # runs on 22.04 and 24.04 alike. The asset is `portal-ubuntu-22.04-arm.zip`.
       matrix:
-        os: [ubuntu-24.04, ubuntu-22.04-arm, macos-15, windows-latest]
+        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     # Room for notarization, which can take up to an hour (scripts/sign-macos.sh).
     timeout-minutes: 100

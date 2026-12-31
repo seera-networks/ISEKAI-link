@@ -446,7 +446,7 @@ Wintun を選ぶ理由は、アダプタの作成がアプリから行えて別�
 - TSO/GSO は使っていない。§3.4 のとおり、いまは要らない。
 
 **リリースに含める（v0.11.0 の次から）。** プライバシーポリシーの改定（§8）は済んだ。Linux は
-`isekai-companion-ubuntu-24.04.zip`（x86-64）と `isekai-companion-ubuntu-22.04-arm.zip`（arm64）、
+`isekai-companion-ubuntu-22.04.zip`（x86-64）と `isekai-companion-ubuntu-22.04-arm.zip`（arm64）、
 Windows は `isekai-companion-windows.msi` で、どれにも `portal-client` を入れる。作るのは
 `portal.yml` の `bundle` ジョブである。
 
