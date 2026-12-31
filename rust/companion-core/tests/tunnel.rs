@@ -67,6 +67,52 @@ async fn bytes_go_to_the_service_and_back_and_each_side_finishes_by_itself() {
     assert_eq!(services.finished.load(SeqCst), 1);
 }
 
+/// **What was once allowed is never taken back.** smoltcp does that where it has
+/// to round its windows, and then cuts off the end of what was sent in the
+/// meantime. Where that ended in a FIN it took the FIN, and the service was told
+/// that it had it all.
+#[tokio::test(start_paused = true)]
+async fn all_that_was_let_in_arrives_and_then_the_end() {
+    for settings in [Settings::DESKTOP, Settings::MOBILE] {
+        let services = Services::default();
+        let (mut app, _shutdown, _) = tunnel(services, hosts(), settings);
+        let (from, mut seq) = (50_000, 1000_u32);
+        // An MSS of 1460, and windows scaled by 8.
+        let options = [2, 4, 5, 0xb4, 1, 3, 3, 8];
+        app.send(&tcp_with(from, STUCK, seq, 0, SYN, &options, &[]));
+        let answer = app.packet().await;
+        let (flags, theirs, _) = read_tcp(&answer);
+        assert_eq!(flags, SYN | ACK);
+        let scale = window_scale(&answer);
+        let ack = theirs.wrapping_add(1);
+        seq += 1;
+
+        // The first shows what there is room for.
+        app.send(&tcp_with(from, STUCK, seq, ack, ACK, &[], &[1; 1460]));
+        seq += 1460;
+        let answer = app.packet().await;
+        let mut edge = read_tcp(&answer).2 + window(&answer, scale);
+        loop {
+            // All there is room for, and then the end.
+            let room = edge - seq;
+            let last = room <= 1460;
+            let data = vec![1; room.min(1460) as usize];
+            let flags = if last { ACK | FIN } else { ACK };
+            app.send(&tcp_with(from, STUCK, seq, ack, flags, &[], &data));
+            seq += data.len() as u32 + u32::from(last);
+            let answer = app.packet().await;
+            let (_, _, acked) = read_tcp(&answer);
+            assert_eq!(acked, seq, "all of it was taken");
+            if last {
+                break;
+            }
+            let now = acked + window(&answer, scale);
+            assert!(now >= edge, "{} bytes were taken back", edge - now);
+            edge = now;
+        }
+    }
+}
+
 /// The application's side is over long before the service has taken it all:
 /// longer than smoltcp remembers a connection that has ended.
 #[tokio::test(start_paused = true)]
