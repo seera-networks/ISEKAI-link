@@ -1,6 +1,6 @@
 # ISEKAI link Privacy Policy
 
-Version: 2026-12-31
+Version: 2027-01-01
 
 ## 1. Who we are
 
@@ -403,9 +403,9 @@ reasons.
 - **Where the servers are**: our Identity API runs in Japan (the Tokyo
   Region of Amazon Web Services), the server that sets up connections in Japan
   (Tokyo), and our relay servers in Japan (Tokyo) and the United States (San
-  Jose, California), on equipment operated by cloud providers. Those providers do not handle our personal data.
-  A connection that goes through a relay uses the one the service assigns to
-  it, which may be in either country.
+  Jose, California), on equipment operated by cloud providers. Those providers
+  do not handle our personal data. A connection that goes through a relay uses
+  the one the service assigns to it, which may be in either country.
 - **Countries in which personal data is handled**: the information in sections
   3.2 to 3.5 and 3.7 is handled in Japan and, for connections that go through our relay
   in the United States, in **the United States**. The account information in
