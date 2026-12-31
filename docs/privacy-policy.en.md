@@ -1,6 +1,6 @@
 # ISEKAI link Privacy Policy
 
-Version: 2026-12-19
+Version: 2026-12-31
 
 ## 1. Who we are
 
@@ -20,17 +20,20 @@ Two families of application, and the Identity API and relay (proxy) servers
 they both connect to.
 
 - **ISEKAI camera** — the camera application (camera-server), the desktop
-  viewer (camera-client) and the iOS viewer.
+  viewer (camera-client) and the iOS and Android viewers.
 - **ISEKAI portal** — the server that offers a service (portal-server) and the
   client that maps a local port onto it (portal-client), including the
   unattended uses of them: a CI job that enrols with a key, and an agent run
-  authorised by an entitlement. This includes two Android apps: ISEKAI
-  Companion, which keeps a connection to your portal server open so that
-  other apps on the phone can reach a service on it, and ISEKAI LocalLine,
-  which chats with a language model (LLM) server you run, reached through
-  portal.
+  authorised by an entitlement. The two applications below are part of ISEKAI
+  portal as well.
+- **ISEKAI Companion** (a portal application, for Android, Linux and Windows)
+  lets the other applications on a device use the services of your portal
+  server. On Android they appear as ports on the device; on Linux and Windows,
+  as hosts at the end of a tunnel inside the device (section 5).
+- **ISEKAI LocalLine** (a portal application, for Android) chats with a
+  language model (LLM) server you run, reached through portal.
 
-Where something below applies to only one of the two, it says so.
+Where something below applies to only one of camera and portal, it says so.
 
 ## 3. What we collect
 
@@ -49,9 +52,27 @@ Registering a device sends the following to our Identity API:
 
 - the device's public key, and the device identifier derived from it
   (Endpoint ID)
-- a device name (`camera-server`, `camera-client`, `ios-camera-client`,
-  `portal-server` or `portal-client` by default, or whatever you set)
+- a device name (`camera-server`, `camera-client`, `portal-server`,
+  `portal-client` or `portal-client-android` by default; for the Android viewer,
+  the manufacturer and model of the device; for the iOS viewer, the name the
+  device has in its settings, which may be one you gave it; or whatever you set)
 - the times of registration and of each token issued
+
+If you issue a "key history" for a device, that is sent to our Identity API and
+to the server that brokers connections as well. It is what lets those you have
+paired with confirm that it is still the same device after its key has been
+replaced.
+
+- It holds the device's public keys, a hash that stands for the next key, and
+  signatures. It holds no private key, no name of yours and no device name.
+- We hand it to whoever is connecting to the device. **The Identity API also
+  gives it, without authentication, to anyone who knows the device
+  identifier.** That is so the other side can check that we are not holding
+  part of it back.
+- The applications ask the Identity API for the key history of each device you
+  have paired with, when pairing and about once a day after that. What is sent
+  is that device's identifier, with nothing that identifies your account or
+  your own device.
 
 For portal, a device may instead be registered by an unattended job rather than
 by a person at a keyboard. Where it is, we also receive:
@@ -67,10 +88,18 @@ When traffic passes through the relay, our servers handle:
 
 - **IP addresses and port numbers.** To establish a direct path, the service
   observes the public address your device appears from and tells the other side
-  what it is. This is inherent to how the connection is made.
+  what it is. This is inherent to how the connection is made. An address of
+  the device itself, which may be one on your local network, may also be given
+  to the other side. That is sent inside the encrypted connection between the
+  two devices, and we cannot read it.
+- how long each relay server takes to answer your device, and whether it was
+  reached over IPv4 or IPv6, which is used to choose a relay near you
 - connection identifiers, listener identifiers, grants, pairing codes and
   tickets
-- operational records such as connection start and end times and traffic volume
+- operational records such as connection start and end times and traffic
+  volume. For an application that connects only when needed, as ISEKAI
+  Companion on Linux and Windows does, the start and end times broadly reflect
+  when you used a service
 
 For portal we additionally hold, for an organization that uses one:
 
@@ -96,8 +125,11 @@ How we handle both is set out in section 5.
 ### 3.5 Logs
 
 We keep operational logs, including the connection information above, to
-investigate faults. Diagnostic logging that you switch on in an application is
-shown and kept on that device only, and is not sent to us.
+investigate faults. What an application logs on your device, including any
+diagnostic logging that you switch on, is shown and kept on that device only,
+and is not sent to us. ISEKAI Companion's log may be kept in the log of the
+operating system (the systemd journal on Linux, the event log on Windows), and
+includes such things as the name of a service that a connection was refused to.
 
 ### 3.6 What we do not collect
 
@@ -144,6 +176,10 @@ connections is sent.
 - The totals are statistics with combinations of few reports left out, in a
   form that identifies no person or device. We may publish them as figures on
   how ISEKAI link is used.
+- ISEKAI Companion on Linux and Windows is treated as one with the same user's
+  `portal-client`: it is counted as `portal-client`, and whether it shares
+  follows what you chose there. The addresses inside the tunnel and the names of
+  the hosts and services you set up are not sent.
 - Unattended jobs (agent runs, registration from CI) send nothing and keep no
   counts on the device, whatever was chosen.
 - When you stop sharing, the values not yet sent are deleted from the device.
@@ -210,6 +246,29 @@ it.** A service with no password of its own is reached by whoever you let in,
 exactly as if it were exposed; the tunnel protects the transport and says
 nothing about what is at the end of it.
 
+### ISEKAI Companion's tunnel (Linux and Windows)
+
+On Linux and Windows, ISEKAI Companion makes a tunnel inside the device, with
+the virtual network support of the operating system. **It is not a VPN service
+of the usual kind, which takes all of your internet traffic through the
+provider's servers.**
+
+- **Only traffic to the hosts you set up goes through the tunnel.** All other
+  traffic of the device goes the way it always did, and neither ISEKAI Companion
+  nor we handle it.
+- What goes through the tunnel reaches the portal server you paired with as a
+  portal forward, as described above. What passes through our relay is
+  ciphertext we cannot read, including which service it is for.
+- **The only name lookups ISEKAI Companion receives are those for
+  `isekai.internal`, for the names you set up and the administrator allows, and
+  for names under these.** It answers them on the device, and sends them neither
+  to us nor to the portal server.
+- We do not sell what goes through the tunnel, where it goes, or those name
+  lookups, use them for advertising, or provide them to third parties.
+- **Every application and every user of the device can reach the hosts you set
+  up.** A page open in a browser can also cause a connection to be made. Where a
+  service needs protecting, give it authentication of its own.
+
 ## 6. Sharing, processors and transfers abroad
 
 ### 6.1 Processors
@@ -248,6 +307,8 @@ transferred to any third party in a foreign country.**
 | Account information | until you close your account |
 | Device registrations | until you remove the device |
 | Connection logs | 3 years from collection |
+| How long relay servers take to answer, and whether over IPv4 or IPv6 | about 1 hour from measurement |
+| A device's key history (section 3.2) | kept without a set period; no longer given out by the Identity API once you remove the device |
 | Video, and what a portal forwards | not retained — relayed only |
 | Records of which unattended job registered which device | 3 years from collection |
 | Usage statistics reports (section 3.7) | 90 days from the day they cover |
@@ -259,8 +320,12 @@ The following is stored on your device and not sent to us:
 
 - the device's private key, a long-lived secret that must not be shared
 - the private key used to encrypt the video connection, likewise
-- the device identifier (Endpoint ID) of each camera or portal server you have
-  paired with
+- if you issued a key history, the next key, encrypted with a password you
+  chose. The password is not stored
+- the list of cameras and portal servers you have paired with, and how far the
+  key history of each has been checked. Their device identifiers (Endpoint IDs)
+  themselves are sent to our servers when you connect and when a key history is
+  asked for
 - your Auth0 access and refresh tokens
 - settings such as which servers to connect to
 - your agreement to this policy, and which version of it you agreed to
@@ -270,6 +335,10 @@ The following is stored on your device and not sent to us:
 - for portal: the list of services a portal-server offers and the addresses
   behind them, the policy a gateway is willing to apply, and any key or ticket
   you were given to let a job in
+- for ISEKAI Companion on Linux and Windows: the names of the hosts you set up,
+  the server and services each stands for, and the address each has inside the
+  tunnel; and, as set by the administrator, the user names of those who may use
+  the tunnel and the names allowed
 
 In addition, if you choose to share usage statistics, the daily values not yet
 sent are stored on the device. Unlike everything listed above, those are sent
@@ -343,7 +412,8 @@ involvement of a parent or guardian.
 
 If we change this policy we will update its version, and applications will ask
 for your agreement again the next time they start. For the portal programs,
-which have no window, that means printing the policy and refusing to run until
+which have no window (ISEKAI Companion on Linux and Windows among them), that
+means printing the policy and refusing to run until
 `--accept-privacy-policy` is passed again. We will give notice of significant
 changes by other means as well.
 
