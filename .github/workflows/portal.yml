@@ -535,29 +535,6 @@ jobs:
         run: |
           Get-WinEvent -ProviderName 'ISEKAI Companion' -Oldest -ErrorAction SilentlyContinue |
             Format-List TimeCreated, LevelDisplayName, Message
-      # TEMPORARY, for trying the real programs in a VM. Not to be merged.
-      - name: TEMPORARY release build
-        timeout-minutes: 25
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo build --release -p companion -p companion-helper -p portal-client
-          cargo test --release --no-run -p companion --test tunnel
-          ..\scripts\bundle-apps.ps1 target\release target\dist companion isekai-companion portal-client companion-helper
-          ..\scripts\fetch-wintun.ps1 target\dist\companion
-          copy (dir -Recurse target/release/build -Filter tunnel-*.exe | select -First 1).FullName target/dist/companion/tunnel.exe
-          ..\packaging\windows\install.ps1 -From target\dist\companion -User $env:USERNAME -HostName wiki.corp.example
-          foreach ($n in 1..4) { foreach ($mtu in 65535, 1500, 9000, 9000, 1500, 65535) {
-            $env:COMPANION_MTU = $mtu
-            "mtu ${mtu}: " + (target/dist/companion/tunnel.exe --ignored --nocapture | sls 'Mbit')
-          } }
-          ../packaging/windows/uninstall.ps1
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: companion-windows-try
-          path: rust/target/dist/companion
-          retention-days: 3
 
   # ------------------------------------------------------------------ Release
   #
