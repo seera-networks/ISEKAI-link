@@ -311,7 +311,7 @@ transferred to any third party in a foreign country.**
 | How long relay servers take to answer, and whether over IPv4 or IPv6 | about 1 hour from measurement |
 | A device's key history (section 3.2) | kept without a set period; no longer given out by the Identity API once you remove the device |
 | Video, and what a portal forwards | not retained — relayed only |
-| Records of which unattended job registered which device | 3 years from collection |
+| Records of which unattended job registered which device (section 3.2) | kept without a set period, as part of the device registration (see below) |
 | Usage statistics reports (section 3.7) | 90 days from the day they cover |
 | Usage statistics totals (with combinations of few reports left out, identifying no person or device; section 3.7) | kept without a set period |
 
@@ -319,7 +319,9 @@ transferred to any third party in a foreign country.**
 do not delete its registration.** We go on keeping the device's public key, its
 identifier and name, the identifier of the user who registered it, and the times
 of registration and of tokens issued, together with when and why it was
-disabled. Keeping the service secure requires this:
+disabled. For a device that an unattended job registered, that includes which
+key admitted it, the identity the job presented and the label the job gave.
+Keeping the service secure requires this:
 
 - to prevent the key of a disabled device from being registered and used again
 - to be able to establish afterwards, if a key leaks or is misused, which device
