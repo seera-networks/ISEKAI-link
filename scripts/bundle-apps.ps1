@@ -13,6 +13,10 @@ produces and never installs. It lives under cargo's output with a build hash in
 the path, so it is searched for rather than named — and a bundle without it
 fails at startup on the first machine that is not the one that built it.
 
+Nor the C and C++ runtime, `vcruntime140.dll` and those beside it, which Windows
+does not come with. Many machines have it from some other program, and every one
+that builds has it.
+
 Anything else an app needs on top of this — the camera apps' OpenCV, for
 instance — is that workflow's business to copy in afterwards.
 
@@ -45,12 +49,22 @@ $msquic = Get-ChildItem -Path (Join-Path $ReleaseDir 'build') -Recurse -Filter m
 if (-not $msquic) { throw "msquic.dll not found under $ReleaseDir/build" }
 Copy-Item $msquic.FullName $stage
 
+# From the files Visual Studio has for passing on, and not System32's.
+$vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+$vs = & $vswhere -products * -latest -property installationPath
+$runtime = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" |
+    Sort-Object { $_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
+if (-not $runtime) { throw "vcruntime140.dll not found in $vs" }
+Copy-Item (Join-Path $runtime.DirectoryName '*.dll') $stage
+
 # The bundle is meant to run somewhere else, and the machine that built it
 # cannot answer whether it will — every DLL is installed here. So this asks the
-# question that does not depend on the machine: is msquic.dll actually in the
+# question that does not depend on the machine: are they actually in the
 # directory the loader will look in first?
-if (-not (Test-Path (Join-Path $stage 'msquic.dll'))) {
-    throw "the bundle has no msquic.dll; it would fail to start elsewhere"
+foreach ($dll in 'msquic.dll', 'vcruntime140.dll') {
+    if (-not (Test-Path (Join-Path $stage $dll))) {
+        throw "the bundle has no $dll; it would fail to start elsewhere"
+    }
 }
 
 Write-Host "bundled into ${stage}:"

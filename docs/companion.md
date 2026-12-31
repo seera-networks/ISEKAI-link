@@ -54,7 +54,7 @@ cd rust
 cargo build --release -p companion -p companion-helper -p portal-client
 ```
 
-On Windows the programs need two libraries beside them. In PowerShell, this puts
+On Windows the programs need some libraries beside them. In PowerShell, this puts
 all of it in `rust\target\dist\companion`, and lets it be found from this window:
 
 ```powershell

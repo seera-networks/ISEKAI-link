@@ -363,11 +363,18 @@ Wintun を選ぶ理由は、アダプタの作成がアプリから行えて別�
 いる。Wintun の保守が止まったら、`PacketIo` の実装として tap-windows6 を足して乗り換える。
 その場合は、ドライバのインストーラと GPLv2 の表示が要る。
 
+**実装した（P6 の前半）。** 使い方は
+[`docs/companion.md`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md)
+にある。残りは MSI である。
+
 - Wintun のアダプタの作成には管理者権限が要るので、ヘルパーを **Windows サービス**にする。
 - Linux や macOS のように TUN を本体へ渡すことが簡単にはできない。サービスがパケットを読み書き
-  し、**名前付きパイプ**で本体とやりとりする。パイプには接続元の利用者だけを許す ACL を付ける。
+  し、**名前付きパイプ**で本体とやりとりする。パイプの ACL は、管理者が `helper.toml` の `users` に
+  書いた利用者だけを許す。管理者でも、書いていなければ開けない。
   **共有メモリに替える必要はない**（下記の実測）。
-- `wintun.dll` はリポジトリに入れず、リリースのビルド時に取得して SHA-256 を照合する。
+- `wintun.dll` はリポジトリに入れず、`scripts/fetch-wintun.ps1` で取得して SHA-256 を照合する。
+- **設定は `C:\Program Files\ISEKAI Companion\helper.toml` に置く。** `%ProgramData%` では、一般の
+  利用者が先にファイルを作れてしまう。
 - **アダプタは、本体がつながっている間だけ作る。** 作成は 2 回目以降 0.15〜1.2 秒で済み、本体が
   異常終了しても、パイプが切れたことをきっかけに全部片付けられる。
 - **パイプの名前は `ProtectedPrefix\Administrators` の下に置く。** 普通の名前だと、サービスの停止中に
@@ -377,8 +384,15 @@ Wintun を選ぶ理由は、アダプタの作成がアプリから行えて別�
 - **実ホスト名の登録には管理者の承認を要る形にする。** NRPT の規則は端末の全利用者に効く。一般の
   利用者が任意の名前を登録できると、他人の通信先を差し替えられる。`*.isekai.internal` は承認なしでよい。
 - **グループポリシーで NRPT が配られている端末では、こちらの規則が無視される。** 会社の管理下の
-  PC で起こりうる。その場合は `hosts` ファイルに書く（動くことは確かめた）。
-- 配布は MSI にする。サービスの登録と削除が要るためである。いまの zip では足りない。
+  PC で起こりうる。その場合は `hosts` ファイルに書く（動くことは確かめた）。ヘルパーがこれを見つけると、
+  本体は `hosts` に書く行を表示する。
+- **名前の規則は、再起動で消える種類のレジストリキーに書く。** 電源が突然切れても残らない。
+- **規則を足したときと消したときに、Windows の名前解決のキャッシュを消す。** 「その名前はない」という
+  答えも覚えられるので、消さないと、起動前に引いた名前がしばらく使えない。
+- **トンネルのアドレスをドメインの DNS に登録させない。** 登録されると、その PC を名前で探した他の
+  機器が、届かないアドレスへ案内される。
+- 配布は MSI にする。サービスの登録と削除が要るためである。いまの zip では足りない。**まだない。**
+  それまでは `packaging/windows/` のスクリプトで登録し、削除する。
 
 **P0 (d) の試作で、この構成が成り立つことを確かめた（2026-12-29）。** 管理者でない利用者が、
 サービスとパイプ越しに HTTP、DNS、UDP を使えた。本体やサービスを強制終了しても、アダプタ、
@@ -498,8 +512,8 @@ Wintun を選ぶ理由は、アダプタの作成がアプリから行えて別�
 rust/
   portal-core/              demand（オンデマンド接続）を追加。TCP と UDP の口を一般化
   companion-core/           【新】振り分け、TCP、UDP、DNS、ICMP、アドレス表、PacketIo
-  companion/                【新】デスクトップの本体。まず CLI、次に GUI（eframe）。いまは Linux のみ
-  companion-helper/         【新】特権ヘルパー（Windows / Linux / macOS）。いまは Linux のみ
+  companion/                【新】デスクトップの本体。まず CLI、次に GUI（eframe）。いまは Linux と Windows
+  companion-helper/         【新】特権ヘルパー（Windows / Linux / macOS）。いまは Linux と Windows
   portal-client-ffi/        トンネル用の口を追加（Android と iOS）
 android/companion/          VpnService を追加
 ios/IsekaiCompanion/        【新】アプリと Packet Tunnel 拡張
@@ -541,7 +555,7 @@ ios/IsekaiCompanion/        【新】アプリと Packet Tunnel 拡張
 | **P4** | **Android** 版。localhost 方式と切り替えられるようにする | 実機で Lemonade Mobile が動く。他の通信に影響しない |
 | **P5** | **iOS** 版。TestFlight で配る | 実機で、アプリを閉じて 24 時間後にも使える。メモリが上限内 |
 | **S1** | **App Store に提出**。§6.6 の残りを揃える | 公開される |
-| **P6** | **Windows** 版（サービス、NRPT、MSI） | 管理者でない利用者が使える。削除すると何も残らない |
+| **P6** | **Windows** 版（サービス、NRPT、MSI）。**サービスと NRPT は実装済み**。残りは MSI と、§10 の実機の確認 | 管理者でない利用者が使える。削除すると何も残らない |
 | **P7** | **macOS** 版（LaunchDaemon、`/etc/resolver`、公証） | 同上 |
 | **P8** | デスクトップの GUI | 設定、状態の表示、通知が画面でできる |
 
@@ -570,11 +584,11 @@ ios/IsekaiCompanion/        【新】アプリと Packet Tunnel 拡張
 - 送信元が不正なパケットを捨てること。パケット解釈の fuzz（いまは、正しいパケットを乱数で壊した
   20 万個を毎回流している。カバレッジを見ながら探す本格的な fuzz ではない）。
 
-**自動（P3 から CI で、Linux のみ）**
+**自動（CI で、Linux と Windows）**
 
-- 実際のヘルパーを systemd のユニットごと入れ、TUN と systemd-resolved を使って、名前の解決、
-  HTTP、UDP、接続拒否、終了後に何も残らないことを確かめる。サーバは同じプロセスの中の QUIC
-  サーバで、本番にはつながらない。
+- 実際のヘルパーを入れ（Linux は systemd のユニット、Windows は `install.ps1`）、本物のトンネルと OS の
+  名前解決を使って、名前の解決、HTTP、UDP、接続拒否、終了後に何も残らないことを確かめる。サーバは
+  同じプロセスの中の QUIC サーバで、本番にはつながらない。
 
 **実機（各 OS の完了条件）**
 

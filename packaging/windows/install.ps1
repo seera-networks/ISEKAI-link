@@ -44,10 +44,14 @@ if ($running) {
 }
 New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item (Join-Path $From 'companion-helper.exe'), (Join-Path $From 'wintun.dll') $dir
+# The C runtime, for a machine that has none. scripts/bundle-apps.ps1 puts it there.
+$runtime = Join-Path $From 'vcruntime140.dll'
+if (Test-Path $runtime) { Copy-Item $runtime $dir }
+& $exe --version
+if ($LASTEXITCODE) { throw "$exe does not run. Does this machine have vcruntime140.dll?" }
 
 if (-not (Test-Path $config)) {
     $text = (& $exe --example-config) -join "`n"
-    if ($LASTEXITCODE) { throw 'the helper does not run' }
     # In single quotes, in which a backslash is one.
     $users = ($User | ForEach-Object { "'$_'" }) -join ', '
     $names = -join ($HostName | ForEach-Object { "`n  '$_'," })
