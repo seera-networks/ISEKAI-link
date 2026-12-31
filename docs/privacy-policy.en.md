@@ -400,10 +400,10 @@ reasons.
   them where needed.
 - **Personnel**: those who handle personal data are informed of what handling
   it requires of them.
-- **Where the servers are**: our Identity API runs in Japan (Ishikari), the
-  server that sets up connections in Japan (Tokyo), and our relay servers in
-  Japan (Tokyo) and the United States (San Jose, California), on equipment
-  operated by cloud providers. Those providers do not handle our personal data.
+- **Where the servers are**: our Identity API runs in Japan (the Tokyo
+  Region of Amazon Web Services), the server that sets up connections in Japan
+  (Tokyo), and our relay servers in Japan (Tokyo) and the United States (San
+  Jose, California), on equipment operated by cloud providers. Those providers do not handle our personal data.
   A connection that goes through a relay uses the one the service assigns to
   it, which may be in either country.
 - **Countries in which personal data is handled**: the information in sections
