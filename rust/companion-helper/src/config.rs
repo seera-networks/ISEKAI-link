@@ -65,6 +65,31 @@ pub const EXAMPLE: &str = example!(
      # quotes where there is a backslash: 'CORP\\alice'.\n"
 );
 
+/// [`EXAMPLE`], with these in it. Both are lists with commas, and may be empty.
+pub fn filled_in(users: &str, names: &str) -> anyhow::Result<String> {
+    let listed = |list: &str| -> Vec<String> {
+        let all = list.split(',').map(str::trim);
+        all.filter(|one| !one.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let names = listed(names);
+    for name in &names {
+        let one = Config {
+            names: vec![name.clone()],
+            ..Config::default()
+        };
+        one.check_name(name.trim_end_matches('.').to_ascii_lowercase().as_str())?;
+    }
+    // As TOML has them, whatever is in them.
+    let quoted = |list: Vec<String>| list.into_iter().map(toml::Value::String);
+    let users: Vec<_> = quoted(listed(users)).map(|one| one.to_string()).collect();
+    let names: String = quoted(names).map(|one| format!("\n  {one},")).collect();
+    Ok(EXAMPLE
+        .replace("\nusers = []", &format!("\nusers = [{}]", users.join(", ")))
+        .replace("\nnames = [", &format!("\nnames = [{names}")))
+}
+
 impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let text = std::fs::read_to_string(path).with_context(|| {
@@ -149,6 +174,23 @@ mod tests {
         let example: Config = toml::from_str(EXAMPLE).unwrap();
         assert_eq!(example, Config::default());
         assert!(toml::from_str::<Config>("user = [\"a\"]").is_err());
+    }
+
+    #[test]
+    fn what_is_filled_in_is_what_is_read() {
+        let read =
+            |users, names| -> Config { toml::from_str(&filled_in(users, names).unwrap()).unwrap() };
+        assert_eq!(filled_in("", " , ").unwrap(), EXAMPLE);
+        let config = read(
+            "CORP\\alice, o'brien,,a\"b",
+            "wiki.corp.example,Lab.Example.",
+        );
+        assert_eq!(config.users, ["CORP\\alice", "o'brien", "a\"b"]);
+        assert_eq!(config.names, ["wiki.corp.example", "Lab.Example."]);
+        assert!(config.check_name("a.lab.example").is_ok());
+        for bad in ["*.corp.example", "https://wiki.corp.example", "a b", "."] {
+            assert!(filled_in("alice", bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

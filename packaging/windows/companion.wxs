@@ -1,0 +1,214 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ISEKAI Companion for Windows. scripts/build-msi.ps1 makes the MSI of it, and
+  docs/companion.md says how to use that.
+
+  Does what install.ps1 does for the helper, and has Companion itself with it.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall">
+  <!-- UpgradeCode is what a later version finds this one by. **Never another.** -->
+  <Package Name="ISEKAI Companion" Manufacturer="Seera Networks" Version="$(Version)"
+           UpgradeCode="1D9E2D0A-6E1B-4E3F-9C55-0B8A7C6D2F41" Scope="perMachine">
+    <SummaryInformation Description="ISEKAI Companion $(Version)" />
+    <!-- Not a second one beside it, for a build of the same version. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A later version of ISEKAI Companion is installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/seera-networks/ISEKAI-link" />
+    <Property Id="ARPHELPLINK"
+              Value="https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- **No program is ended for this.** Companion ends by itself when the helper
+         is stopped, and a file that is still in use is seen to at the next restart.
+         Windows would otherwise end whatever has one open, without a word where
+         nothing is asked, or give up on removing this. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+
+    <Property Id="BUILD">
+      <RegistrySearch Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber" Type="raw" />
+    </Property>
+    <!-- What msquic runs on. -->
+    <Launch Condition="Installed OR BUILD &gt;= 17763"
+            Message="ISEKAI Companion needs Windows 10 version 1809, Windows Server 2019, or later." />
+
+    <!-- For who may have a tunnel, and the real host names it may have: lists with
+         commas. Used where there is no helper.toml yet. -->
+    <Property Id="USERS" Secure="yes" />
+    <Property Id="HOSTNAMES" Secure="yes" />
+    <Property Id="HAD_CONFIG" Secure="yes">
+      <DirectorySearch Id="Before" Path="[ProgramFiles64Folder]ISEKAI Companion">
+        <FileSearch Name="helper.toml" />
+      </DirectorySearch>
+    </Property>
+
+    <!-- **Where only administrators can write**, as the helper runs as SYSTEM. -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="ISEKAI Companion" />
+    </StandardDirectory>
+
+    <Feature Id="Companion" Title="ISEKAI Companion">
+      <ComponentRef Id="Helper" />
+      <ComponentRef Id="Path" />
+      <ComponentRef Id="Log" />
+      <ComponentGroupRef Id="Programs" />
+    </Feature>
+
+    <!-- Everything scripts/bundle-apps.ps1 and fetch-wintun.ps1 have put there. -->
+    <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
+      <Files Include="$(From)\**">
+        <Exclude Files="$(From)\companion-helper.exe" />
+      </Files>
+    </ComponentGroup>
+
+    <Component Id="Helper" Directory="INSTALLFOLDER">
+      <File Id="Helper.exe" Source="$(From)\companion-helper.exe" KeyPath="yes" />
+      <ServiceInstall Name="IsekaiCompanionHelper" DisplayName="ISEKAI Companion helper"
+                      Description="Opens ISEKAI Companion's tunnel for the users named in [INSTALLFOLDER]helper.toml"
+                      Type="ownProcess" Start="auto" ErrorControl="normal" Arguments="--service">
+        <!-- Should it crash, to remove the names it has left, and to be asked
+             again. -->
+        <util:ServiceConfig FirstFailureActionType="restart" SecondFailureActionType="restart"
+                            ThirdFailureActionType="restart" RestartServiceDelayInSeconds="5"
+                            ResetPeriodInDays="1" />
+      </ServiceInstall>
+      <ServiceControl Id="Stop" Name="IsekaiCompanionHelper" Stop="both" Remove="uninstall"
+                      Wait="yes" />
+      <!-- Not waited for. An installer would undo all of it for a helper.toml with
+           a mistake in it, and say that it lacks the rights to start a service. -->
+      <ServiceControl Id="Start" Name="IsekaiCompanionHelper" Start="install" Wait="no" />
+      <!-- For an application to hear that a UDP port is refused, instead of
+           waiting: Windows Firewall drops what says so. Nothing but that, and only
+           from the range that tunnels are in. One that is there is left alone, by a
+           repair or after install.ps1: WiX fails to change a rule for ICMP. -->
+      <fw:FirewallException Id="Unreachable" Name="ISEKAI Companion (port unreachable)"
+                            Protocol="1" IcmpTypesAndCodes="3:3" Profile="all"
+                            OnUpdate="doNothing">
+        <fw:RemoteAddress Value="198.18.0.0/15" />
+      </fw:FirewallException>
+    </Component>
+
+    <!-- So that `isekai-companion` is found. -->
+    <Component Id="Path" Directory="INSTALLFOLDER" Guid="6B0C6F0B-3C1E-4F0B-8C0F-2E1B7C5A9D12">
+      <CreateFolder />
+      <!-- One that was there before this is not removed otherwise. -->
+      <RemoveFolder Id="Folder" On="uninstall" />
+      <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set"
+                   System="yes" />
+    </Component>
+
+    <!-- What the service says is in the Application log. Windows needs a file that
+         has the text of its event, and that of EventCreate.exe is whatever was
+         logged. -->
+    <Component Id="Log" Directory="INSTALLFOLDER">
+      <RegistryKey Root="HKLM"
+                   Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\ISEKAI Companion">
+        <RegistryValue Name="EventMessageFile" Type="expandable" KeyPath="yes"
+                       Value="%SystemRoot%\System32\EventCreate.exe" />
+        <RegistryValue Name="TypesSupported" Type="integer" Value="7" />
+      </RegistryKey>
+    </Component>
+
+    <!-- **helper.toml is not the installer's**: it stays when a later version
+         replaces this one, and goes when nothing does. -->
+    <CustomAction Id="NewConfig" FileRef="Helper.exe" Execute="deferred" Impersonate="no"
+                  ExeCommand="--new-config --users &quot;[USERS]&quot; --names &quot;[HOSTNAMES]&quot;" />
+    <CustomAction Id="UndoNewConfig" FileRef="Helper.exe" Execute="rollback" Impersonate="no"
+                  ExeCommand="--clean-up" Return="ignore" />
+    <!-- The driver stays if another program uses it, such as a VPN. -->
+    <CustomAction Id="CleanUp" FileRef="Helper.exe" Execute="deferred" Impersonate="no"
+                  ExeCommand="--clean-up" Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="UndoNewConfig" Before="NewConfig" Condition="NOT Installed AND NOT HAD_CONFIG" />
+      <Custom Action="NewConfig" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="CleanUp" After="DeleteServices"
+              Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <!-- Whoever starts it by hand means it for themselves. One that asks nothing,
+         as on many machines at once, lets nobody in unless told to. -->
+    <SetProperty Id="USERS" Value="[%USERDOMAIN]\[LogonUser]" Sequence="ui" After="AppSearch"
+                 Condition="NOT USERS AND NOT HAD_CONFIG AND NOT Installed" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="Next, in a new terminal: sign in, pair with a server, and say which hosts there are. How is in docs/companion.md of github.com/seera-networks/ISEKAI-link, from its step 3 on." />
+
+    <UI Id="CompanionUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+
+      <Dialog Id="WhoDlg" Width="370" Height="270" Title="[ProductName] Setup">
+        <Control Id="BannerBitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="no"
+                 Text="WixUI_Bmp_Banner" />
+        <Control Id="BannerLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Title" Type="Text" X="15" Y="6" Width="280" Height="15" Transparent="yes"
+                 NoPrefix="yes" Text="{\WixUI_Font_Title}Who may use it" />
+        <Control Id="Description" Type="Text" X="25" Y="23" Width="280" Height="15"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="Both can be changed later, in helper.toml." />
+
+        <Control Id="UsersLabel" Type="Text" X="20" Y="58" Width="330" Height="12" NoPrefix="yes"
+                 Text="Users who may open the tunnel, with commas between them:" />
+        <Control Id="Users" Type="Edit" X="20" Y="72" Width="330" Height="16" Property="USERS"
+                 Text="{250}" />
+        <Control Id="UsersNote" Type="Text" X="20" Y="91" Width="330" Height="24" NoPrefix="yes"
+                 Text="Nobody else can, not even an administrator. Every user of this machine can use the services that are reached through it." />
+
+        <Control Id="NamesLabel" Type="Text" X="20" Y="128" Width="330" Height="12" NoPrefix="yes"
+                 Text="Real host names a tunnel may answer for (optional), with commas:" />
+        <Control Id="Names" Type="Edit" X="20" Y="142" Width="330" Height="16"
+                 Property="HOSTNAMES" Text="{250}" />
+        <Control Id="NamesNote" Type="Text" X="20" Y="161" Width="330" Height="48" NoPrefix="yes"
+                 Text="Such as wiki.corp.example. While a tunnel is open, a name listed here leads into it for every user of this machine, with all that is under it. Names under isekai.internal need no entry." />
+
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="180" Y="243" Width="56" Height="17" Text="&amp;Back">
+          <Publish Event="NewDialog" Value="WelcomeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="236" Y="243" Width="56" Height="17" Default="yes"
+                 Text="&amp;Next">
+          <Publish Event="NewDialog" Value="VerifyReadyDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes"
+                 Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="WhoDlg"
+               Condition="NOT HAD_CONFIG" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg"
+               Condition="HAD_CONFIG" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WhoDlg" Order="1"
+               Condition="NOT Installed AND NOT HAD_CONFIG" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2"
+               Condition="NOT Installed AND HAD_CONFIG" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg"
+               Order="3" Condition="Installed" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog"
+               Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog"
+               Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog"
+               Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog"
+               Value="MaintenanceWelcomeDlg" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Package>
+</Wix>

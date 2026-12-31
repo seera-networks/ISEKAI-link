@@ -529,6 +529,55 @@ jobs:
             @(Get-DnsClientNrptRule) +
             @(Get-Item "$env:ProgramFiles/ISEKAI Companion" -ErrorAction SilentlyContinue)
           if ($left) { throw "left behind: $left" }
+      # The same by the MSI, which is how it gets onto other people's machines.
+      # Of a debug build: what is tried is the installing.
+      - name: Test Companion's installer
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo build -p companion -p companion-helper -p portal-client
+          ../scripts/bundle-apps.ps1 target/debug target/dist companion `
+            isekai-companion portal-client companion-helper
+          ../scripts/fetch-wintun.ps1 target/dist/companion
+          ../scripts/build-msi.ps1 target/dist/companion target/dist/companion.msi
+          $msi = (Resolve-Path target/dist/companion.msi).Path
+          $dir = "$env:ProgramFiles\ISEKAI Companion"
+          function msi([string] $what) {
+            $all = "$what /qn /norestart /l*v `"$env:RUNNER_TEMP\msi.log`""
+            $done = Start-Process msiexec -ArgumentList $all -PassThru -Wait
+            if ($done.ExitCode) { throw "msiexec $what ended with $($done.ExitCode)" }
+          }
+          function ready { (Get-Service IsekaiCompanionHelper).WaitForStatus('Running', '0:0:30') }
+
+          msi "/i `"$msi`" USERS=`"$env:USERNAME`" HOSTNAMES=wiki.corp.example"
+          ready
+          & "$dir\isekai-companion.exe" --version
+          if ([Environment]::GetEnvironmentVariable('Path', 'Machine') -notlike "*$dir*") {
+            throw 'it is not in PATH'
+          }
+          cargo test -p companion --test tunnel -- --ignored --nocapture
+          $config = Get-Content -Raw "$dir\helper.toml"
+          # Again, and as a later version would: the configuration stays.
+          msi "/fa `"$msi`""
+          ../scripts/build-msi.ps1 target/dist/companion target/dist/companion.msi
+          msi "/i `"$msi`" USERS=somebody"
+          ready
+          if ((Get-Content -Raw "$dir\helper.toml") -ne $config) { throw 'helper.toml has changed' }
+          msi "/x `"$msi`""
+          $log = 'HKLM:/SYSTEM/CurrentControlSet/Services/EventLog/Application/ISEKAI Companion'
+          $left = @(Get-Service IsekaiCompanionHelper -ErrorAction SilentlyContinue) +
+            @(Get-NetFirewallRule -DisplayName 'ISEKAI Companion*' -ErrorAction SilentlyContinue) +
+            @(Get-DnsClientNrptRule) +
+            @(Get-Item $dir, $log -ErrorAction SilentlyContinue) +
+            @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' -like '*ISEKAI*')
+          if ($left) { throw "left behind: $left" }
+      - name: What the installer logged
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-Content "$env:RUNNER_TEMP/msi.log" -ErrorAction SilentlyContinue |
+            Select-String 'return value 3|returned actual error|Error \d+\.' -Context 5, 1
       - name: What the tunnel helper logged
         if: failure()
         shell: pwsh
