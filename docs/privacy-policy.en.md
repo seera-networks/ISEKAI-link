@@ -340,7 +340,8 @@ The following is stored on your device and not sent to us:
   key history of each has been checked. Their device identifiers (Endpoint IDs)
   themselves are sent to our servers when you connect and when a key history is
   asked for
-- your Auth0 access and refresh tokens
+- your Auth0 access and refresh tokens. Of these, the access token is sent to our
+  servers to confirm who you are
 - settings such as which servers to connect to
 - your agreement to this policy, and which version of it you agreed to
 - for usage statistics (section 3.7): each application's running totals, and
