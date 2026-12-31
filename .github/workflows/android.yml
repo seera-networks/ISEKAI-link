@@ -262,23 +262,30 @@ jobs:
       # green run here was 2026-09-07 and nothing in the workflow moved. v4's
       # default is `platform-tools` alone, which is what this needs.
       - uses: android-actions/setup-android@v4
-      # Deliberately not installing one: the runner ships an NDK and points
-      # ANDROID_NDK_ROOT at it, so adding a second leaves cargo-ndk compiling
-      # with one while quictls configures against the other -- which it says
-      # out loud and then fails obscurely. The API level the build rests on is
-      # `ANDROID_PLATFORM=android-29` in seera-msquic's build script, not the
-      # NDK version.
+      # **The NDK the camera app pins, installed and named in both variables**,
+      # as the portal job below does and for the same reason: cargo-ndk,
+      # seera-msquic's CMake build and AGP must all use one NDK, or quictls
+      # configures against one while the rest compiles with another. The pin
+      # is r29 because it links for 16 KB pages by default; the runner's own
+      # NDK left libmsquic.so 4 KB aligned (ISK-298). The API level the build
+      # rests on is still `ANDROID_PLATFORM=android-29` in seera-msquic's
+      # build script.
+      - name: Install the NDK this app pins
+        run: |
+          ndk=$(sed -nE 's/.*ndkVersion = "([^"]+)".*/\1/p' android/camera/build.gradle.kts)
+          test -n "$ndk" || { echo "::error::no ndkVersion in android/camera/build.gradle.kts"; exit 1; }
+          echo "pinned NDK: $ndk"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$ndk"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
-      # No `env:` mapping for the NDK on purpose. The `env` context only holds
-      # what a workflow defines, so `${{ env.ANDROID_NDK_ROOT }}` is empty and
-      # sets ANDROID_NDK_HOME to nothing — which cargo-ndk reports as "Error
-      # detecting NDK version for path ". The runner exports ANDROID_NDK_ROOT
-      # into the process environment, where cargo-ndk and seera-msquic's build
-      # script both find it.
+      # No `env:` mapping for the NDK here: the step above wrote both NDK
+      # variables to $GITHUB_ENV, and that is where cargo-ndk and
+      # seera-msquic's build script read them from.
       - name: Cross-compile the core
         run: ./gradlew --no-daemon :camera:generateJniLibs
         working-directory: android
