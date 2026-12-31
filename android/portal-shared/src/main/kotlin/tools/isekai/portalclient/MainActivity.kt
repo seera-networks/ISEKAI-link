@@ -1420,6 +1420,142 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         })
     }
 
+    // Account, pairing and keys: one ⋮ menu and its dialogs, the same in
+    // both apps.
+    var menuOpen by remember { mutableStateOf(false) }
+    var pairDialog by remember { mutableStateOf(false) }
+    var tokenDialog by remember { mutableStateOf(false) }
+    var idDialog by remember { mutableStateOf(false) }
+    // Saveable: "Save sealed next key" leaves for the system's file picker,
+    // and an Activity recreated meanwhile has to bring the dialog -- and the
+    // launcher inside it that takes the picker's answer -- back.
+    var keyHistoryDialog by rememberSaveable { mutableStateOf(false) }
+    var usageDialog by remember { mutableStateOf(false) }
+    val accountDialogs: @Composable () -> Unit = {
+        if (pairDialog) {
+            AlertDialog(
+                onDismissRequest = { pairDialog = false },
+                title = { Text("Pair with a server") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Enter the pairing code from your server.", style = MaterialTheme.typography.bodyMedium)
+                        LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { pairDialog = false; pair() }, enabled = canPair) { Text("Pair") }
+                },
+                dismissButton = { TextButton(onClick = { pairDialog = false }) { Text("Cancel") } },
+            )
+        }
+
+        if (tokenDialog) {
+            AlertDialog(
+                onDismissRequest = { tokenDialog = false },
+                title = { Text("Access token") },
+                text = {
+                    LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
+                        manualToken = it
+                    }
+                },
+                confirmButton = { TextButton(onClick = { tokenDialog = false }) { Text("Done") } },
+            )
+        }
+
+        if (idDialog) {
+            AlertDialog(
+                onDismissRequest = { idDialog = false },
+                title = { Text("This phone's Endpoint ID") },
+                text = {
+                    Text(
+                        if (openError != null) "None: this app's Endpoint key could not be opened." else endpointId,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
+                            idDialog = false
+                        },
+                        enabled = endpointId.isNotEmpty(),
+                    ) { Text("Copy") }
+                },
+                dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
+            )
+        }
+
+        // The same panel as Companion's (P8c covers both portal apps, #530), in a
+        // dialog: LocalLine's screen is the chat.
+        if (keyHistoryDialog) {
+            AlertDialog(
+                onDismissRequest = { keyHistoryDialog = false },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
+            )
+        }
+
+        // The same section as Companion's, in a dialog for the same reason.
+        if (usageDialog) {
+            AlertDialog(
+                onDismissRequest = { usageDialog = false },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        UsageStatsSection()
+                    }
+                },
+                confirmButton = { TextButton(onClick = { usageDialog = false }) { Text("Close") } },
+            )
+        }
+    }
+    /** The menu items both apps have; [extra] goes between pairing and the ID. */
+    val accountMenu: @Composable ColumnScope.(extra: @Composable ColumnScope.() -> Unit) -> Unit = { extra ->
+        if (authTokens != null) {
+            DropdownMenuItem(
+                text = { Text("Sign out") },
+                onClick = { menuOpen = false; authStore.signOut() },
+            )
+        } else {
+            DropdownMenuItem(
+                text = { Text("Sign in with Auth0") },
+                enabled = !authWorking,
+                onClick = { menuOpen = false; signIn() },
+            )
+            DropdownMenuItem(
+                text = { Text("Use an access token…") },
+                onClick = { menuOpen = false; tokenDialog = true },
+            )
+        }
+        DropdownMenuItem(
+            text = { Text("Pair with a code…") },
+            // Re-pairing replaces the Endpoint a live session is
+            // using; Disconnect first, as the field always required.
+            enabled = session == null,
+            onClick = { menuOpen = false; pairDialog = true },
+        )
+        extra()
+        DropdownMenuItem(
+            text = { Text("This phone's Endpoint ID") },
+            onClick = { menuOpen = false; idDialog = true },
+        )
+        DropdownMenuItem(
+            text = { Text("Key history") },
+            onClick = { menuOpen = false; keyHistoryDialog = true },
+        )
+        DropdownMenuItem(
+            text = { Text("Usage statistics") },
+            onClick = { menuOpen = false; usageDialog = true },
+        )
+    }
+
     if (isCompanionApp) {
         // The Companion app has one job, and it goes first, as the main glass
         // card; account and pairing follow in a second one. No heading: the
@@ -1432,64 +1568,69 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // One line on top: signed in and paired, or the one next step.
+            // Account, pairing, the Endpoint ID and keys are in the ⋮ menu,
+            // as in LocalLine.
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val (dot, headline) = when {
+                    openError != null -> MaterialTheme.colorScheme.error to "Endpoint key could not be opened"
+                    !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
+                    !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
+                    else -> IsekaiColors.Ok to "Signed in · paired"
+                }
+                Box(Modifier.weight(1f).glass()) {
+                    Row(
+                        modifier = Modifier.padding(start = 16.dp, end = 10.dp, top = 6.dp, bottom = 6.dp).heightIn(min = 40.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(Modifier.size(10.dp).background(dot, CircleShape))
+                        Text(headline, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        when {
+                            openError != null -> {}
+                            !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
+                                Text(if (authWorking) "Signing in…" else "Sign in")
+                            }
+                            !paired -> Button(onClick = { pairDialog = true }) { Text("Pair…") }
+                        }
+                    }
+                }
+                Box {
+                    TextButton(
+                        onClick = { menuOpen = true },
+                        modifier = Modifier.semantics { contentDescription = "Account, pairing and keys" },
+                    ) {
+                        Text("⋮", style = MaterialTheme.typography.titleLarge)
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        accountMenu {}
+                    }
+                }
+            }
+
+            // Errors stay on the screen, not in the menu.
+            openError?.let { why ->
+                EndpointOpenProblem(why, onTryAgain = ::openAgain, onStartNew = ::startAsNewEndpoint)
+            }
+            if (status.isNotBlank()) {
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            authError?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+
             Column(
                 modifier = Modifier.fillMaxWidth().glass(strong = true).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 ShareSection(paired = paired, signedIn = authTokens != null)
             }
-
-            // Account and pairing: the second card, same glass, quieter.
-            Column(
-                modifier = Modifier.fillMaxWidth().glass().padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                // --- Account (Auth0) ---------------------------------------------
-                Text("Account", style = MaterialTheme.typography.titleMedium)
-                if (authTokens != null) {
-                    Text("Signed in with Auth0.", style = MaterialTheme.typography.bodySmall)
-                    Button(onClick = { authStore.signOut() }) { Text("Sign out") }
-                } else {
-                    Button(
-                        onClick = {
-                            authError = null
-                            scope.launch {
-                                try {
-                                    authStore.signIn(context)
-                                } catch (e: Exception) {
-                                    authError = e.message
-                                }
-                            }
-                        },
-                        enabled = !authWorking,
-                    ) { Text(if (authWorking) "Signing in…" else "Sign in with Auth0") }
-                    LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
-                        manualToken = it
-                    }
-                    authError?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                }
-                Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
-                openError?.let { why ->
-                    EndpointOpenProblem(why, onTryAgain = ::openAgain, onStartNew = ::startAsNewEndpoint)
-                }
-                LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
-                Button(onClick = { pair() }, enabled = canPair) { Text("Pair") }
-
-                if (status.isNotBlank()) {
-                    Text(
-                        status,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
-
-                UsageStatsSection()
-            }
         }
+        accountDialogs()
         return
     }
 
@@ -1498,17 +1639,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // connection and offers the one next step (sign in, pair, connect or
     // disconnect); everything else -- account, pairing, this phone's Endpoint
     // ID -- is in the ⋮ menu.
-    var menuOpen by remember { mutableStateOf(false) }
-    var pairDialog by remember { mutableStateOf(false) }
-    var tokenDialog by remember { mutableStateOf(false) }
-    var idDialog by remember { mutableStateOf(false) }
     var detailsDialog by remember { mutableStateOf(false) }
     var modelDialog by remember { mutableStateOf(false) }
-    // Saveable: "Save sealed next key" leaves for the system's file picker,
-    // and an Activity recreated meanwhile has to bring the dialog -- and the
-    // launcher inside it that takes the picker's answer -- back.
-    var keyHistoryDialog by rememberSaveable { mutableStateOf(false) }
-    var usageDialog by remember { mutableStateOf(false) }
 
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
@@ -1562,49 +1694,16 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     Text("⋮", style = MaterialTheme.typography.titleLarge)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    if (authTokens != null) {
+                    accountMenu {
                         DropdownMenuItem(
-                            text = { Text("Sign out") },
-                            onClick = { menuOpen = false; authStore.signOut() },
-                        )
-                    } else {
-                        DropdownMenuItem(
-                            text = { Text("Sign in with Auth0") },
-                            enabled = !authWorking,
-                            onClick = { menuOpen = false; signIn() },
+                            text = { Text("Service and model") },
+                            onClick = { menuOpen = false; modelDialog = true },
                         )
                         DropdownMenuItem(
-                            text = { Text("Use an access token…") },
-                            onClick = { menuOpen = false; tokenDialog = true },
+                            text = { Text("Connection details") },
+                            onClick = { menuOpen = false; detailsDialog = true },
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text("Pair with a code…") },
-                        // Re-pairing replaces the Endpoint a live session is
-                        // using; Disconnect first, as the field always required.
-                        enabled = session == null,
-                        onClick = { menuOpen = false; pairDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Service and model") },
-                        onClick = { menuOpen = false; modelDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Connection details") },
-                        onClick = { menuOpen = false; detailsDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("This phone's Endpoint ID") },
-                        onClick = { menuOpen = false; idDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Key history") },
-                        onClick = { menuOpen = false; keyHistoryDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Usage statistics") },
-                        onClick = { menuOpen = false; usageDialog = true },
-                    )
                 }
             }
         }
@@ -1670,36 +1769,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 Button(onClick = { send() }, enabled = canSend) { Text("Send") }
             }
         }
-    }
-
-    if (pairDialog) {
-        AlertDialog(
-            onDismissRequest = { pairDialog = false },
-            title = { Text("Pair with a server") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Enter the pairing code from your server.", style = MaterialTheme.typography.bodyMedium)
-                    LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { pairDialog = false; pair() }, enabled = canPair) { Text("Pair") }
-            },
-            dismissButton = { TextButton(onClick = { pairDialog = false }) { Text("Cancel") } },
-        )
-    }
-
-    if (tokenDialog) {
-        AlertDialog(
-            onDismissRequest = { tokenDialog = false },
-            title = { Text("Access token") },
-            text = {
-                LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
-                    manualToken = it
-                }
-            },
-            confirmButton = { TextButton(onClick = { tokenDialog = false }) { Text("Done") } },
-        )
     }
 
     if (modelDialog) {
@@ -1807,59 +1876,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         )
     }
 
-    if (idDialog) {
-        AlertDialog(
-            onDismissRequest = { idDialog = false },
-            title = { Text("This phone's Endpoint ID") },
-            text = {
-                Text(
-                    if (openError != null) "None: this app's Endpoint key could not be opened." else endpointId,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        context.getSystemService(ClipboardManager::class.java)
-                            ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
-                        idDialog = false
-                    },
-                    enabled = endpointId.isNotEmpty(),
-                ) { Text("Copy") }
-            },
-            dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
-        )
-    }
 
-    // The same panel as Companion's (P8c covers both portal apps, #530), in a
-    // dialog: LocalLine's screen is the chat.
-    if (keyHistoryDialog) {
-        AlertDialog(
-            onDismissRequest = { keyHistoryDialog = false },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
-                }
-            },
-            confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
-        )
-    }
 
-    // The same section as Companion's, in a dialog for the same reason.
-    if (usageDialog) {
-        AlertDialog(
-            onDismissRequest = { usageDialog = false },
-            text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    UsageStatsSection()
-                }
-            },
-            confirmButton = { TextButton(onClick = { usageDialog = false }) { Text("Close") } },
-        )
-    }
+    accountDialogs()
 }
 
 /**
