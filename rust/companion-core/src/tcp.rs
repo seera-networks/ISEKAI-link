@@ -33,6 +33,15 @@ use crate::{Hosts, Opened};
 /// application would wait for all of them.
 const REFUSED_FOR: Duration = Duration::from_secs(3);
 
+/// The most a connection has for what the application sends.
+///
+/// **What can be said without scaling it.** A scaled window is rounded down, so
+/// that with every segment of an odd length smoltcp takes back a few bytes it had
+/// allowed. The application has sent those by then. smoltcp cuts them off, and
+/// takes the FIN behind them all the same: the service has not got all of it, and
+/// is told that it has (smoltcp's #1253, and #1262 for what else comes of it).
+const WINDOW: usize = u16::MAX as usize;
+
 /// How much is written before it is sent off.
 const BATCH: usize = 256 * 1024;
 
@@ -128,8 +137,9 @@ pub(crate) struct TcpStack<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> TcpStack<S> {
-    /// `buffer` is what each connection has for each direction, and `limit` how
-    /// many connections there may be.
+    /// `buffer` is what each connection has for each direction, up to
+    /// [`WINDOW`] for the application's, and `limit` how many connections there
+    /// may be.
     pub fn new(hosts: &Hosts, mtu: usize, buffer: usize, limit: usize) -> Self {
         let mut dev = Dev {
             mtu,
@@ -244,8 +254,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TcpStack<S> {
             return;
         };
         self.poll();
-        let buffer = || tcp::SocketBuffer::new(vec![0; self.buffer]);
-        let mut socket = tcp::Socket::new(buffer(), buffer());
+        let buffer = |len| tcp::SocketBuffer::new(vec![0; len]);
+        let mut socket = tcp::Socket::new(buffer(self.buffer.min(WINDOW)), buffer(self.buffer));
         // The other end is this machine: nothing is lost, nothing is far.
         socket.set_congestion_control(tcp::CongestionControl::None);
         socket.set_nagle_enabled(false);

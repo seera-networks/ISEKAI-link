@@ -40,7 +40,8 @@ pub struct Settings {
     /// The tunnel's MTU, which has nothing to do with the network's: TCP ends
     /// inside this machine. From 1280 to 65535.
     pub mtu: usize,
-    /// What each TCP connection has for each direction, in bytes.
+    /// What each TCP connection has for each direction, in bytes. No more than
+    /// 65535 of it are used for what the application sends.
     pub tcp_buffer: usize,
     pub tcp_connections: usize,
     /// How many UDP conversations. **One more ends the one that has been quiet

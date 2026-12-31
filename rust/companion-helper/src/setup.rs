@@ -10,94 +10,19 @@ use std::path::Path;
 use std::process::Command;
 
 use anyhow::{bail, ensure, Context as _};
-use serde::Deserialize;
 
-use crate::protocol::{read_request, send, Reply, Request};
-use crate::{routes, DOMAIN};
+use crate::config::Config;
+use crate::protocol::{Reply, Request};
+use crate::socket::{read_request, send};
+use crate::{routes, INTERFACE};
 
-/// The tunnel's interface. **One name, and so one tunnel**: two would answer
-/// for the same names.
-pub const INTERFACE: &str = "isekai0";
-
-/// Who may have a tunnel, and which names it may have.
-#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Config {
-    /// By user name. Nobody else, root included.
-    #[serde(default)]
-    pub users: Vec<String>,
-    /// Names besides those under [`DOMAIN`], each with all that is under it.
-    ///
-    /// **For the administrator to say, and not the user**: a name taken here is
-    /// taken from everybody on this machine, and whoever has the tunnel answers
-    /// for it.
-    #[serde(default)]
-    pub names: Vec<String>,
-}
-
-/// What `--example-config` prints.
-pub const EXAMPLE: &str = r#"# Who may open ISEKAI Companion's tunnel on this machine, and for which names.
-# Read each time one is asked for, so a change needs no restart.
-
-# By user name. Nobody may until somebody is named here.
-#
-# Whoever is named can also send this machine packets that claim to come from
-# anywhere, as anybody with a tunnel can.
-users = []
-
-# Real host names a tunnel may answer for, each with all that is under it.
-# Names under `isekai.internal` need no entry.
-#
-# **A name listed here is redirected for every user of this machine**, while
-# somebody's tunnel has it. Leave out what you would not hand to the users above.
-names = [
-  # "wiki.corp.example",
-]
-"#;
-
-impl Config {
-    pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let text = std::fs::read_to_string(path).with_context(|| {
-            format!("nobody has been allowed a tunnel: read {}", path.display())
-        })?;
-        toml::from_str(&text).with_context(|| format!("in {}", path.display()))
-    }
-
-    fn check_user(&self, uid: u32) -> anyhow::Result<()> {
-        let allowed = self.users.iter().any(|name| uid_of(name) == Some(uid));
-        ensure!(
-            allowed,
-            "user {uid} is not among those who may have a tunnel"
-        );
-        Ok(())
-    }
-
-    fn check_name(&self, name: &str) -> anyhow::Result<()> {
-        let label = |label: &str| {
-            !label.is_empty()
-                && !label.starts_with('-')
-                && label
-                    .bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
-        };
-        ensure!(
-            name.len() <= 253 && name.split('.').all(label),
-            "`{}` is not a host name in lower case",
-            name.escape_debug()
-        );
-        let under = |domain: &str| {
-            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
-            let above = name.strip_suffix(domain.as_str());
-            !domain.is_empty()
-                && above.is_some_and(|above| above.is_empty() || above.ends_with('.'))
-        };
-        let allowed = under(DOMAIN) || self.names.iter().any(|domain| under(domain));
-        ensure!(
-            allowed,
-            "`{name}` is not among the names a tunnel may have on this machine"
-        );
-        Ok(())
-    }
+/// Whether `uid` is named among `users`. Nobody else may, root included.
+fn check_user(users: &[String], uid: u32) -> anyhow::Result<()> {
+    ensure!(
+        users.iter().any(|name| uid_of(name) == Some(uid)),
+        "user {uid} is not among those who may have a tunnel"
+    );
+    Ok(())
 }
 
 fn uid_of(name: &str) -> Option<u32> {
@@ -134,9 +59,9 @@ fn open(stream: &UnixStream, config: &Path) -> anyhow::Result<(OwnedFd, Option<S
     let uid = rustix::net::sockopt::socket_peercred(stream)?.uid.as_raw();
     // Before a byte of theirs is read.
     let config = Config::load(config)?;
-    config.check_user(uid)?;
+    check_user(&config.users, uid)?;
     let request = read_request(stream)?;
-    check(&request, &config)?;
+    config.check(&request)?;
 
     let table = routes::table().context("read this machine's routes")?;
     if let Some(other) = routes::in_the_way(&table, request.address, Some(INTERFACE)) {
@@ -154,29 +79,6 @@ fn open(stream: &UnixStream, config: &Path) -> anyhow::Result<(OwnedFd, Option<S
         }
     );
     Ok((device, without_names))
-}
-
-/// Refuse what is no tunnel of Companion's.
-fn check(request: &Request, config: &Config) -> anyhow::Result<()> {
-    let Request {
-        address,
-        mtu,
-        name_server,
-        names,
-    } = request;
-    let host = |address: &Ipv4Addr| !matches!(address.octets()[3], 0 | 255);
-    ensure!(
-        routes::in_range(*address) && host(address),
-        "a tunnel is not put at {address}"
-    );
-    ensure!(
-        name_server.octets()[..3] == address.octets()[..3]
-            && host(name_server)
-            && name_server != address,
-        "{name_server} is not an address in the tunnel"
-    );
-    ensure!(*mtu >= 1280, "an MTU of {mtu} is too small");
-    names.iter().try_for_each(|name| config.check_name(name))
 }
 
 fn create() -> anyhow::Result<OwnedFd> {
@@ -333,42 +235,17 @@ fn resolvectl(what: &str, values: &[&str]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn request() -> Request {
-        Request {
-            address: Ipv4Addr::new(198, 19, 83, 1),
-            mtu: 1500,
-            name_server: Ipv4Addr::new(198, 19, 83, 53),
-            names: vec!["isekai.internal".to_owned()],
-        }
-    }
-
-    fn config(names: &[&str]) -> Config {
-        Config {
-            users: Vec::new(),
-            names: names.iter().map(|&name| name.to_owned()).collect(),
-        }
-    }
-
-    #[test]
-    fn the_example_loads_and_allows_nobody() {
-        let example: Config = toml::from_str(EXAMPLE).unwrap();
-        assert_eq!(example, Config::default());
-        assert!(toml::from_str::<Config>("user = [\"a\"]").is_err());
-    }
+    use crate::config::EXAMPLE;
 
     /// Root too, which can have a tunnel without asking.
     #[test]
     fn only_who_is_named_may_ask() {
-        let config = Config {
-            users: vec!["nobody-has-this-name".to_owned(), "daemon".to_owned()],
-            names: Vec::new(),
-        };
+        let users = ["nobody-has-this-name".to_owned(), "daemon".to_owned()];
         assert_eq!(uid_of("root"), Some(0));
         let daemon = uid_of("daemon").expect("every Linux has one");
-        assert!(config.check_user(daemon).is_ok());
+        assert!(check_user(&users, daemon).is_ok());
         for other in [0, daemon + 1, u32::MAX] {
-            assert!(config.check_user(other).is_err(), "{other}");
+            assert!(check_user(&users, other).is_err(), "{other}");
         }
     }
 
@@ -390,53 +267,5 @@ mod tests {
         assert!(ask(&path).contains("nobody has been allowed"), "no file");
         std::fs::write(&path, EXAMPLE).unwrap();
         assert!(ask(&path).contains("not among those"));
-    }
-
-    #[test]
-    fn a_tunnel_is_in_its_range_and_whole() {
-        let bad = |change: fn(&mut Request)| {
-            let mut request = request();
-            change(&mut request);
-            check(&request, &config(&[])).is_err()
-        };
-        assert!(!bad(|_| {}));
-        assert!(bad(|r| r.address = Ipv4Addr::new(192, 168, 1, 1)));
-        assert!(bad(|r| r.address = Ipv4Addr::new(198, 19, 83, 0)));
-        assert!(bad(|r| r.address = Ipv4Addr::new(198, 19, 83, 255)));
-        assert!(bad(|r| r.name_server = Ipv4Addr::new(198, 19, 84, 53)));
-        assert!(bad(|r| r.name_server = Ipv4Addr::new(198, 19, 83, 0)));
-        assert!(bad(|r| r.name_server = r.address));
-        assert!(bad(|r| r.mtu = 1279));
-        assert!(bad(|r| r.names.push("example.com".to_owned())));
-    }
-
-    #[test]
-    fn names_are_ours_or_the_administrators_to_give() {
-        let config = config(&["Wiki.Corp.Example.", "lab.example", ""]);
-        for good in [
-            "isekai.internal",
-            "home.isekai.internal",
-            "wiki.corp.example",
-            "a.wiki.corp.example",
-            "my_host.lab.example",
-        ] {
-            assert!(config.check_name(good).is_ok(), "{good}");
-        }
-        for bad in [
-            "",
-            ".",
-            "internal",
-            "corp.example",
-            "notisekai.internal",
-            "xlab.example",
-            "a..lab.example",
-            "-a.lab.example",
-            "~lab.example",
-            "a b.lab.example",
-            "LAB.example",
-            "lab.example.",
-        ] {
-            assert!(config.check_name(bad).is_err(), "{bad}");
-        }
     }
 }

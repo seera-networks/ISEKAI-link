@@ -35,7 +35,8 @@ pub fn of(hosts: &Hosts) -> Names {
 /// The tunnel has to be running.
 ///
 /// **Asked as any program does**, since there is more than one way for it to
-/// go wrong: a machine may have systemd-resolved and not use it.
+/// go wrong: a machine may have systemd-resolved and not use it, or have rules
+/// for names from its domain, beside which Windows ignores the helper's.
 pub async fn not_found(names: Names) -> Names {
     let mut missing = Vec::new();
     for (name, address) in names {
@@ -52,7 +53,13 @@ pub async fn not_found(names: Names) -> Names {
     missing
 }
 
-/// What to put in `/etc/hosts` for `names`.
+/// Where names can be written down for this machine to find.
+pub const HOSTS_FILE: &str = match cfg!(windows) {
+    true => r"C:\Windows\System32\drivers\etc\hosts",
+    false => "/etc/hosts",
+};
+
+/// What to put in [`HOSTS_FILE`] for `names`.
 pub fn for_etc_hosts(names: &[(String, IpAddr)]) -> String {
     let line = |(name, address): &(String, IpAddr)| format!("  {address} {name}\n");
     names.iter().map(line).collect()

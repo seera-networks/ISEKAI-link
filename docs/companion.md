@@ -1,4 +1,4 @@
-# ISEKAI Companion on Linux
+# ISEKAI Companion on Linux and Windows
 
 `portal-client` gives a portal server's services ports on `127.0.0.1`. ISEKAI
 Companion gives them hosts instead: a name and an address each, on a tunnel that
@@ -21,20 +21,28 @@ $ curl https://wiki.corp.example/          # the real name, so https works
   machine stays as it was, name lookups included.
 
 The server is an ordinary [`portal-server`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/portal.md),
-unchanged. This is a command-line program, for Linux only so far, and is built
-from source: no release has it yet.
+unchanged. This is a command-line program, for Linux and Windows so far, and is
+built from source: no release has it yet.
 
 ## The two programs
 
 | | runs as | does |
 | --- | --- | --- |
 | `isekai-companion` | you | reads your hosts, connects to the servers, handles every packet |
-| `companion-helper` | root, for a moment | makes the tunnel, hands it over and exits |
+| `companion-helper` | root, or a Windows service | opens the tunnel |
 
-The helper has no key, opens no connection and sees no packet. What it set up is
-gone when the tunnel is, however Companion ends: the address, the route and the
-names all belong to the interface, and the kernel removes that with the last
-program that has it open.
+The helper has no key and opens no connection. What it set up is gone when the
+tunnel is, however Companion ends.
+
+- **On Linux** it is there for a moment: it makes the tunnel, hands it over and
+  exits, and never sees a packet. The address, the route and the names all belong
+  to the interface, and the kernel removes that with the last program that has it
+  open.
+- **On Windows** a tunnel cannot be handed over. The helper stays, as the service
+  `IsekaiCompanionHelper`, and passes the packets on without looking at them. It
+  makes the adapter when Companion asks for it, and removes it when Companion is
+  gone. The driver is [Wintun](https://www.wintun.net), by the authors of
+  WireGuard.
 
 ## 1. Build it
 
@@ -46,7 +54,19 @@ cd rust
 cargo build --release -p companion -p companion-helper -p portal-client
 ```
 
+On Windows the programs need some libraries beside them. In PowerShell, this puts
+all of it in `rust\target\dist\companion`, and lets it be found from this window:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+..\scripts\bundle-apps.ps1 target\release target\dist companion isekai-companion portal-client companion-helper
+..\scripts\fetch-wintun.ps1 target\dist\companion
+$env:Path += ";$PWD\target\dist\companion"
+```
+
 ## 2. Install the helper, as the administrator
+
+### Linux
 
 ```sh
 sudo install -D -m 0755 target/release/companion-helper \
@@ -68,6 +88,29 @@ users = ["alice"]
 names = ["wiki.corp.example"]
 ```
 
+### Windows
+
+In PowerShell as an administrator, in `rust`, for the user `alice`:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+..\packaging\windows\install.ps1 -From target\dist\companion -User alice -HostName wiki.corp.example
+```
+
+It puts the helper in `C:\Program Files\ISEKAI Companion`, and starts it as a
+service that is there from then on. `helper.toml` in that folder has the same
+`users` and `names` as above, and is read when the service starts:
+
+```powershell
+Restart-Service IsekaiCompanionHelper
+```
+
+`uninstall.ps1`, beside `install.ps1`, removes all of it again, the driver
+included unless another program uses that. Windows itself remembers the name of
+the network.
+
+### Both
+
 **Think about `names` before adding to it.** While the tunnel is open, a name
 listed there leads into it for *every* user of this machine, with all that is
 under it: `wiki.corp.example` takes `a.wiki.corp.example` as well, which then
@@ -83,7 +126,8 @@ Companion uses `portal-client`'s key, sign-in and pairings, and these are made
 in the directory where they are to stay. Pair with each server:
 
 ```sh
-mkdir -p ~/.config/isekai-companion && cd ~/.config/isekai-companion
+mkdir -p ~/.config/isekai-companion && cd ~/.config/isekai-companion   # Linux
+mkdir $env:LOCALAPPDATA\isekai-companion; cd $env:LOCALAPPDATA\isekai-companion   # Windows
 portal-client --login
 portal-client --pair ABCD-1234
 ```
@@ -94,9 +138,11 @@ The key and the sign-in are looked for in the directory it is started from, as
 ## 4. Say which hosts there are
 
 ```sh
-cd ~/.config/isekai-companion
 isekai-companion --example-config > companion.toml
 ```
+
+(The PowerShell that comes with Windows writes UTF-16 that way, which is not
+read. There, `isekai-companion --example-config | Set-Content companion.toml`.)
 
 ```toml
 [host.home]                       # home.isekai.internal
@@ -134,12 +180,13 @@ ready
 
 **A host keeps its address** from one run to the next, so it can be written down
 where a name cannot be used. They are kept in
-`~/.config/isekai-link/companion-addresses.json`. If something else on the
+`~/.config/isekai-link/companion-addresses.json`, or on Windows in
+`%APPDATA%\ISEKAI link\companion-addresses.json`. If something else on the
 machine starts to use the same /24, the hosts move to another and this is said
 at start.
 
-To have it running whenever you are signed in, once it has run by hand. From the
-root of the repository:
+To have it running whenever you are signed in, once it has run by hand, on Linux.
+From the root of the repository:
 
 ```sh
 install -D rust/target/release/isekai-companion ~/.local/bin/isekai-companion
@@ -168,10 +215,10 @@ journalctl --user -u isekai-companion -f
 
 | | |
 | --- | --- |
-| `reach the helper that opens the tunnel` | `systemctl status isekai-companion-helper.socket` |
-| `the helper refused: …` | what `/etc/isekai-companion.toml` does not allow, or a tunnel that is open already. `journalctl -u 'isekai-companion-helper*'` has the helper's side |
+| `reach the helper that opens the tunnel` | Linux: `systemctl status isekai-companion-helper.socket`. Windows: `Get-Service IsekaiCompanionHelper`, or `users` in its `helper.toml` does not have you |
+| `the helper refused: …` | what the helper's configuration does not allow, or a tunnel that is open already. The helper's side is in `journalctl -u 'isekai-companion-helper*'`, or on Windows in `Get-WinEvent -ProviderName 'ISEKAI Companion'` |
 | `what is sent to … does not go into the tunnel` | another VPN takes all traffic before this machine's own routes are looked at. Leave `198.18.0.0/15` out of it there, or turn it off |
-| `this machine does not find these hosts by name` | it has no systemd-resolved, or does not use it (`/etc/resolv.conf` should lead to `/run/systemd/resolve/stub-resolv.conf`). The lines printed for `/etc/hosts` do as well |
+| `this machine does not find these hosts by name` | Linux: it has no systemd-resolved, or does not use it (`/etc/resolv.conf` should lead to `/run/systemd/resolve/stub-resolv.conf`). Windows: its domain has rules of its own for names. The lines printed for the hosts file do as well |
 | a browser does not find a host and `ping` does | the browser asks a name server of its own ("secure DNS"). Turn that off, or make an exception for the name |
 | `connection refused` | the log says why: the server cannot be reached, or does not offer the service, or the service is down |
 | a server was not reachable, and now is | after a failure it is tried again within 15 seconds, or a minute if it looked as though you had to do something |

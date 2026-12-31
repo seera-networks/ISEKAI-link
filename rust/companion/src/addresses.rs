@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::Context as _;
 use companion_core::Assigned;
-use companion_helper::routes::{self, RANGE};
-use companion_helper::setup::INTERFACE;
+use companion_helper::routes::{self, Route, RANGE};
+use companion_helper::INTERFACE;
 use serde::{Deserialize, Serialize};
 
 /// The /24 a machine starts with. Any would do; this is not one that is written
@@ -66,7 +66,7 @@ impl Addresses {
     /// Says by which interface.
     ///
     /// `table` is [`routes::table`]'s.
-    pub fn make_way(&mut self, table: &str) -> anyhow::Result<Option<String>> {
+    pub fn make_way(&mut self, table: &[Route]) -> anyhow::Result<Option<String>> {
         let taken = |net| routes::in_the_way(table, net, Some(INTERFACE));
         let Some(by) = taken(self.net) else {
             return Ok(None);
@@ -92,13 +92,13 @@ impl Addresses {
 mod tests {
     use super::*;
 
-    fn table(routes: &[(&str, Ipv4Addr, u8)]) -> String {
-        let row = |(interface, to, bits): &(&str, Ipv4Addr, u8)| {
-            let to = u32::from_ne_bytes(to.octets());
-            let mask = u32::from_ne_bytes((u32::MAX << (32 - bits)).to_be_bytes());
-            format!("{interface}\t{to:08X}\t0\t1\t0\t0\t0\t{mask:08X}\t0\t0\t0\n")
+    fn table(routes: &[(&str, Ipv4Addr, u8)]) -> Vec<Route> {
+        let route = |&(interface, to, bits): &(&str, Ipv4Addr, u8)| Route {
+            interface: interface.to_owned(),
+            to,
+            bits,
         };
-        format!("Iface\n{}", routes.iter().map(row).collect::<String>())
+        routes.iter().map(route).collect()
     }
 
     #[test]

@@ -675,7 +675,8 @@ It needs a standing grant, so not `--capability`, which is good for one
 connection. Nor does it go with `--enroll` or `--agent`: those Endpoints last
 for one task, and an enrolled one is retired when it goes quiet.
 
-On Linux, [ISEKAI Companion](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md)
+On Linux and Windows,
+[ISEKAI Companion](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md)
 connects the same way and gives the services names and addresses of their own
 instead of ports on `127.0.0.1`. An application then waits before it is let in,
 and is refused when there is nothing to reach.

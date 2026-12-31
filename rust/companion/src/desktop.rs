@@ -7,7 +7,7 @@ use companion::addresses::{self, Addresses};
 use companion::names;
 use companion_core::portal::Portals;
 use companion_core::{Hosts, Settings};
-use companion_helper::{routes, SOCKET};
+use companion_helper::{routes, ASKED_AT};
 use isekai_p2p::agent::{is_full_endpoint_id, set_excluded_local_prefixes, ExcludedPrefixes};
 use isekai_p2p::{Credential, P2pConfig};
 use portal_core::demand::server::ServerDialer;
@@ -29,8 +29,8 @@ isekai-companion --key portal-client.pem",
 Sign in and pair with each server first, with portal-client: --login, then
 --pair. This uses the same key and the same sign-in, and never makes a key.
 
-The tunnel is opened by a helper that runs as root, and that has to allow it:
-see https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md"
+The tunnel is opened by a helper that the administrator installs, and that has
+to allow it: see https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md"
 )]
 struct Args {
     /// print the version and exit. Must be the first argument; -V also works
@@ -81,8 +81,9 @@ struct Args {
     /// --config. The tunnel's own addresses always are
     #[argh(option)]
     exclude_local: Vec<String>,
-    /// where to ask for the tunnel. Default /run/isekai-companion.sock
-    #[argh(option, default = "PathBuf::from(SOCKET)")]
+    /// where to ask for the tunnel. Default: where the helper is installed to
+    /// listen
+    #[argh(option, default = "PathBuf::from(ASKED_AT)")]
     helper: PathBuf,
 }
 
@@ -90,7 +91,8 @@ struct Args {
 const APP: &str = "isekai-companion";
 
 /// What a run exits with that has not been told of an agreement. **Of its own**,
-/// for `isekai-companion.service` not to start another.
+/// for whatever started it not to do so again: on Linux,
+/// `isekai-companion.service`.
 const NOT_AGREED: i32 = 78;
 
 /// And the one its usage is counted under. **portal-client's for now**: the
@@ -109,8 +111,8 @@ const EXAMPLE: &str = r#"# The hosts ISEKAI Companion makes, and the services th
 #
 #   [host.home]                   is home.isekai.internal
 #   [host."wiki.corp.example"]    is that name itself, so that https works. The
-#                                 administrator has to allow it: see
-#                                 /etc/isekai-companion.toml
+#                                 administrator has to allow it, in the
+#                                 helper's configuration
 #
 # `server` is the Endpoint ID of a portal server this device is paired with, and
 # `ports` says which port of the host is which of its services. Any other port is
@@ -385,19 +387,22 @@ fn print_hosts(hosts: &Hosts) {
 
 /// Say which hosts can be reached by address only, and what to do about it.
 async fn tell_of_names(names: names::Names, without: Option<String>) {
-    // Looked up whatever the helper said: they may be in /etc/hosts by now.
+    // Looked up whatever the helper said: they may be in the hosts file by now.
     let missing = names::not_found(names).await;
     if missing.is_empty() {
         return;
     }
     tracing::warn!(
         "this machine does not find these hosts by name{}. Their addresses work, and so do the \
-         names once these lines are in /etc/hosts:\n{}",
+         names once these lines are in {}:\n{}",
         without.map_or(String::new(), |why| format!(" ({why})")),
+        names::HOSTS_FILE,
         names::for_etc_hosts(&missing)
     );
 }
 
+/// Told to stop in the way services are.
+#[cfg(unix)]
 async fn terminated() {
     use tokio::signal::unix::{signal, SignalKind};
     match signal(SignalKind::terminate()) {
@@ -412,16 +417,39 @@ async fn terminated() {
     }
 }
 
+/// The console window closed, or the user signing out. Windows ends the process
+/// a few seconds later, which is long enough to tell the servers.
+#[cfg(windows)]
+async fn terminated() {
+    use tokio::signal::windows::{ctrl_break, ctrl_close, ctrl_logoff, ctrl_shutdown};
+    let listening = (|| {
+        Ok((
+            ctrl_break()?,
+            ctrl_close()?,
+            ctrl_logoff()?,
+            ctrl_shutdown()?,
+        ))
+    })();
+    match listening {
+        Ok((mut ctrl_break, mut close, mut logoff, mut shutdown)) => tokio::select! {
+            _ = ctrl_break.recv() => {}
+            _ = close.recv() => {}
+            _ = logoff.recv() => {}
+            _ = shutdown.recv() => {}
+        },
+        Err::<_, std::io::Error>(e) => {
+            tracing::warn!("could not listen for the console being closed: {e}");
+            std::future::pending().await
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead as _, BufReader};
-    use std::net::Ipv4Addr;
-    use std::os::unix::net::{UnixDatagram, UnixListener};
-
     use super::*;
 
     /// An Endpoint ID of nobody's.
-    fn server() -> String {
+    pub fn server() -> String {
         let key = portal_core::endpoint_key::generate(None).unwrap();
         key.endpoint_id().to_owned()
     }
@@ -481,6 +509,16 @@ mod tests {
         assert_eq!(kept["b.isekai.internal"], 10);
         assert_eq!(kept["a.isekai.internal"], 11);
     }
+}
+
+/// With a helper that is a test, which only Linux has the parts for.
+#[cfg(all(test, target_os = "linux"))]
+mod tests_of_a_run {
+    use std::io::{BufRead as _, BufReader};
+    use std::net::Ipv4Addr;
+    use std::os::unix::net::{UnixDatagram, UnixListener};
+
+    use super::*;
 
     /// A UDP packet to `to`, from the tunnel's address.
     fn udp(to: Ipv4Addr, port: u16, payload: &[u8]) -> Vec<u8> {
@@ -518,7 +556,7 @@ mod tests {
         std::fs::write(at("key-auth0.json"), signed_in).unwrap();
         let config = format!(
             "[host.home]\nserver = \"{}\"\nports = {{ \"udp/7\" = \"echo\" }}",
-            server()
+            tests::server()
         );
         std::fs::write(at("companion.toml"), config).unwrap();
 
@@ -529,7 +567,7 @@ mod tests {
             let (stream, _) = listener.accept().unwrap();
             let mut asked = String::new();
             BufReader::new(&stream).read_line(&mut asked).unwrap();
-            companion_helper::protocol::give(&stream, "isekai0", &tunnel).unwrap();
+            companion_helper::socket::give(&stream, "isekai0", &tunnel).unwrap();
             asked
         });
 

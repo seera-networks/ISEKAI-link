@@ -1,17 +1,75 @@
 //! Opens ISEKAI Companion's tunnel for a user who may have one.
 //!
-//! Runs as root, for as long as one request takes: systemd starts it with the
-//! connection as its standard input (`isekai-companion-helper.socket`).
+//! On Linux it runs as root, for as long as one request takes: systemd starts it
+//! with the connection as its standard input (`isekai-companion-helper.socket`).
+//! On Windows it is a service.
 
 #[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     linux::main()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn main() -> anyhow::Result<()> {
+    windows::main()
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn main() {
-    eprintln!("Error: ISEKAI Companion's tunnel is for Linux only, so far");
+    eprintln!("Error: ISEKAI Companion's tunnel is for Linux and Windows only, so far");
     std::process::exit(1);
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::path::PathBuf;
+
+    use argh::FromArgs;
+    use companion_helper::config;
+    use companion_helper::windows::service;
+
+    /// Open ISEKAI Companion's tunnel for a user who may have one. A service,
+    /// which packaging/windows/install.ps1 installs.
+    #[derive(FromArgs)]
+    struct Args {
+        /// be the service. Only Windows can start it as one
+        #[argh(switch)]
+        service: bool,
+        /// who may ask, and for which names. Default: helper.toml beside this
+        /// program
+        #[argh(option)]
+        config: Option<PathBuf>,
+        /// print a starter for --config and exit
+        #[argh(switch)]
+        example_config: bool,
+        /// remove what the service has left on this machine, its driver
+        /// included, once it is stopped. For uninstalling it
+        #[argh(switch)]
+        clean_up: bool,
+        /// print the version and exit
+        #[argh(switch)]
+        version: bool,
+    }
+
+    pub fn main() -> anyhow::Result<()> {
+        let args: Args = argh::from_env();
+        if args.version {
+            println!("companion-helper {}", env!("CARGO_PKG_VERSION"));
+        } else if args.example_config {
+            print!("{}", config::EXAMPLE);
+        } else if args.clean_up {
+            service::clean_up()?;
+        } else if args.service {
+            let config = match args.config {
+                Some(config) => config,
+                None => std::env::current_exe()?.with_file_name("helper.toml"),
+            };
+            service::run(config)?;
+        } else {
+            anyhow::bail!("this is a service, and Windows starts it. See --help");
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -23,7 +81,7 @@ mod linux {
 
     use anyhow::Context as _;
     use argh::FromArgs;
-    use companion_helper::{setup, CONFIG};
+    use companion_helper::{config, setup, CONFIG};
 
     /// Open ISEKAI Companion's tunnel for a user who may have one. Runs as
     /// root, started by isekai-companion-helper.socket.
@@ -72,7 +130,7 @@ mod linux {
             return Ok(());
         }
         if args.example_config {
-            print!("{}", setup::EXAMPLE);
+            print!("{}", config::EXAMPLE);
             return Ok(());
         }
         let Some(path) = args.listen else {

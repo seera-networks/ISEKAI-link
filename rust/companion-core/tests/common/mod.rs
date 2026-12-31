@@ -21,8 +21,8 @@ use smoltcp::phy::{self, ChecksumCapabilities, Device, DeviceCapabilities, Mediu
 use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmolInstant;
 use smoltcp::wire::{
-    HardwareAddress, Icmpv4Packet, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpPacket, UdpPacket,
-    UdpRepr,
+    HardwareAddress, Icmpv4Packet, IpCidr, IpProtocol, Ipv4Packet, Ipv4Repr, TcpOption, TcpPacket,
+    UdpPacket, UdpRepr,
 };
 use tokio::io::{
     AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream, ReadBuf,
@@ -536,14 +536,53 @@ pub const ACK: u8 = 0x10;
 
 /// A TCP packet with nothing in it.
 pub fn tcp(from: u16, to: u16, seq: u32, ack: u32, flags: u8) -> Vec<u8> {
+    tcp_with(from, to, seq, ack, flags, &[], &[])
+}
+
+/// A TCP packet. `options` are as many bytes as a header can have more of: a
+/// multiple of four.
+pub fn tcp_with(
+    from: u16,
+    to: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    options: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
     let mut segment = Vec::new();
     segment.extend_from_slice(&from.to_be_bytes());
     segment.extend_from_slice(&to.to_be_bytes());
     segment.extend_from_slice(&seq.to_be_bytes());
     segment.extend_from_slice(&ack.to_be_bytes());
-    segment.extend_from_slice(&[0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+    let words = 5 + options.len() as u8 / 4;
+    segment.extend_from_slice(&[words << 4, flags, 0xff, 0xff, 0, 0, 0, 0]);
+    segment.extend_from_slice(options);
+    segment.extend_from_slice(data);
     TcpPacket::new_unchecked(&mut segment[..]).fill_checksum(&ME.into(), &HOST.into());
     ip(ME, HOST, IpProtocol::Tcp, &segment)
+}
+
+/// How far the other end says it scales its windows, in its SYN.
+pub fn window_scale(packet: &[u8]) -> u8 {
+    let ip = Ipv4Packet::new_checked(packet).unwrap();
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    let mut options = tcp.options();
+    while let Ok((rest, option)) = TcpOption::parse(options) {
+        match option {
+            TcpOption::WindowScale(scale) => return scale,
+            TcpOption::EndOfList => break,
+            _ => options = rest,
+        }
+    }
+    0
+}
+
+/// The window in a packet that is no SYN, and `scale` is of.
+pub fn window(packet: &[u8], scale: u8) -> u32 {
+    let ip = Ipv4Packet::new_checked(packet).unwrap();
+    let tcp = TcpPacket::new_checked(ip.payload()).unwrap();
+    u32::from(tcp.window_len()) << scale
 }
 
 /// The flags, sequence and acknowledgement of a TCP packet to the application.
