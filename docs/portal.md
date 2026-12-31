@@ -640,6 +640,46 @@ No listener id, no capability, and the same command works tomorrow and after the
 server has been restarted. Paired with more than one server, add
 `--peer ep:9z8y7x…`; the client says so, and lists them, if it needs telling.
 
+### Connect only while something is using it
+
+```sh
+portal-client --on-demand --map 5432:db --map udp:5353:dns
+```
+
+The ports are bound at once, and nothing is connected. The first use of one
+connects, and every port shares that connection. When nothing has used it for
+five minutes it is closed; `--idle-timeout 60` makes that one minute. The next
+use connects again. For a client left running all day and used now and then,
+that is no keep-alives in between, and no relay leg held on the server's side.
+
+What counts as using it is an open TCP connection, however quiet, or a UDP
+session, which ends after a minute without a datagram.
+
+It changes when you find out that something is wrong:
+
+- **`ready` means the ports are bound**, not that the server can be reached. A
+  server that is not running, or that you never paired with, is found out by
+  the first use. Leave `--on-demand` out of a script that has to know.
+- The application is let in at once and then waits while the connection is made,
+  usually a second or two. If it cannot be made, its connection is closed. One
+  that gives up while waiting may still have what it sent delivered once the
+  connection is up, so a request that must not run twice should not be retried
+  on a short timeout.
+- After a failure the client waits 1, 2, 4, 8 and then 15 seconds before trying
+  again, and closes what arrives in between at once. A failure that needs you
+  (a sign-in that has ended, a server to pair with again) is tried again after a
+  minute. The log says which it was. After `--login`, start the client again: it
+  read the old sign-in when it started.
+
+It needs a standing grant, so not `--capability`, which is good for one
+connection. Nor does it go with `--enroll` or `--agent`: those Endpoints last
+for one task, and an enrolled one is retired when it goes quiet.
+
+On Linux, [ISEKAI Companion](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md)
+connects the same way and gives the services names and addresses of their own
+instead of ports on `127.0.0.1`. An application then waits before it is let in,
+and is refused when there is nothing to reach.
+
 ### Which server answers is checked
 
 **The server named is the one that has to answer**, whether it was named with
@@ -1730,6 +1770,7 @@ connection counters and which path they are about.
 | ``the peer does not offer `db` `` | not in the catalogue, or offered under the other protocol. The two are deliberately the same answer on the wire — the server's log says which |
 | ``the peer could not reach `db` `` | it is in the catalogue and the target did not answer. The service is down, or `target` is wrong |
 | the local connect succeeds and then closes at once | the same refusal, seen by an application that does not print the reason |
+| with `--on-demand`, the local connect succeeds and closes at once, or after a wait | the connection to the server could not be made, or an earlier failure is being waited out. The log says `could not connect` and why |
 | `no relay leg claims this connection` | a connection arrived that no leg accounts for. It works, over the relay only |
 | forwarding works but stays slow | check for `forwarding moved onto the direct path`. Without it you are on the relay, which is a round trip through someone else's machine |
 | a DNS query times out and small ones work | the response is over the size limit above |

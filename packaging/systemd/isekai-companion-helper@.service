@@ -1,0 +1,46 @@
+# Opens one tunnel for one user and leaves. Started by
+# isekai-companion-helper.socket, and not to be enabled itself.
+
+[Unit]
+Description=ISEKAI Companion's tunnel helper
+Documentation=https://github.com/seera-networks/ISEKAI-link/blob/main/docs/companion.md
+# A refusal is a failure, and would be kept here as one for each time.
+CollectMode=inactive-or-failed
+
+[Service]
+ExecStart=/usr/local/libexec/isekai-companion-helper
+StandardInput=socket
+# **Said, because the default is the socket too**, and the other end is waiting
+# for an answer and not for a log.
+StandardOutput=journal
+StandardError=journal
+# A user who connects and says nothing is not waited for.
+RuntimeMaxSec=60
+
+# **Root, for systemd-resolved**, which takes a link's name servers from nobody
+# else without asking somebody at the keyboard. And root with one capability,
+# to make a network interface and give it an address.
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+# **Not ProtectKernelTunables=**: it turns IPv6 off for the tunnel's interface,
+# which is a file under /proc/sys.
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+# The socket it answers on and resolved's; the interface's address; and what
+# resolvectl finds the interface by.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK

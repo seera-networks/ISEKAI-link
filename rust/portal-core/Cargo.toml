@@ -54,3 +54,5 @@ stats = ["isekai-p2p/stats"]
 # Reading what a real handshake counted (`tests/loopback.rs`).
 isekai-stats = { workspace = true }
 tracing-subscriber = { workspace = true }
+# A paused clock, for the waits of `demand`.
+tokio = { workspace = true, features = ["test-util"] }

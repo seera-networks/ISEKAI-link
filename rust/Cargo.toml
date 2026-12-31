@@ -1,6 +1,6 @@
 [workspace]
 members = ["agent", "camera-client", "camera-core", "camera-server", "camera-ui", "channel-masque", "isekai-client-ffi", "isekai-p2p", "isekai-p2p-core", "isekai-sdk", "isekai-stats", "isekai-stats-report", "privacy", "utils", "webrtc-app",
-    "portal-core", "portal-server", "portal-client",
+    "portal-core", "portal-server", "portal-client", "companion-core", "companion", "companion-helper",
     # Applications written against `isekai-sdk` alone -- see its own manifest.
     "examples",
 ]
@@ -66,6 +66,8 @@ isekai-privacy = { version = "0.11.0", path = "privacy" }
 isekai-stats = { version = "0.11.0", path = "isekai-stats", default-features = false }
 isekai-stats-report = { version = "0.11.0", path = "isekai-stats-report" }
 portal-core = { version = "0.11.0", path = "portal-core" }
+companion-core = { version = "0.11.0", path = "companion-core" }
+companion-helper = { version = "0.11.0", path = "companion-helper" }
 
 anyhow = "1"
 argh = "0.1.10"

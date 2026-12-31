@@ -47,6 +47,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -58,8 +59,12 @@ use msquic_async::{Connection, DgramSendError, StreamType};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
+use tracing::Instrument as _;
 
+use crate::client::NotServed;
 use crate::datagram::{decode, encode, Drops, Push, Queue, MAX_PAYLOAD, MAX_STREAM_PAYLOAD};
+use crate::demand::server::Server;
+use crate::demand::OnDemand;
 use crate::frame::{read_status, write_open, write_status, Open, Status};
 
 /// How long a session may go without traffic in either direction before it is
@@ -940,6 +945,19 @@ impl Sessions {
         }
     }
 
+    /// Say that a session could not be opened, the first time.
+    fn open_failed(&self, service: &str, e: &anyhow::Error) {
+        if self.open_failures.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!(
+                service,
+                "a UDP session could not be opened: {e:#}; further failures on this \
+                 connection are counted, not logged",
+            );
+        } else {
+            tracing::debug!(service, "a UDP session could not be opened: {e:#}");
+        }
+    }
+
     /// How many sessions are open. For tests and diagnostics.
     pub fn len(&self) -> usize {
         self.table.lock().expect("session table poisoned").len()
@@ -1127,8 +1145,8 @@ pub async fn forward(
             let (n, from) = match read {
                 Ok(pair) => pair,
                 Err(e) => {
-                    tracing::warn!(%bound, "stopped receiving on the forwarded port: {e}");
-                    break;
+                    crate::client::carry_on_after(e, bound).await;
+                    continue;
                 }
             };
             // **Refused here rather than at the send.** A payload over
@@ -1219,6 +1237,242 @@ pub async fn forward(
     Ok(bound)
 }
 
+/// [`forward`] over a connection that is made when a datagram arrives at
+/// `local`, and closed when nothing has used it for a while.
+///
+/// **A session is what uses the connection**, so one that goes quiet lets it
+/// go after [`IDLE`]. What a source sends while the connection is being made
+/// waits in its queue, the oldest making room for the newest; what it sends
+/// while there is none to be had is lost, as UDP to a host that is down is.
+pub async fn forward_on_demand(
+    server: OnDemand<Server>,
+    local: SocketAddr,
+    service: String,
+    no_retrans: bool,
+    shutdown: CancellationToken,
+) -> anyhow::Result<SocketAddr> {
+    let socket = Arc::new(
+        UdpSocket::bind(local)
+            .await
+            .with_context(|| format!("failed to bind the forwarded UDP port {local}"))?,
+    );
+    let bound = socket
+        .local_addr()
+        .context("read the forwarded port's address")?;
+    tracing::info!(%bound, service = %service, "forwarding a local UDP port on demand");
+
+    tokio::spawn(async move {
+        let sources: Sources = Arc::new(Mutex::new(HashMap::new()));
+        let mut buf = vec![0_u8; RECV_BUFFER];
+        // What was turned away here, before any session could count it.
+        let (mut evicted, mut full) = (0_usize, 0_usize);
+        loop {
+            let read = tokio::select! {
+                _ = shutdown.cancelled() => break,
+                read = socket.recv_from(&mut buf) => read,
+            };
+            let (n, from) = match read {
+                Ok(pair) => pair,
+                Err(e) => {
+                    crate::client::carry_on_after(e, bound).await;
+                    continue;
+                }
+            };
+            // Not measured against what the peer takes, as `forward` does:
+            // there may be no peer yet. `Sessions::send` drops and counts one
+            // that cannot leave.
+            let payload = Bytes::copy_from_slice(&buf[..n]);
+            let outbound = {
+                let mut table = sources.lock().expect("source table poisoned");
+                match table.get(&from).map(|queue| queue.push(payload.clone())) {
+                    Some(Push::Queued) => continue,
+                    Some(Push::Evicted(dropped)) => {
+                        evicted += dropped;
+                        continue;
+                    }
+                    // No session, or one swept a moment ago.
+                    None | Some(Push::Closed) => {}
+                }
+                if table.len() >= MAX_SESSIONS {
+                    if full == 0 {
+                        tracing::warn!(
+                            %from,
+                            service = %service,
+                            limit = MAX_SESSIONS,
+                            "not opening another UDP session; further datagrams turned \
+                             away on this port are counted, not logged",
+                        );
+                    }
+                    full += 1;
+                    continue;
+                }
+                let outbound = Queue::new();
+                outbound.push(payload);
+                table.insert(from, Arc::clone(&outbound));
+                outbound
+            };
+            // Ends by itself on a shutdown: waiting for a connection is refused
+            // then, and a session goes with its connection.
+            tokio::spawn(open_on_demand(
+                server.clone(),
+                service.clone(),
+                no_retrans,
+                from,
+                Arc::clone(&socket),
+                outbound,
+                Arc::clone(&sources),
+            ));
+        }
+        if evicted + full != 0 {
+            tracing::info!(
+                %bound,
+                evicted,
+                turned_away = full,
+                "UDP datagrams were lost before reaching a session",
+            );
+        }
+        for (_, outbound) in sources.lock().expect("source table poisoned").drain() {
+            outbound.close();
+        }
+    });
+    Ok(bound)
+}
+
+/// One source of [`forward_on_demand`]: get the connection, then be the
+/// session [`forward`] would have made.
+async fn open_on_demand(
+    server: OnDemand<Server>,
+    service: String,
+    no_retrans: bool,
+    from: SocketAddr,
+    socket: Arc<UdpSocket>,
+    outbound: Arc<Queue>,
+    sources: Sources,
+) {
+    let server = match server.lease().await {
+        Ok(server) => server,
+        // Said once by whoever tried to connect; this is one per datagram.
+        Err(refused) => {
+            tracing::debug!(%from, service = %service, "no connection for a UDP datagram: {refused}");
+            outbound.abandon();
+            return forget(&sources, from, &outbound);
+        }
+    };
+    let Some((id, inbound)) = server.sessions.open() else {
+        // The limit is the connection's, and other ports share it: this one
+        // can be far from its own.
+        let lost = outbound.abandon() as u64;
+        if server
+            .sessions
+            .drops
+            .sessions_full
+            .fetch_add(lost, Ordering::Relaxed)
+            == 0
+        {
+            tracing::warn!(
+                %from,
+                service = %service,
+                limit = MAX_SESSIONS,
+                "not opening another UDP session; further datagrams \
+                 turned away on this connection are counted, not logged",
+            );
+        }
+        return forget(&sources, from, &outbound);
+    };
+    session(
+        Arc::clone(&server.sessions),
+        id,
+        service,
+        no_retrans,
+        from,
+        socket,
+        inbound,
+        outbound,
+        sources,
+        server.closing.clone(),
+    )
+    .await;
+}
+
+/// One UDP session, for something other than a local port: what is pushed to
+/// `outbound` goes to `service`, and what comes back is handed to `reply`.
+///
+/// Runs until the session goes quiet for [`IDLE`], either end finishes it,
+/// `outbound` is closed or the connection is. An error is a session that never
+/// opened. **`outbound` is closed when this returns**, so that a later push
+/// says there is nobody to take it.
+///
+/// **An open that got no answer is tried once more**, and nothing sent so far
+/// is lost by that. A peer from before oversize datagrams leaves the first one
+/// on a connection unanswered ([`open_session`]), and a forward gets over it
+/// by the application's next datagram; here there may be no next one, once the
+/// application has been told that there is nobody there.
+pub async fn carry<Replying>(
+    server: &Server,
+    service: &str,
+    outbound: &Queue,
+    reply: impl Fn(Bytes) -> Replying,
+) -> anyhow::Result<()>
+where
+    Replying: Future<Output = std::io::Result<()>>,
+{
+    let sessions = &server.sessions;
+    // Whichever way this is left, a drop included.
+    struct Unsent<'a>(&'a Sessions, &'a Queue);
+    impl Drop for Unsent<'_> {
+        fn drop(&mut self) {
+            let lost = self.1.abandon() as u64;
+            let drops = &self.0.drops;
+            drops.unknown_session.fetch_add(lost, Ordering::Relaxed);
+        }
+    }
+    let _unsent = Unsent(sessions, outbound);
+
+    let mut carried = carry_once(server, service, outbound, &reply).await;
+    if let Err(e) = &carried {
+        if !e.is::<NotServed>() && !server.closing.is_cancelled() {
+            tracing::debug!(service, "opening a UDP session once more: {e:#}");
+            carried = carry_once(server, service, outbound, &reply).await;
+        }
+    }
+    carried.inspect_err(|e| sessions.open_failed(service, e))
+}
+
+async fn carry_once<Replying>(
+    server: &Server,
+    service: &str,
+    outbound: &Queue,
+    reply: &impl Fn(Bytes) -> Replying,
+) -> anyhow::Result<()>
+where
+    Replying: Future<Output = std::io::Result<()>>,
+{
+    let sessions = &server.sessions;
+    let Some((id, inbound)) = sessions.open() else {
+        anyhow::bail!("the connection has its {MAX_SESSIONS} UDP sessions already");
+    };
+    // An id that stays in the table is one session fewer for as long as the
+    // connection lasts, so not left to the end of this function.
+    struct End<'a>(&'a Sessions, u32);
+    impl Drop for End<'_> {
+        fn drop(&mut self) {
+            self.0.end(self.1);
+        }
+    }
+    let _end = End(sessions, id);
+    run_session(
+        sessions,
+        id,
+        service,
+        false,
+        reply,
+        &inbound,
+        outbound,
+        &server.closing,
+    )
+    .await
+}
+
 /// Which local source address has which session's outbound queue.
 type Sources = Arc<Mutex<HashMap<SocketAddr, Arc<Queue>>>>;
 
@@ -1236,9 +1490,15 @@ async fn session(
     sources: Sources,
     shutdown: CancellationToken,
 ) {
+    let reply = |payload: Bytes| {
+        let socket = Arc::clone(&socket);
+        async move { socket.send_to(&payload, from).await.map(|_| ()) }
+    };
     if let Err(e) = run_session(
-        &sessions, id, &service, no_retrans, from, &socket, &inbound, &outbound, &shutdown,
+        &sessions, id, &service, no_retrans, reply, &inbound, &outbound, &shutdown,
     )
+    // Which application it is: the session itself knows only its id.
+    .instrument(tracing::debug_span!("udp", %from))
     .await
     {
         // **Said once per connection and counted every time**, for the same
@@ -1249,16 +1509,7 @@ async fn session(
         // off after one would turn a transient into an outage. So the cost of
         // a wrong map is one stream open per datagram, bounded by
         // `MAX_SESSIONS`, and one log line rather than a flood.
-        if sessions.open_failures.fetch_add(1, Ordering::Relaxed) == 0 {
-            tracing::warn!(
-                %from,
-                service = %service,
-                "the UDP forward failed: {e:#}; further failures on this \
-                 connection are counted, not logged",
-            );
-        } else {
-            tracing::debug!(%from, service = %service, "the UDP forward failed: {e:#}");
-        }
+        sessions.open_failed(&service, &e);
     }
 
     sessions.end(id);
@@ -1273,14 +1524,20 @@ async fn session(
             .unknown_session
             .fetch_add(unsent as u64, Ordering::Relaxed);
     }
-    // **Only this session's entry.** A datagram that arrived after the close
-    // above got `Push::Closed`, and the receive loop answers that by opening a
-    // successor and overwriting the entry — so removing by key alone would
-    // throw away a session that is already carrying traffic.
+    forget(&sources, from, &outbound);
+}
+
+/// Take a session that has finished out of the table.
+///
+/// **Only this session's entry.** A datagram that arrived after its queue was
+/// closed got `Push::Closed`, and the receive loop answers that by opening a
+/// successor and overwriting the entry — so removing by key alone would throw
+/// away a session that is already carrying traffic.
+fn forget(sources: &Sources, from: SocketAddr, outbound: &Arc<Queue>) {
     let mut table = sources.lock().expect("source table poisoned");
     if table
         .get(&from)
-        .is_some_and(|queue| Arc::ptr_eq(queue, &outbound))
+        .is_some_and(|queue| Arc::ptr_eq(queue, outbound))
     {
         table.remove(&from);
     }
@@ -1367,8 +1624,8 @@ async fn open_session(
     }
     match status {
         Status::Ready => Ok(stream),
-        Status::Refused => anyhow::bail!("the peer does not offer `{service}` over UDP"),
-        Status::Unreachable => anyhow::bail!("the peer could not reach `{service}`"),
+        Status::Refused => Err(NotServed::refused(service, " over UDP").into()),
+        Status::Unreachable => Err(NotServed::unreachable(service).into()),
         // **The operator asked for something this peer cannot do**, and
         // `learn_takes` above has already run: the peer does take oversize
         // datagrams, it just will not take them the way this forward asked.
@@ -1394,19 +1651,23 @@ async fn open_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_session(
+async fn run_session<Replying>(
     sessions: &Arc<Sessions>,
     id: u32,
     service: &str,
     no_retrans: bool,
-    from: SocketAddr,
-    socket: &UdpSocket,
+    // `send_to` and not `send`, for a socket: it is shared with every other
+    // source.
+    reply: impl Fn(Bytes) -> Replying,
     inbound: &Queue,
     outbound: &Queue,
     shutdown: &CancellationToken,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    Replying: Future<Output = std::io::Result<()>>,
+{
     let mut stream = open_session(sessions, id, service, no_retrans).await?;
-    tracing::debug!(%from, service, id, "a UDP session opened");
+    tracing::debug!(service, id, "a UDP session opened");
 
     let mut unexpected = [0_u8; 1];
     let ended = loop {
@@ -1417,10 +1678,9 @@ async fn run_session(
                 Some(payload) => { sessions.send(id, &payload, no_retrans); }
                 None => break "the forwarded port closed".to_owned(),
             },
-            // From the peer, back to the application. `send_to` and not `send`:
-            // the socket is shared with every other source.
+            // From the peer, back to the application.
             payload = inbound.pop() => match payload {
-                Some(payload) => if let Err(e) = socket.send_to(&payload, from).await {
+                Some(payload) => if let Err(e) = reply(payload).await {
                     break format!("the local application stopped accepting: {e}");
                 },
                 None => break "the connection ended".to_owned(),
@@ -1434,7 +1694,7 @@ async fn run_session(
         }
     };
 
-    tracing::debug!(%from, service, id, "a UDP session closed: {ended}");
+    tracing::debug!(service, id, "a UDP session closed: {ended}");
     let _ = stream.shutdown().await;
     Ok(())
 }

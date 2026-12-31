@@ -43,12 +43,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use msquic_async::StreamType;
 use msquic_async::{msquic, Registration};
-use portal_core::datagram::{MAX_PAYLOAD, MAX_STREAM_PAYLOAD};
+use portal_core::datagram::{Push, Queue, MAX_PAYLOAD, MAX_STREAM_PAYLOAD};
 use portal_core::server::{Catalogue, Protocol};
 use portal_core::udp::Sessions;
-use portal_core::{client, frame, server, transport, udp};
+use portal_core::{client, demand, frame, server, transport, udp};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
@@ -1237,6 +1238,46 @@ async fn a_quiet_session_is_swept_and_the_next_datagram_opens_another() {
     drain(halves).await;
 }
 
+/// Refused, or dropped with the conversation going on: the session is not left
+/// in the table, which holds so many and no more, and whoever pushes hears that
+/// nobody takes it.
+#[tokio::test]
+async fn a_session_without_a_port_leaves_nothing_behind_however_it_ends() {
+    let target = shouting_datagram_service().await;
+    let halves = connected(Catalogue::new().with("dns", Protocol::Udp, target)).await;
+    let server = demand::server::Server {
+        connection: halves.connection().clone(),
+        sessions: Arc::clone(halves.sessions()),
+        closing: halves.teardown.shutdown.clone(),
+    };
+    let later = || Bytes::from_static(b"later");
+
+    let queue = Queue::new();
+    queue.push(Bytes::from_static(b"hello"));
+    let refused = udp::carry(&server, "nothing", &queue, |_| std::future::ready(Ok(()))).await;
+    let refused = refused.expect_err("not offered");
+    assert!(refused.is::<client::NotServed>(), "{refused:#}");
+    assert!(halves.sessions().is_empty());
+    assert_eq!(queue.push(later()), Push::Closed);
+
+    let queue = Queue::new();
+    queue.push(Bytes::from_static(b"hello"));
+    let (answer, mut answered) = tokio::sync::mpsc::unbounded_channel();
+    tokio::select! {
+        over = udp::carry(&server, "dns", &queue, |datagram| {
+            answer.send(datagram).unwrap();
+            std::future::ready(Ok(()))
+        }) => panic!("it is still wanted: {over:?}"),
+        datagram = answered.recv() => assert_eq!(datagram.unwrap(), "HELLO"),
+        _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("no answer"),
+    }
+    assert!(halves.sessions().is_empty());
+    assert_eq!(queue.push(later()), Push::Closed);
+
+    drop(server);
+    drain(halves).await;
+}
+
 /// **A session id the peer already has open is refused rather than taken over.**
 /// Silently rebinding it would point one id at two sockets, and every datagram
 /// after that would reach whichever the table happened to hold — traffic
@@ -1653,6 +1694,333 @@ async fn hanging_up_reaches_the_peer_before_the_leg_goes() {
 
     drop(ended);
     drop(server);
+    drain(halves).await;
+}
+
+/// Makes a server and a connection to it, every time one is asked for.
+struct DialsLoopback {
+    catalogue: Catalogue,
+    dials: Arc<std::sync::atomic::AtomicUsize>,
+    /// Closes that left nothing open. **Counted, because a failure in `close`
+    /// is on a task of its own** and would not fail the test by itself.
+    clean_closes: Arc<std::sync::atomic::AtomicUsize>,
+    /// Cancelled to have the connection reported lost.
+    lose: CancellationToken,
+}
+
+struct LoopbackLink {
+    halves: Halves,
+    clean_closes: Arc<std::sync::atomic::AtomicUsize>,
+    lose: CancellationToken,
+}
+
+impl demand::Dial for DialsLoopback {
+    type Link = LoopbackLink;
+
+    async fn dial(&mut self) -> Result<LoopbackLink, demand::Failure> {
+        self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(LoopbackLink {
+            halves: connected(self.catalogue.clone()).await,
+            clean_closes: Arc::clone(&self.clean_closes),
+            lose: self.lose.clone(),
+        })
+    }
+}
+
+impl demand::Link for LoopbackLink {
+    type Handle = demand::server::Server;
+
+    fn handle(&self) -> Self::Handle {
+        demand::server::Server {
+            connection: self.halves.connection().clone(),
+            sessions: Arc::clone(self.halves.sessions()),
+            closing: self.halves.teardown.shutdown.clone(),
+        }
+    }
+
+    async fn ended(&mut self) -> String {
+        self.lose.cancelled().await;
+        "lost".to_owned()
+    }
+
+    /// Not counted if a forward kept a handle: [`drain`] asserts that msquic
+    /// has none left.
+    async fn close(self) {
+        drain(self.halves).await;
+        self.clean_closes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Bind first, connect when an application does, close when it has gone, and
+/// connect again for the next one -- for a TCP and a UDP forward sharing the
+/// connection.
+#[tokio::test]
+async fn a_forward_on_demand_connects_when_used_and_closes_when_not() {
+    const UNUSED: Duration = Duration::from_millis(300);
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dialed = || dials.load(std::sync::atomic::Ordering::SeqCst);
+    let clean_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shutdown = CancellationToken::new();
+    let server = demand::OnDemand::start(
+        DialsLoopback {
+            catalogue: Catalogue::new()
+                .with("db", Protocol::Tcp, shouting_service().await)
+                .with("dns", Protocol::Udp, shouting_datagram_service().await),
+            dials: Arc::clone(&dials),
+            clean_closes: Arc::clone(&clean_closes),
+            lose: CancellationToken::new(),
+        },
+        UNUSED,
+        shutdown.clone(),
+    );
+    let any = "127.0.0.1:0".parse().unwrap();
+    let tcp = client::forward_on_demand(server.clone(), any, "db".into(), shutdown.clone())
+        .await
+        .expect("forward a TCP port");
+    let udp = udp::forward_on_demand(server.clone(), any, "dns".into(), false, shutdown.clone())
+        .await
+        .expect("forward a UDP port");
+    assert_eq!(dialed(), 0, "binding the ports connected");
+
+    // The TCP one makes the connection, and holds it well past `UNUSED`.
+    let mut client = TcpStream::connect(tcp).await.expect("connect");
+    assert_eq!(&exchange(&mut client, b"hello").await, b"HELLO");
+    tokio::time::sleep(UNUSED * 3).await;
+    assert_eq!(&exchange(&mut client, b"again").await, b"AGAIN");
+    // A UDP source joins it.
+    let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    source.connect(udp).await.unwrap();
+    assert_eq!(&say(&source, b"query").await, b"QUERY");
+    assert_eq!(dialed(), 1);
+
+    // The application is done, and the UDP session is not: a minute has to
+    // pass for that. So the connection stays.
+    drop(client);
+    tokio::time::sleep(UNUSED * 3).await;
+    assert_eq!(*server.state().borrow(), demand::State::Connected);
+    assert_eq!(&say(&source, b"query").await, b"QUERY");
+    assert_eq!(dialed(), 1);
+
+    // Stopping ends the forwards, and they leave nothing behind.
+    shutdown.cancel();
+    server.stopped().await;
+    assert_eq!(clean_closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// The same with nothing left using it, and a datagram as what connects.
+#[tokio::test]
+async fn a_datagram_waits_for_the_connection_it_asks_for() {
+    const UNUSED: Duration = Duration::from_millis(300);
+    let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let dialed = || dials.load(std::sync::atomic::Ordering::SeqCst);
+    let clean_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shutdown = CancellationToken::new();
+    let server = demand::OnDemand::start(
+        DialsLoopback {
+            catalogue: Catalogue::new()
+                .with("db", Protocol::Tcp, shouting_service().await)
+                .with("dns", Protocol::Udp, shouting_datagram_service().await),
+            dials: Arc::clone(&dials),
+            clean_closes: Arc::clone(&clean_closes),
+            lose: CancellationToken::new(),
+        },
+        UNUSED,
+        shutdown.clone(),
+    );
+    let any = "127.0.0.1:0".parse().unwrap();
+    let tcp = client::forward_on_demand(server.clone(), any, "db".into(), shutdown.clone())
+        .await
+        .expect("forward a TCP port");
+    let udp = udp::forward_on_demand(server.clone(), any, "dns".into(), false, shutdown.clone())
+        .await
+        .expect("forward a UDP port");
+
+    for round in 1..=2 {
+        let mut client = TcpStream::connect(tcp).await.expect("connect");
+        assert_eq!(&exchange(&mut client, b"hello").await, b"HELLO");
+        assert_eq!(dialed(), round);
+        drop(client);
+        let mut state = server.state();
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            state.wait_for(|state| *state == demand::State::Idle),
+        )
+        .await
+        .expect("an unused connection is closed")
+        .unwrap();
+    }
+
+    let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    source.connect(udp).await.unwrap();
+    assert_eq!(&say(&source, b"query").await, b"QUERY");
+    assert_eq!(dialed(), 3);
+    shutdown.cancel();
+    server.stopped().await;
+    assert_eq!(clean_closes.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+/// A connection that is lost takes the forwards over it along: the application
+/// hears of it, and nothing they held is left.
+#[tokio::test]
+async fn losing_the_connection_ends_the_forwards_over_it() {
+    let clean_closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let lose = CancellationToken::new();
+    let shutdown = CancellationToken::new();
+    let server = demand::OnDemand::start(
+        DialsLoopback {
+            catalogue: Catalogue::new()
+                .with("db", Protocol::Tcp, shouting_service().await)
+                .with("dns", Protocol::Udp, shouting_datagram_service().await),
+            dials: Arc::default(),
+            clean_closes: Arc::clone(&clean_closes),
+            lose: lose.clone(),
+        },
+        demand::IDLE,
+        shutdown.clone(),
+    );
+    let any = "127.0.0.1:0".parse().unwrap();
+    let tcp = client::forward_on_demand(server.clone(), any, "db".into(), shutdown.clone())
+        .await
+        .expect("forward a TCP port");
+    let udp = udp::forward_on_demand(server.clone(), any, "dns".into(), false, shutdown.clone())
+        .await
+        .expect("forward a UDP port");
+    let mut client = TcpStream::connect(tcp).await.expect("connect");
+    assert_eq!(&exchange(&mut client, b"hello").await, b"HELLO");
+    let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    source.connect(udp).await.unwrap();
+    assert_eq!(&say(&source, b"query").await, b"QUERY");
+
+    lose.cancel();
+    let read = tokio::time::timeout(Duration::from_secs(10), client.read(&mut [0; 1])).await;
+    assert!(
+        matches!(read, Ok(Ok(0) | Err(_))),
+        "the application's connection outlived the server's: {read:?}"
+    );
+    // The forwards themselves are still up, so what is let go of here was let
+    // go of because of the loss.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while clean_closes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a forward kept its handle on a lost connection");
+    shutdown.cancel();
+    server.stopped().await;
+}
+
+/// An application that asked and was gone before the answer does not take the
+/// port with it.
+///
+/// **It is Windows that this is about**: a reply sent to a closed UDP port
+/// there comes back as an error from the next receive, and the forward used to
+/// stop for good on it. Elsewhere the reply just vanishes.
+#[tokio::test]
+async fn an_application_that_left_before_the_reply_does_not_end_the_port() {
+    let halves =
+        connected(Catalogue::new().with("dns", Protocol::Udp, shouting_datagram_service().await))
+            .await;
+    let udp = udp::forward(
+        Arc::clone(halves.sessions()),
+        "127.0.0.1:0".parse().unwrap(),
+        "dns".to_owned(),
+        false,
+        halves.teardown.shutdown.clone(),
+    )
+    .await
+    .expect("forward a UDP port");
+
+    let gone = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    gone.connect(udp).await.unwrap();
+    // The session is up, so the next answer is one round trip away.
+    assert_eq!(&say(&gone, b"query").await, b"QUERY");
+    gone.send(b"query").await.unwrap();
+    drop(gone);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let source = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    source.connect(udp).await.unwrap();
+    assert_eq!(&say(&source, b"query").await, b"QUERY");
+    drain(halves).await;
+}
+
+/// How much a writer gets rid of toward somebody who does not read, over
+/// `forward` and both of its ends: what it takes for "no more" to be true.
+async fn written_until_stuck(stream: &mut TcpStream) -> usize {
+    let chunk = [7; 64 * 1024];
+    let mut written = 0;
+    // A forward that never says "wait" has no end to this.
+    while written < 256 << 20 {
+        match tokio::time::timeout(Duration::from_secs(2), stream.write(&chunk)).await {
+            Ok(n) => written += n.expect("write"),
+            Err(_) => break,
+        }
+    }
+    written
+}
+
+/// **Neither end keeps what the other is not taking.** msquic takes whatever it
+/// is given and holds it until it can be sent, so a forward that only waits for
+/// msquic never waits: a large file over a slow path was all in memory, on the
+/// server for a download and on the client for an upload.
+#[tokio::test]
+async fn whoever_does_not_read_stops_whoever_writes() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let halves = connected(Catalogue::new().with("db", Protocol::Tcp, target)).await;
+    let local = client::forward(
+        halves.connection().clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        "db".to_owned(),
+        halves.teardown.shutdown.clone(),
+    )
+    .await
+    .expect("forward a local port");
+    let mut client = TcpStream::connect(local).await.expect("connect");
+    let (mut service, _) = listener.accept().await.expect("accept");
+
+    let up = written_until_stuck(&mut client).await;
+    let down = written_until_stuck(&mut service).await;
+    eprintln!("taken without being read: up {up}, down {down}");
+    // The sockets of both ends, QUIC's window, and what a forward may hold.
+    assert!(up < 32 << 20, "an upload nobody reads: {up} bytes");
+    assert!(down < 32 << 20, "a download nobody reads: {down} bytes");
+
+    // And it was only waiting: all of it arrives.
+    let mut left = up;
+    let mut some = vec![0; 1 << 20];
+    while left > 0 {
+        let read = tokio::time::timeout(Duration::from_secs(10), service.read(&mut some));
+        left -= read.await.expect("the rest arrives").expect("read");
+    }
+    drop((client, service));
+    drain(halves).await;
+}
+
+/// A service that has stopped reading does not keep a client that has gone.
+///
+/// The copy is waiting for the service then, and reads nothing it could hear
+/// the end of the connection from: every one of these stayed for as long as the
+/// server ran, with the connection it was on.
+#[tokio::test]
+async fn a_service_that_does_not_read_does_not_hold_the_connection() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = listener.local_addr().unwrap();
+    let halves = connected(Catalogue::new().with("db", Protocol::Tcp, target)).await;
+    let local = client::forward(
+        halves.connection().clone(),
+        "127.0.0.1:0".parse().unwrap(),
+        "db".to_owned(),
+        halves.teardown.shutdown.clone(),
+    )
+    .await
+    .expect("forward a local port");
+    let mut client = TcpStream::connect(local).await.expect("connect");
+    let (_service, _) = listener.accept().await.expect("accept");
+    written_until_stuck(&mut client).await;
+    // Which says so if a handle is left.
     drain(halves).await;
 }
 

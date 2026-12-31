@@ -35,6 +35,8 @@ pub mod config;
 /// The privacy policy, and refusing to run until it is agreed to.
 pub mod consent;
 pub mod datagram;
+/// A connection made when something asks for it, and closed when unused.
+pub mod demand;
 /// The Endpoint key: `--key`, and `--key-alg` for what a new one is.
 pub mod endpoint_key;
 pub mod frame;
@@ -52,6 +54,8 @@ pub mod path;
 pub mod server;
 pub mod session;
 pub mod shutdown;
+/// A QUIC stream that says when it is full.
+pub mod stream;
 pub mod transport;
 pub mod udp;
 
