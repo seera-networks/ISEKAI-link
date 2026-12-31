@@ -1,6 +1,7 @@
-//! The command-line side, shared by `portal-client` and `portal-server`
-//! (`docs/usage_stats_plan.md` §4.2, §4.5): `--share-stats`, `--reset-stats`
-//! and what `--stats` prints.
+//! The command-line side, shared by `portal-client`, `portal-server` and
+//! `isekai-companion` (`docs/usage_stats_plan.md` §4.2, §4.5): `--share-stats`,
+//! `--reset-stats` and what `--stats` prints. The last of the three reports
+//! under another name than its files have ([`commands_as`]).
 //!
 //! Everything here reads and writes the files on this device and nothing
 //! else; none of it opens a connection.
@@ -43,6 +44,12 @@ pub fn share(value: &str) -> Result<Share, String> {
 /// Does what `--share-stats` or `--reset-stats` asked, and returns the exit
 /// code; `None` when neither was given and the run goes on.
 pub fn commands(app: &str, version: &str, share: Option<Share>, reset: bool) -> Option<i32> {
+    commands_as(app, &Sender::new(app, version), share, reset)
+}
+
+/// [`commands`], for an application whose reports carry another name than its
+/// files: see [`Session::start_as`].
+pub fn commands_as(app: &str, sender: &Sender, share: Option<Share>, reset: bool) -> Option<i32> {
     if share.is_none() && !reset {
         return None;
     }
@@ -56,7 +63,7 @@ pub fn commands(app: &str, version: &str, share: Option<Share>, reset: bool) -> 
         }
         match share {
             None => Ok(0),
-            Some(Share::On) => turn_on(app, &local),
+            Some(Share::On) => turn_on(app, sender, &local),
             Some(Share::Off) => {
                 local.stop_sharing()?;
                 eprintln!(
@@ -69,7 +76,7 @@ pub fn commands(app: &str, version: &str, share: Option<Share>, reset: bool) -> 
                 Ok(0)
             }
             Some(Share::Show) => {
-                show(app, version, &local)?;
+                show(app, sender, &local)?;
                 Ok(0)
             }
         }
@@ -82,7 +89,9 @@ pub fn commands(app: &str, version: &str, share: Option<Share>, reset: bool) -> 
 
 /// Shows the explainer and asks. **Only a person at a terminal can agree**:
 /// sharing is a choice somebody makes, and a script piping `yes` is not that.
-fn turn_on(app: &str, local: &Local) -> anyhow::Result<i32> {
+/// Nor is a `yes` to a text that went into a file, so stdout, which the text
+/// is on, has to be the terminal as well.
+fn turn_on(app: &str, sender: &Sender, local: &Local) -> anyhow::Result<i32> {
     if local.choice()?.shares() {
         eprintln!("{app} already shares usage statistics (--share-stats status)");
         return Ok(0);
@@ -90,11 +99,25 @@ fn turn_on(app: &str, local: &Local) -> anyhow::Result<i32> {
     let language = Language::preferred();
     println!("{}", isekai_privacy::stats::text(language));
     println!("({})", isekai_privacy::stats::url(language));
-    if !std::io::stdin().is_terminal() {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         anyhow::bail!(
-            "agreeing to share usage statistics needs a person at a terminal: run \
-             `{app} --share-stats on` in one, read the text above, and answer"
+            "agreeing to share usage statistics needs a person at a terminal, reading: run \
+             `{app} --share-stats on` in one, with nothing redirected, read the text it \
+             prints, and answer"
         );
+    }
+    // The explainer says a report names the application, so say which name.
+    if sender.app != app {
+        match language {
+            Language::Japanese => println!(
+                "{app} のレポートの「アプリ」は {} になります。送るかどうかの選択は別々です。",
+                sender.app
+            ),
+            Language::English => println!(
+                "{app}'s reports name the application as {}. The choice to share is {app}'s own.",
+                sender.app
+            ),
+        }
     }
     let question = match language {
         Language::Japanese => format!(
@@ -138,7 +161,7 @@ fn status(app: &str, local: &Local) -> anyhow::Result<()> {
 
 /// The reports as they would go out, on stdout, so they can be read or
 /// saved.
-fn show(app: &str, version: &str, local: &Local) -> anyhow::Result<()> {
+fn show(app: &str, sender: &Sender, local: &Local) -> anyhow::Result<()> {
     let choice = local.choice()?;
     if !matches!(choice, Choice::On(_)) {
         eprintln!(
@@ -151,10 +174,6 @@ fn show(app: &str, version: &str, local: &Local) -> anyhow::Result<()> {
         eprintln!("nothing waits to be sent");
         return Ok(());
     }
-    let sender = Sender {
-        app: app.to_owned(),
-        version: version.to_owned(),
-    };
     let today = crate::local::day(OffsetDateTime::now_utc().date());
     for (period, day) in &pending.days {
         if *period >= today {

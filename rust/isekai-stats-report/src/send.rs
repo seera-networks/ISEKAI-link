@@ -62,6 +62,13 @@ pub struct Sender {
 }
 
 impl Sender {
+    pub fn new(app: &str, version: &str) -> Self {
+        Self {
+            app: app.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
     /// The report for `period`'s `day`.
     pub fn report(&self, period: &str, day: &Day) -> Report {
         Report {

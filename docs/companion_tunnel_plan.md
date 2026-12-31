@@ -550,6 +550,9 @@ ios/IsekaiCompanion/        【新】アプリと Packet Tunnel 拡張
 - パケットの解釈は外部入力の処理なので、fuzz を行う。長さと断片の扱いを重点にする。
 - 仮想アドレス、登録した名前、サービス名は統計に含めない。利用統計の `app` は、サーバが知らない
   名前を受け付けない（`docs/usage_stats_plan.md`）。最初は `portal-client` を名乗る。
+  **送るかどうかの選択、累計、送っていない値は Companion 自身のもの**で、`portal-client` とは
+  別に持つ（`isekai-companion --share-stats`）。説明文書の「アプリごとに選びます」のとおりにする
+  ためである。
 - プライバシーポリシーに、トンネルで扱う範囲と、Android で名前解決を有効にした場合の扱いを
   書き加える。
 - Google Play で配る場合は、VpnService の申告、説明動画、アプリ内での独立した説明と同意が要る。

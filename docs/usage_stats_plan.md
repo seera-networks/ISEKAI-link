@@ -384,6 +384,11 @@ relay 経由と直結に分けて取るのも簡単ではない。必要にな�
   送るのは、アプリごとに 1 通までである。そのため、`app`・`version`・`os`・`arch` の
   組み合わせが珍しいと、毎日のレポートが一続きに見えてしまう。たとえば、ある版の
   `portal-server` を `windows`/`aarch64` で動かしているのが 1 台だけ、という場合である。
+  - **`portal-client` だけは、1 台から 1 日に 2 通以上届くことがある。** 同じ名前を名乗る
+    アプリが複数あるためである（下の表の `app`）。どれも自分の選択で別々に送る。たとえば
+    デスクトップで `portal-client` と Companion の両方を有効にすると 2 通になる。k（§6）は
+    台数ではなくレポートの数なので、10 通でも 5 台ということがある。S7 の集計では、これを
+    見込んで k を決める。
   - したがって、「レポートを結び付けられない」とは約束しない。
   - 結び付けられる余地を小さくするために、サーバー側で 2 つのことをする（§6）。
     - 生のレポートの保存期間を短くする。
@@ -403,7 +408,7 @@ S0 の時点で未決だった点は、S3 でサーバー側（ISEKAI-link-serve
 | `schema` | `1`。ほかの値は 400 |
 | `report_id` | 小文字の 16 進数 32 桁 |
 | `period` | UTC の日付（`YYYY-MM-DD`）。受け付けるのは、サーバーの今日から 7 日前までである。今日の日付は形としては受け付けるが、日付が変わるまで保存しない（下の 503）。未来の日付は 400 |
-| `app` | `portal-client`、`portal-server`、`camera-server`、`camera-client` のどれか。ほかは 400。モバイルのアプリ（S6）は名前を足さず、今の名前を使う：Android と iOS のカメラは `camera-client`、LocalLine と Companion は `portal-client`。モバイルかどうかは `os` で分かる（LocalLine と Companion は区別しない） |
+| `app` | `portal-client`、`portal-server`、`camera-server`、`camera-client` のどれか。ほかは 400。モバイルのアプリ（S6）は名前を足さず、今の名前を使う：Android と iOS のカメラは `camera-client`、LocalLine と Companion は `portal-client`。モバイルかどうかは `os` で分かる（LocalLine と Companion は区別しない）。Linux と Windows の Companion も `portal-client` を名乗り、端末の中のファイルと送る選択だけを `isekai-companion` として別に持つ（`Session::start_as`） |
 | `version` | `MAJOR.MINOR.PATCH`。後ろに `-alpha`・`-beta`・`-pre`・`-rc` と 3 桁までの数字を付けてよい。それ以外（`-dev`、`+abc` など）は 400 |
 | `os` | `std::env::consts::OS` の書き方：`linux`、`macos`、`windows`、`android`、`ios` |
 | `arch` | `std::env::consts::ARCH` の書き方：`x86_64`、`aarch64`、`x86`、`arm`、`riscv64`。Android の ABI 名（`arm64-v8a` など）は使わない |
