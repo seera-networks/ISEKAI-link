@@ -93,6 +93,14 @@ impl Session {
     /// Never fails: with nowhere to keep counts, the run goes on and keeps
     /// none, saying so once.
     pub fn start(app: &str, version: &str, unattended: bool) -> Arc<Self> {
+        Self::start_as(app, Sender::new(app, version), unattended)
+    }
+
+    /// The same, for an application whose reports carry another name than its
+    /// files. The server takes only the names it knows, so a new application
+    /// may have to report under one of those. **The files stay `app`'s own**,
+    /// the choice to share among them: it is made per application (§4.5).
+    pub fn start_as(app: &str, sender: Sender, unattended: bool) -> Arc<Self> {
         let local = if unattended {
             // **Said, not silently skipped** (§4.5): somebody who chose to
             // share and finds nothing sent from these runs should know why.
@@ -112,17 +120,18 @@ impl Session {
                 }
             }
         };
-        Self::with(local, app, version)
+        Self::of(local, sender)
     }
 
     /// The same, with the files under `local`.
     pub fn with(local: Option<Local>, app: &str, version: &str) -> Arc<Self> {
+        Self::of(local, Sender::new(app, version))
+    }
+
+    fn of(local: Option<Local>, sender: Sender) -> Arc<Self> {
         Arc::new(Self {
             local,
-            sender: Sender {
-                app: app.to_owned(),
-                version: version.to_owned(),
-            },
+            sender,
             last: Mutex::new(Counts::of(&isekai_stats::snapshot())),
             sending: Mutex::new(None),
             busy: Arc::new(tokio::sync::Mutex::new(())),
@@ -410,6 +419,40 @@ mod tests {
         assert!(!Session::with(Some(local.clone()), "portal-client", "0.11.0").shares());
         local.share(isekai_privacy::Language::English).unwrap();
         assert!(Session::with(Some(local), "portal-client", "0.11.0").shares());
+    }
+
+    /// **Two that report under one name share separately**: the choice made in
+    /// one is not the other's, and neither are the days it keeps.
+    #[test]
+    fn a_name_in_common_is_not_a_choice_in_common() {
+        let dir = tempfile::tempdir().unwrap();
+        let sender = || Sender::new("portal-client", "0.11.0");
+        let client = Local::at(dir.path(), "portal-client");
+        let companion = Local::at(dir.path(), "isekai-companion");
+        let runs = || {
+            (
+                Session::of(Some(client.clone()), sender()),
+                Session::of(Some(companion.clone()), sender()),
+            )
+        };
+        client.share(isekai_privacy::Language::English).unwrap();
+        let (c, i) = runs();
+        assert_eq!((c.shares(), i.shares()), (true, false));
+
+        companion.share(isekai_privacy::Language::English).unwrap();
+        client.stop_sharing().unwrap();
+        let (c, i) = runs();
+        assert_eq!((c.shares(), i.shares()), (false, true));
+
+        let some: Counts =
+            serde_json::from_value(serde_json::json!({ "path": { "switched": 1 } })).unwrap();
+        let today = OffsetDateTime::now_utc().date();
+        companion.record(&some, today).unwrap();
+        assert!(client.totals().unwrap().groups.is_empty());
+        match i.preview().unwrap() {
+            Preview::Waiting(reports) => assert_eq!(reports[0].app, "portal-client"),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// **A run with nothing in flight ends at once**; one with a round in

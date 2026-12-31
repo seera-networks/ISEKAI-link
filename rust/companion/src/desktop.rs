@@ -44,6 +44,20 @@ struct Args {
     /// print the privacy policy and exit
     #[argh(switch)]
     show_privacy_policy: bool,
+    /// print what this run counted as it exits -- connections, and whether
+    /// they went direct (docs/usage-stats.en.md) -- and the totals kept on this
+    /// machine. Printing sends nothing
+    #[argh(switch)]
+    stats: bool,
+    /// forget the usage totals kept on this machine, and exit
+    #[argh(switch)]
+    reset_stats: bool,
+    /// share usage statistics once a day, or not: `on` shows what is sent and
+    /// asks, `off` stops and deletes what was not sent, `status` says which,
+    /// `show` prints what would be sent. Off unless turned on, and a choice
+    /// apart from portal-client's; exits after
+    #[argh(option, from_str_fn(isekai_stats_report::cli::share))]
+    share_stats: Option<isekai_stats_report::cli::Share>,
     /// the hosts, and which services they have. Default companion.toml
     #[argh(option, default = "PathBuf::from(\"companion.toml\")")]
     config: PathBuf,
@@ -87,7 +101,8 @@ struct Args {
     helper: PathBuf,
 }
 
-/// The name this program's agreement to the privacy policy is recorded under.
+/// The name this program's agreement to the privacy policy is recorded under,
+/// and its usage totals and the choice to share them.
 const APP: &str = "isekai-companion";
 
 /// What a run exits with that has not been told of an agreement. **Of its own**,
@@ -95,9 +110,10 @@ const APP: &str = "isekai-companion";
 /// `isekai-companion.service`.
 const NOT_AGREED: i32 = 78;
 
-/// And the one its usage is counted under. **portal-client's for now**: the
-/// server takes only names it knows, and this does what that does.
-const COUNTED_AS: &str = "portal-client";
+/// And the one its usage reports carry. **portal-client's for now**: the
+/// server takes only names it knows, and this does what that does. Whether
+/// there are any reports is this program's own choice, under [`APP`].
+const REPORTS_AS: &str = "portal-client";
 
 /// Whose key history it is, and who says what about it.
 const PROGRAM: portal_core::key_log::Program = portal_core::key_log::Program {
@@ -148,6 +164,14 @@ pub async fn main() -> anyhow::Result<()> {
         print!("{EXAMPLE}");
         portal_core::shutdown::leave(0).await
     }
+    // These only read and write this program's own files, open nothing, and
+    // exit.
+    let sender = isekai_stats_report::send::Sender::new(REPORTS_AS, env!("CARGO_PKG_VERSION"));
+    if let Some(code) =
+        isekai_stats_report::cli::commands_as(APP, &sender, args.share_stats, args.reset_stats)
+    {
+        portal_core::shutdown::leave(code).await
+    }
     // Before anything that collects what the policy is about.
     match portal_core::consent::gate(APP, args.accept_privacy_policy, args.show_privacy_policy) {
         Ok(portal_core::consent::Decision::Proceed) => {}
@@ -157,7 +181,8 @@ pub async fn main() -> anyhow::Result<()> {
             portal_core::shutdown::leave(NOT_AGREED).await
         }
     }
-    let usage = isekai_stats_report::Session::start(COUNTED_AS, env!("CARGO_PKG_VERSION"), false);
+    let usage = isekai_stats_report::Session::start_as(APP, sender, false);
+    let stats = args.stats;
     let proxy_url = args.proxy_url.clone();
     usage.spawn(move || isekai_p2p_core::transport::MasqueH3Transport::connect(&proxy_url));
     let code = match run(args).await {
@@ -170,6 +195,9 @@ pub async fn main() -> anyhow::Result<()> {
     usage
         .finish(isekai_stats_report::session::WAIT_AT_EXIT)
         .await;
+    if stats {
+        isekai_stats_report::cli::print_stats(APP, &usage);
+    }
     portal_core::shutdown::leave(code).await
 }
 
