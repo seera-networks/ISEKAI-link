@@ -6,6 +6,9 @@ Install ISEKAI Companion's tunnel helper, as a service.
 Run as an administrator. Installing again replaces the helper and keeps its
 configuration. uninstall.ps1 undoes all of it.
 
+The helper alone, from where it was built. For more than that there is an MSI:
+scripts/build-msi.ps1.
+
 .PARAMETER From
 Where companion-helper.exe and wintun.dll are.
 
@@ -51,18 +54,11 @@ if (Test-Path $runtime) { Copy-Item $runtime $dir }
 if ($LASTEXITCODE) { throw "$exe does not run. Does this machine have vcruntime140.dll?" }
 
 if (-not (Test-Path $config)) {
-    $text = (& $exe --example-config) -join "`n"
-    # In single quotes a backslash is one, and there can be no single quote.
-    $quote = {
-        if ($_ -notlike "*'*") { "'$_'" }
-        else { '"' + $_.Replace('\', '\\').Replace('"', '\"') + '"' }
-    }
-    $users = ($User | ForEach-Object $quote) -join ', '
-    $names = -join ($HostName | ForEach-Object $quote | ForEach-Object { "`n  $_," })
-    if ($User) { $text = $text.Replace("`nusers = []", "`nusers = [$users]") }
-    if ($HostName) { $text = $text.Replace("`nnames = [", "`nnames = [$names") }
-    # Not Set-Content: what that calls UTF-8 depends on the PowerShell.
-    [IO.File]::WriteAllText($config, "$text`n")
+    $new = @('--new-config')
+    if ($User) { $new += '--users', ($User -join ',') }
+    if ($HostName) { $new += '--names', ($HostName -join ',') }
+    & $exe $new
+    if ($LASTEXITCODE) { throw "$config was not written" }
 } elseif ($User -or $HostName) {
     Write-Warning ("-User and -HostName were not used: $config is there already. " +
         "Change it, and then: Restart-Service $service")

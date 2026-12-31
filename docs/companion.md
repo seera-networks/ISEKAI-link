@@ -90,24 +90,46 @@ names = ["wiki.corp.example"]
 
 ### Windows
 
-In PowerShell as an administrator, in `rust`, for the user `alice`:
+Make an installer, in `rust`. This needs a [.NET SDK](https://dotnet.microsoft.com/download),
+8 or later:
 
 ```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-..\packaging\windows\install.ps1 -From target\dist\companion -User alice -HostName wiki.corp.example
+..\scripts\build-msi.ps1 target\dist\companion target\dist\isekai-companion.msi
 ```
 
-It puts the helper in `C:\Program Files\ISEKAI Companion`, and starts it as a
-service that is there from then on. `helper.toml` in that folder has the same
-`users` and `names` as above, and is read when the service starts:
+Open it, and it asks who may have a tunnel, which is you unless you change it,
+and for which real host names. It runs on this machine and on others, from
+Windows 10 version 1809 and Windows Server 2019 on. It is not signed, and Windows
+says so.
+
+To install it without being asked anything, as an administrator. **Nobody may
+have a tunnel unless `USERS` says who**:
+
+```powershell
+msiexec /i isekai-companion.msi /qn USERS="alice,CORP\bob" HOSTNAMES="wiki.corp.example"
+```
+
+All of it is in `C:\Program Files\ISEKAI Companion`: the helper, a service that is
+there from then on, and the two other programs, which are found from any terminal
+opened after this. `helper.toml` in that folder has the same `users` and `names`
+as above, and is read when the service starts:
 
 ```powershell
 Restart-Service IsekaiCompanionHelper
 ```
 
-`uninstall.ps1`, beside `install.ps1`, removes all of it again, the driver
-included unless another program uses that. Windows itself remembers the name of
-the network.
+A later version is installed over this one, and leaves `helper.toml` as it is.
+Uninstall it in Windows' Settings: that removes all of it, `helper.toml` too, and
+the driver unless another program uses that. What Companion keeps for each user
+stays. Windows itself remembers the name of the network.
+
+Without a .NET SDK, a script installs the helper alone, in PowerShell as an
+administrator. `uninstall.ps1`, beside it, removes it again:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+..\packaging\windows\install.ps1 -From target\dist\companion -User alice -HostName wiki.corp.example
+```
 
 ### Both
 
