@@ -213,21 +213,26 @@ private val RelayBlue = Color(0xFF2F7BE5)
  * or no path at all). **The words always say it too**, so the colour is never
  * the only sign.
  */
+private data class ShareLook(val color: Color, val label: String, val pulsing: Boolean)
+
 @Composable
-private fun ShareStatus(state: ShareService.State, route: ShareService.Route?) {
-    val (color, label, pulsing) = when (state) {
-        is ShareService.State.Off -> Triple(Color.Gray, "Not sharing", false)
-        is ShareService.State.Connecting -> Triple(Color.Gray, "Connecting...", true)
-        is ShareService.State.Stuck -> Triple(MaterialTheme.colorScheme.error, "Not connected", false)
-        is ShareService.State.Sharing -> when (route) {
-            ShareService.Route.DIRECT -> Triple(DirectGreen, "Connected directly", false)
-            ShareService.Route.RELAY -> Triple(RelayBlue, "Connected through a relay", false)
-            ShareService.Route.NONE -> Triple(MaterialTheme.colorScheme.error, "Connected, but no path is left", false)
-            // Sharing has started; the core's first route is a moment behind.
-            null -> Triple(Color.Gray, "Connected", true)
-        }
+private fun shareLook(state: ShareService.State, route: ShareService.Route?): ShareLook = when (state) {
+    is ShareService.State.Off -> ShareLook(Color.Gray, "Not sharing", false)
+    is ShareService.State.Connecting -> ShareLook(Color.Gray, "Connecting...", true)
+    is ShareService.State.Stuck -> ShareLook(MaterialTheme.colorScheme.error, "Not connected", false)
+    is ShareService.State.Sharing -> when (route) {
+        ShareService.Route.DIRECT -> ShareLook(DirectGreen, "Connected directly", false)
+        ShareService.Route.RELAY -> ShareLook(RelayBlue, "Connected through a relay", false)
+        ShareService.Route.NONE -> ShareLook(MaterialTheme.colorScheme.error, "Connected, but no path is left", false)
+        // Sharing has started; the core's first route is a moment behind.
+        null -> ShareLook(Color.Gray, "Connected", true)
     }
-    val alpha = if (pulsing) {
+}
+
+/** The dot itself, pulsing while a connection is being made. */
+@Composable
+private fun ShareDot(look: ShareLook) {
+    val alpha = if (look.pulsing) {
         val pulse = rememberInfiniteTransition(label = "share status")
         pulse.animateFloat(
             initialValue = 1f,
@@ -238,17 +243,52 @@ private fun ShareStatus(state: ShareService.State, route: ShareService.Route?) {
     } else {
         1f
     }
+    Box(
+        Modifier
+            .size(12.dp)
+            .background(look.color.copy(alpha = look.color.alpha * alpha), CircleShape)
+    )
+}
+
+@Composable
+private fun ShareStatus(state: ShareService.State, route: ShareService.Route?, count: Int) {
+    val look = shareLook(state, route)
+    val label = if (state is ShareService.State.Off || count == 0) look.label
+        else look.label + " · " + if (count == 1) "1 service" else "$count services"
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.semantics(mergeDescendants = true) {},
     ) {
-        Box(
-            Modifier
-                .size(12.dp)
-                .background(color.copy(alpha = color.alpha * alpha), CircleShape)
-        )
+        ShareDot(look)
         Text(label, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+/** Two overlapping sheets: copy. Drawn, as the app carries no icon set. */
+@Composable
+private fun CopyGlyph(color: Color) {
+    androidx.compose.foundation.Canvas(Modifier.size(18.dp)) {
+        val w = 1.8.dp.toPx()
+        val r = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx())
+        val sheet = androidx.compose.ui.geometry.Size(size.width * 0.62f, size.height * 0.62f)
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = w)
+        drawRoundRect(color, topLeft = androidx.compose.ui.geometry.Offset(w, w), size = sheet, cornerRadius = r, style = stroke)
+        drawRoundRect(
+            color,
+            topLeft = androidx.compose.ui.geometry.Offset(size.width - sheet.width - w, size.height - sheet.height - w),
+            size = sheet, cornerRadius = r, style = stroke,
+        )
+    }
+}
+
+/** A cross: remove. */
+@Composable
+private fun CloseGlyph(color: Color) {
+    androidx.compose.foundation.Canvas(Modifier.size(14.dp)) {
+        val w = 2.dp.toPx()
+        drawLine(color, androidx.compose.ui.geometry.Offset(0f, 0f), androidx.compose.ui.geometry.Offset(size.width, size.height), w)
+        drawLine(color, androidx.compose.ui.geometry.Offset(size.width, 0f), androidx.compose.ui.geometry.Offset(0f, size.height), w)
     }
 }
 
@@ -1937,24 +1977,6 @@ private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
  * updated on each key: deleting 13305 passes through 1330, a valid port. [id] keeps
  * a row's fields with it when another row is removed.
  */
-private data class ShareRow(
-    val service: String,
-    val portText: String,
-    val on: Boolean,
-    val savedPort: Int = portText.toIntOrNull() ?: DEFAULT_SHARE_PORT,
-    val id: Long = nextShareRowId.getAndIncrement(),
-) {
-    val port: Int? get() = portText.toIntOrNull()?.takeIf { it in 1024..65535 }
-
-    /** The port as typed. */
-    fun withPortText(text: String): ShareRow = copy(portText = text)
-
-    /** On leaving the field: a valid port becomes the one kept. */
-    fun committed(): ShareRow = port?.let { copy(savedPort = it) } ?: this
-}
-
-private val nextShareRowId = java.util.concurrent.atomic.AtomicLong()
-
 /** What a person types into the other app: a web address, except for SSH. */
 private fun shareAddress(f: ShareForward): String =
     if (f.service.trim().lowercase() == "ssh") "127.0.0.1:${f.port}" else "http://127.0.0.1:${f.port}"
@@ -1963,35 +1985,39 @@ private fun shareAddress(f: ShareForward): String =
  * Starts and stops [ShareService]: services from the paired server, each on a
  * fixed 127.0.0.1 port, for other apps on this phone (Lemonade Mobile, an SSH
  * app, a browser) to use while this app is in the background. **Several at
- * once**: every row that is ticked is shared, over one connection.
+ * once**: every line on the list is shared, over one connection.
  *
- * The rows are kept across launches. Changing them means Stop, edit, Start:
- * the services share one connection, so changing one reconnects them all.
+ * The lines are kept across launches. Adding or removing one means Stop,
+ * change, Start: the services share one connection, so changing one
+ * reconnects them all.
  */
 @Composable
 private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     val context = LocalContext.current
     val state by ShareService.state.collectAsState()
     val route by ShareService.route.collectAsState()
-    var rows by remember {
-        mutableStateOf(ShareService.savedEntries(context).map { ShareRow(it.service, it.port.toString(), it.on) })
+    // Every line on the list is shared. A line someone had unticked before
+    // there were no ticks is left out rather than shared unasked.
+    var entries by remember {
+        mutableStateOf(ShareService.savedEntries(context).filter { it.on })
     }
-    val save: (List<ShareRow>) -> Unit = { next ->
-        rows = next
-        // A row whose port is half-typed is kept with its last valid port:
-        // Android can end the app before the typing is done.
-        ShareService.saveEntries(
-            context,
-            next.map { r -> ShareEntry(r.service.trim(), r.port ?: r.savedPort, r.on) },
-        )
+    val save: (List<ShareEntry>) -> Unit = { next ->
+        entries = next
+        ShareService.saveEntries(context, next)
     }
-    val chosen = rows.filter { it.on }
-    val forwards = chosen.mapNotNull { r -> r.port?.let { ShareForward(r.service.trim(), it) } }
-    val duplicatePorts = chosen.mapNotNull { it.port }.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
-    val canShare = chosen.isNotEmpty() &&
-        forwards.size == chosen.size &&
-        chosen.all { it.service.isNotBlank() } &&
-        duplicatePorts.isEmpty()
+    /** The first port from the default up that no line has. */
+    fun nextFreePort(list: List<ShareEntry>): Int {
+        val used = list.map { it.port }.toSet()
+        return (DEFAULT_SHARE_PORT..65535).firstOrNull { it !in used } ?: DEFAULT_SHARE_PORT
+    }
+    var newService by remember { mutableStateOf("") }
+    var newPortText by remember { mutableStateOf(nextFreePort(entries).toString()) }
+    val newPort = newPortText.toIntOrNull()?.takeIf { it in 1024..65535 }
+    val portTaken = newPort != null && entries.any { it.port == newPort }
+    val serviceTaken = entries.any { it.service == newService.trim() }
+    val canAdd = newService.isNotBlank() && newPort != null && !portTaken && !serviceTaken
+    val forwards = entries.map { ShareForward(it.service, it.port) }
+    val canShare = entries.isNotEmpty()
     val on = state !is ShareService.State.Off
 
     // Both of these change while this screen is away (in Settings, or with
@@ -2054,80 +2080,10 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
 
     Text("Share with other apps", style = MaterialTheme.typography.titleMedium)
     Text(
-        "Keeps services from your server on this phone at 127.0.0.1, each on its own port, so other apps " +
-            "can use them while this one is in the background. Every ticked service is shared at once. " +
+        "Each service is kept on this phone at 127.0.0.1, for other apps to use. " +
             "Any app on the phone can reach them while sharing is on.",
         style = MaterialTheme.typography.bodySmall,
     )
-    rows.forEachIndexed { i, row ->
-        key(row.id) {
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Checkbox(
-                    checked = row.on,
-                    onCheckedChange = { checked -> save(rows.toMutableList().also { it[i] = row.copy(on = checked) }) },
-                    enabled = !on,
-                    modifier = Modifier.semantics { contentDescription = "Share ${row.service.ifBlank { "this service" }}" },
-                )
-                OutlinedTextField(
-                    value = row.service,
-                    onValueChange = { v -> save(rows.toMutableList().also { it[i] = row.copy(service = v) }) },
-                    label = { Text("Service") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true,
-                    enabled = !on,
-                    isError = row.on && row.service.isBlank(),
-                )
-                OutlinedTextField(
-                    value = row.portText,
-                    onValueChange = { v ->
-                        save(rows.toMutableList().also { it[i] = row.withPortText(v.filter(Char::isDigit).take(5)) })
-                    },
-                    label = { Text("Port") },
-                    modifier = Modifier.width(96.dp).onFocusChanged { f ->
-                        if (!f.isFocused) {
-                            val cur = rows.getOrNull(i)
-                            if (cur != null && cur.id == row.id && cur.committed() != cur) {
-                                save(rows.toMutableList().also { it[i] = cur.committed() })
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    enabled = !on,
-                    isError = row.on && (row.port ?: -1).let { it == -1 || it in duplicatePorts },
-                )
-                if (rows.size > 1) {
-                    TextButton(
-                        onClick = { save(rows.toMutableList().also { it.removeAt(i) }) },
-                        enabled = !on,
-                        modifier = Modifier.semantics { contentDescription = "Remove ${row.service.ifBlank { "this row" }}" },
-                    ) { Text("✕") }
-                }
-            }
-        }
-    }
-    if (duplicatePorts.isNotEmpty()) {
-        Text(
-            "Each service needs its own port (${duplicatePorts.joinToString()} is used twice).",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.error,
-        )
-    }
-    TextButton(
-        onClick = {
-            // The first port from the default up that no row has, so the new
-            // row never starts on a port that is already taken.
-            val used = rows.map { it.port ?: it.savedPort }.toSet()
-            val next = (DEFAULT_SHARE_PORT..65535).firstOrNull { it !in used } ?: DEFAULT_SHARE_PORT
-            save(rows + ShareRow("", next.toString(), on = true))
-        },
-        enabled = !on,
-    ) { Text("+ Add a service") }
-    if (on) {
-        Text("To change what is shared, press Stop first.", style = MaterialTheme.typography.bodySmall)
-    }
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(
             onClick = { if (restricted) askAboutRestriction = true else beginSharing() },
@@ -2135,46 +2091,89 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
         ) { Text("Start sharing") }
         Button(onClick = { ShareService.stop(context) }, enabled = on) { Text("Stop") }
     }
+    ShareStatus(state, route, entries.size)
+    when (val s = state) {
+        is ShareService.State.Connecting -> if (s.why.isNotEmpty()) Text(s.why, style = MaterialTheme.typography.bodySmall)
+        is ShareService.State.Stuck -> Text(s.why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        else -> {}
+    }
     if (!signedIn) {
         Text("Sharing needs an Auth0 sign-in (the fallback token is not enough).", style = MaterialTheme.typography.bodySmall)
     }
 
-    ShareStatus(state, route)
-    when (val s = state) {
-        is ShareService.State.Off -> {}
-        is ShareService.State.Connecting -> Text(
-            "Connecting " + s.forwards.joinToString { "\"${it.service}\"" } + "..." +
-                if (s.why.isEmpty()) "" else " (${s.why})",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        is ShareService.State.Stuck -> Text(s.why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        is ShareService.State.Sharing -> {
-            Text(
-                if (s.forwards.size == 1) "Sharing. In the other app, use this address:"
-                else "Sharing ${s.forwards.size} services. In the other apps, use these addresses:",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            s.forwards.forEach { f ->
-                val address = shareAddress(f)
+    // One line per service: how it is connected, its address, copy, remove.
+    val look = shareLook(state, route)
+    val divider = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+    Column {
+        if (entries.isNotEmpty()) HorizontalDivider(color = divider)
+        entries.forEach { e ->
+            key(e.service, e.port) {
+                val address = shareAddress(ShareForward(e.service, e.port))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
                 ) {
+                    Box(Modifier.semantics { contentDescription = look.label }) { ShareDot(look) }
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(f.service, style = MaterialTheme.typography.labelMedium)
-                        Text(address, style = MaterialTheme.typography.bodyLarge)
+                        Text(e.service, style = MaterialTheme.typography.titleSmall)
+                        Text(address, style = MaterialTheme.typography.bodyMedium, color = IsekaiColors.TextMuted)
                     }
-                    TextButton(
+                    IconButton(
                         onClick = {
                             context.getSystemService(ClipboardManager::class.java)
                                 ?.setPrimaryClip(ClipData.newPlainText("Server address", address))
                         },
-                        modifier = Modifier.semantics { contentDescription = "Copy the address for ${f.service}" },
-                    ) { Text("Copy") }
+                        modifier = Modifier.semantics { contentDescription = "Copy the address for ${e.service}" },
+                    ) { CopyGlyph(IsekaiColors.Mint) }
+                    IconButton(
+                        onClick = { save(entries.filterNot { it == e }) },
+                        enabled = !on,
+                        modifier = Modifier.semantics { contentDescription = "Remove ${e.service}" },
+                    ) { CloseGlyph(if (on) IsekaiColors.TextFaint.copy(alpha = 0.5f) else IsekaiColors.TextMuted) }
                 }
+                HorizontalDivider(color = divider)
             }
         }
     }
+
+    // The one add line.
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = newService,
+            onValueChange = { newService = it },
+            label = { Text("Service") },
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            enabled = !on,
+            isError = serviceTaken,
+        )
+        OutlinedTextField(
+            value = newPortText,
+            onValueChange = { v -> newPortText = v.filter(Char::isDigit).take(5) },
+            label = { Text("Port") },
+            modifier = Modifier.width(88.dp),
+            singleLine = true,
+            enabled = !on,
+            isError = newPortText.isNotEmpty() && (newPort == null || portTaken),
+        )
+        OutlinedButton(
+            onClick = {
+                val next = entries + ShareEntry(newService.trim(), newPort!!, on = true)
+                save(next)
+                newService = ""
+                newPortText = nextFreePort(next).toString()
+            },
+            enabled = !on && canAdd,
+        ) { Text("Add") }
+    }
+    when {
+        on -> Text("To add or remove a service, press Stop first.", style = MaterialTheme.typography.bodySmall)
+        portTaken -> Text("Port $newPort is already used by another service.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        serviceTaken -> Text("\"${newService.trim()}\" is already on the list.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        newPortText.isNotEmpty() && newPort == null -> Text("Use a port from 1024 to 65535.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    }
+
     if (stopped) {
         Text(
             "Sharing stopped: Android ended it while ${context.getString(R.string.app_name)} was in the background.",
