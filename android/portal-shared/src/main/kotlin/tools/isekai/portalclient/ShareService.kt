@@ -46,8 +46,8 @@ import java.io.File
 
 private const val TAG = "PortalShare"
 
-/** Lemonade Server's own default port, so the address other apps are given looks familiar. */
-const val DEFAULT_SHARE_PORT = 13305
+/** The first port offered for a new row: an easy number, free on most phones. */
+const val DEFAULT_SHARE_PORT = 8000
 const val DEFAULT_SHARE_SERVICE = "lemonade"
 
 /** One service shared on one local port. */
