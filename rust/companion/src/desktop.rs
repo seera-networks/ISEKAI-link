@@ -160,10 +160,6 @@ pub async fn main() -> anyhow::Result<()> {
     let args: Args = argh::from_env();
     // **Every way out is `leave`**, which does not close msquic's registration:
     // that waits for what may never come (`portal_core::shutdown`).
-    if args.example_config {
-        print!("{EXAMPLE}");
-        portal_core::shutdown::leave(0).await
-    }
     // These only read and write this program's own files, open nothing, and
     // exit.
     let sender = isekai_stats_report::send::Sender::new(REPORTS_AS, env!("CARGO_PKG_VERSION"));
@@ -171,6 +167,10 @@ pub async fn main() -> anyhow::Result<()> {
         isekai_stats_report::cli::commands_as(APP, &sender, args.share_stats, args.reset_stats)
     {
         portal_core::shutdown::leave(code).await
+    }
+    if args.example_config {
+        print!("{EXAMPLE}");
+        portal_core::shutdown::leave(0).await
     }
     // Before anything that collects what the policy is about.
     match portal_core::consent::gate(APP, args.accept_privacy_policy, args.show_privacy_policy) {

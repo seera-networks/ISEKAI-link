@@ -1,6 +1,7 @@
-//! The command-line side, shared by `portal-client` and `portal-server`
-//! (`docs/usage_stats_plan.md` §4.2, §4.5): `--share-stats`, `--reset-stats`
-//! and what `--stats` prints.
+//! The command-line side, shared by `portal-client`, `portal-server` and
+//! `isekai-companion` (`docs/usage_stats_plan.md` §4.2, §4.5): `--share-stats`,
+//! `--reset-stats` and what `--stats` prints. The last of the three reports
+//! under another name than its files have ([`commands_as`]).
 //!
 //! Everything here reads and writes the files on this device and nothing
 //! else; none of it opens a connection.
@@ -88,6 +89,8 @@ pub fn commands_as(app: &str, sender: &Sender, share: Option<Share>, reset: bool
 
 /// Shows the explainer and asks. **Only a person at a terminal can agree**:
 /// sharing is a choice somebody makes, and a script piping `yes` is not that.
+/// Nor is a `yes` to a text that went into a file, so stdout, which the text
+/// is on, has to be the terminal as well.
 fn turn_on(app: &str, sender: &Sender, local: &Local) -> anyhow::Result<i32> {
     if local.choice()?.shares() {
         eprintln!("{app} already shares usage statistics (--share-stats status)");
@@ -96,10 +99,11 @@ fn turn_on(app: &str, sender: &Sender, local: &Local) -> anyhow::Result<i32> {
     let language = Language::preferred();
     println!("{}", isekai_privacy::stats::text(language));
     println!("({})", isekai_privacy::stats::url(language));
-    if !std::io::stdin().is_terminal() {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         anyhow::bail!(
-            "agreeing to share usage statistics needs a person at a terminal: run \
-             `{app} --share-stats on` in one, read the text above, and answer"
+            "agreeing to share usage statistics needs a person at a terminal, reading: run \
+             `{app} --share-stats on` in one, with nothing redirected, read the text it \
+             prints, and answer"
         );
     }
     // The explainer says a report names the application, so say which name.
