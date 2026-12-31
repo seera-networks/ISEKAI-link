@@ -558,10 +558,11 @@ jobs:
           }
           cargo test -p companion --test tunnel -- --ignored --nocapture
           $config = Get-Content -Raw "$dir\helper.toml"
-          # Again, and as a later version would: the configuration stays.
+          # Again, and as a later version would: the configuration stays, and what
+          # is not to be used need not be right.
           msi "/fa `"$msi`""
           ../scripts/build-msi.ps1 target/dist/companion target/dist/companion.msi
-          msi "/i `"$msi`" USERS=somebody"
+          msi "/i `"$msi`" USERS=somebody HOSTNAMES=*.example"
           ready
           if ((Get-Content -Raw "$dir\helper.toml") -ne $config) { throw 'helper.toml has changed' }
           msi "/x `"$msi`""

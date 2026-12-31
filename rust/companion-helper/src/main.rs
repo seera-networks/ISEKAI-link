@@ -23,7 +23,7 @@ fn main() {
 #[cfg(windows)]
 mod windows {
     use std::fs::File;
-    use std::io::{ErrorKind, Write as _};
+    use std::io::Write as _;
     use std::path::PathBuf;
 
     use anyhow::Context as _;
@@ -55,8 +55,11 @@ mod windows {
         /// between them
         #[argh(option, default = "String::new()")]
         names: String,
-        /// remove what the service has left on this machine, its driver and
-        /// --config included, once it is stopped. For uninstalling it
+        /// remove what --new-config has written. For an installation that failed
+        #[argh(switch)]
+        undo_new_config: bool,
+        /// remove what the service has left on this machine, its driver
+        /// included, once it is stopped. For uninstalling it
         #[argh(switch)]
         clean_up: bool,
         /// print the version and exit
@@ -75,22 +78,22 @@ mod windows {
         } else if args.example_config {
             print!("{}", config::EXAMPLE);
         } else if args.new_config {
+            // Looked at first: what is not to be used need not be right.
+            if config.exists() {
+                println!("{} stays as it is", config.display());
+                return Ok(());
+            }
             let text = config::filled_in(&args.users, &args.names)?;
-            match File::create_new(&config) {
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                    println!("{} stays as it is", config.display());
-                }
-                file => file
-                    .and_then(|mut file| file.write_all(text.as_bytes()))
-                    .with_context(|| format!("write {}", config.display()))?,
-            }
+            let written = File::create_new(&config).and_then(|mut file| {
+                // One cut short would be taken for the administrator's own.
+                file.write_all(text.as_bytes())
+                    .inspect_err(|_| drop(std::fs::remove_file(&config)))
+            });
+            written.with_context(|| format!("write {}", config.display()))?;
+        } else if args.undo_new_config {
+            std::fs::remove_file(&config)
+                .with_context(|| format!("remove {}", config.display()))?;
         } else if args.clean_up {
-            match std::fs::remove_file(&config) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    return Err(e).with_context(|| format!("remove {}", config.display()));
-                }
-                _ => {}
-            }
             service::clean_up()?;
         } else if args.service {
             service::run(config)?;

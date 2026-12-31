@@ -13,8 +13,9 @@
   <Package Name="ISEKAI Companion" Manufacturer="Seera Networks" Version="$(Version)"
            UpgradeCode="1D9E2D0A-6E1B-4E3F-9C55-0B8A7C6D2F41" Scope="perMachine">
     <SummaryInformation Description="ISEKAI Companion $(Version)" />
-    <!-- Not a second one beside it, for a build of the same version. -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes"
+    <!-- Not a second one beside it, for a build of the same version. **The one
+         before is removed within what a failure undoes**, so that it is back then. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A later version of ISEKAI Companion is installed." />
     <MediaTemplate EmbedCab="yes" />
 
@@ -28,6 +29,11 @@
          Windows would otherwise end whatever has one open, without a word where
          nothing is asked, or give up on removing this. -->
     <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+
+    <!-- **Every file is put there, whatever version there is.** Windows would skip
+         one that is older than the one before has, such as a runtime of another
+         build machine's, and then remove that with the one before. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
 
     <Property Id="BUILD">
       <RegistrySearch Root="HKLM" Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
@@ -47,9 +53,10 @@
       </DirectorySearch>
     </Property>
 
-    <!-- **Where only administrators can write**, as the helper runs as SYSTEM. -->
+    <!-- **Where only administrators can write**, as the helper runs as SYSTEM. In
+         capitals it would be for whoever installs it to say. -->
     <StandardDirectory Id="ProgramFiles64Folder">
-      <Directory Id="INSTALLFOLDER" Name="ISEKAI Companion" />
+      <Directory Id="InstallFolder" Name="ISEKAI Companion" />
     </StandardDirectory>
 
     <Feature Id="Companion" Title="ISEKAI Companion">
@@ -60,16 +67,16 @@
     </Feature>
 
     <!-- Everything scripts/bundle-apps.ps1 and fetch-wintun.ps1 have put there. -->
-    <ComponentGroup Id="Programs" Directory="INSTALLFOLDER">
+    <ComponentGroup Id="Programs" Directory="InstallFolder">
       <Files Include="$(From)\**">
         <Exclude Files="$(From)\companion-helper.exe" />
       </Files>
     </ComponentGroup>
 
-    <Component Id="Helper" Directory="INSTALLFOLDER">
+    <Component Id="Helper" Directory="InstallFolder">
       <File Id="Helper.exe" Source="$(From)\companion-helper.exe" KeyPath="yes" />
       <ServiceInstall Name="IsekaiCompanionHelper" DisplayName="ISEKAI Companion helper"
-                      Description="Opens ISEKAI Companion's tunnel for the users named in [INSTALLFOLDER]helper.toml"
+                      Description="Opens ISEKAI Companion's tunnel for the users named in [InstallFolder]helper.toml"
                       Type="ownProcess" Start="auto" ErrorControl="normal" Arguments="--service">
         <!-- Should it crash, to remove the names it has left, and to be asked
              again. -->
@@ -94,18 +101,22 @@
     </Component>
 
     <!-- So that `isekai-companion` is found. -->
-    <Component Id="Path" Directory="INSTALLFOLDER" Guid="6B0C6F0B-3C1E-4F0B-8C0F-2E1B7C5A9D12">
+    <Component Id="Path" Directory="InstallFolder" Guid="6B0C6F0B-3C1E-4F0B-8C0F-2E1B7C5A9D12">
       <CreateFolder />
       <!-- One that was there before this is not removed otherwise. -->
       <RemoveFolder Id="Folder" On="uninstall" />
-      <Environment Id="Path" Name="PATH" Value="[INSTALLFOLDER]" Part="last" Action="set"
+      <!-- **helper.toml is not the installer's own**: it stays when a later version
+           replaces this one, and goes when nothing does. Windows leaves this out
+           while the property is not set. -->
+      <RemoveFile Id="Config" Name="helper.toml" On="uninstall" Property="ConfigFolder" />
+      <Environment Id="Path" Name="PATH" Value="[InstallFolder]" Part="last" Action="set"
                    System="yes" />
     </Component>
 
     <!-- What the service says is in the Application log. Windows needs a file that
          has the text of its event, and that of EventCreate.exe is whatever was
          logged. -->
-    <Component Id="Log" Directory="INSTALLFOLDER">
+    <Component Id="Log" Directory="InstallFolder">
       <RegistryKey Root="HKLM"
                    Key="SYSTEM\CurrentControlSet\Services\EventLog\Application\ISEKAI Companion">
         <RegistryValue Name="EventMessageFile" Type="expandable" KeyPath="yes"
@@ -114,18 +125,21 @@
       </RegistryKey>
     </Component>
 
-    <!-- **helper.toml is not the installer's**: it stays when a later version
-         replaces this one, and goes when nothing does. -->
+    <SetProperty Id="ConfigFolder" Value="[InstallFolder]" Sequence="execute"
+                 After="InstallValidate"
+                 Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+
+    <!-- **Not in a repair**, which Windows may let an ordinary user ask for. -->
     <CustomAction Id="NewConfig" FileRef="Helper.exe" Execute="deferred" Impersonate="no"
                   ExeCommand="--new-config --users &quot;[USERS]&quot; --names &quot;[HOSTNAMES]&quot;" />
     <CustomAction Id="UndoNewConfig" FileRef="Helper.exe" Execute="rollback" Impersonate="no"
-                  ExeCommand="--clean-up" Return="ignore" />
+                  ExeCommand="--undo-new-config" Return="ignore" />
     <!-- The driver stays if another program uses it, such as a VPN. -->
     <CustomAction Id="CleanUp" FileRef="Helper.exe" Execute="deferred" Impersonate="no"
                   ExeCommand="--clean-up" Return="ignore" />
     <InstallExecuteSequence>
       <Custom Action="UndoNewConfig" Before="NewConfig" Condition="NOT Installed AND NOT HAD_CONFIG" />
-      <Custom Action="NewConfig" After="InstallFiles" Condition="NOT REMOVE" />
+      <Custom Action="NewConfig" After="InstallFiles" Condition="NOT Installed" />
       <Custom Action="CleanUp" After="DeleteServices"
               Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
