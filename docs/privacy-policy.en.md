@@ -176,10 +176,11 @@ connections is sent.
 - The totals are statistics with combinations of few reports left out, in a
   form that identifies no person or device. We may publish them as figures on
   how ISEKAI link is used.
-- ISEKAI Companion on Linux and Windows is treated as one with the same user's
-  `portal-client`: it is counted as `portal-client`, and whether it shares
-  follows what you chose there. The addresses inside the tunnel and the names of
+- Whether ISEKAI Companion on Linux and Windows shares is chosen in Companion,
+  apart from `portal-client`. The addresses inside the tunnel and the names of
   the hosts and services you set up are not sent.
+- Reports from ISEKAI Companion and ISEKAI LocalLine name the application as
+  `portal-client`.
 - Unattended jobs (agent runs, registration from CI) send nothing and keep no
   counts on the device, whatever was chosen.
 - When you stop sharing, the values not yet sent are deleted from the device.
@@ -305,7 +306,7 @@ transferred to any third party in a foreign country.**
 | | |
 | --- | --- |
 | Account information | until you close your account |
-| Device registrations | until you remove the device |
+| Device registrations (section 3.2) | kept without a set period; not deleted when you remove the device, nor when you close your account (see below) |
 | Connection logs | 3 years from collection |
 | How long relay servers take to answer, and whether over IPv4 or IPv6 | about 1 hour from measurement |
 | A device's key history (section 3.2) | kept without a set period; no longer given out by the Identity API once you remove the device |
@@ -313,6 +314,16 @@ transferred to any third party in a foreign country.**
 | Records of which unattended job registered which device | 3 years from collection |
 | Usage statistics reports (section 3.7) | 90 days from the day they cover |
 | Usage statistics totals (with combinations of few reports left out, identifying no person or device; section 3.7) | kept without a set period |
+
+**Removing a device disables it, so that it can no longer use the service, but we
+do not delete its registration.** We go on keeping the device's public key, its
+identifier and name, the identifier of the user who registered it, and the times
+of registration and of tokens issued, together with when and why it was
+disabled. Keeping the service secure requires this:
+
+- to prevent the key of a disabled device from being registered and used again
+- to be able to establish afterwards, if a key leaks or is misused, which device
+  was registered, when, and by whom
 
 ## 8. What stays on your device
 
