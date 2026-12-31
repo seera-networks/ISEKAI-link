@@ -51,7 +51,8 @@ Copy-Item $msquic.FullName $stage
 
 # From the files Visual Studio has for passing on, and not System32's.
 $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-$vs = & $vswhere -products * -latest -property installationPath
+$vs = & $vswhere -products * -latest -property installationPath `
+    -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64
 $runtime = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC*.CRT\vcruntime140.dll" |
     Sort-Object { $_.VersionInfo.FileVersionRaw } | Select-Object -Last 1
 if (-not $runtime) { throw "vcruntime140.dll not found in $vs" }

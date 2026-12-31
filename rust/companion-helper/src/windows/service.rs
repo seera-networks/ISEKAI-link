@@ -14,7 +14,9 @@ use anyhow::{bail, ensure, Context as _};
 use windows_service::service::{
     ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::{define_windows_service, service_dispatcher};
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_NOT_CONNECTED,
@@ -34,6 +36,9 @@ pub const NAME: &str = "IsekaiCompanionHelper";
 /// How long Windows has for what has just been given to the adapter, before that
 /// is taken away: the resets that tell applications their connections are over.
 const LAST_WORDS: Duration = Duration::from_millis(100);
+
+/// How long until a user nobody had heard of is looked for again.
+const LOOK_AGAIN: Duration = Duration::from_secs(60);
 
 /// What `run` was told, and what Windows then starts cannot be.
 static CONFIG: OnceLock<PathBuf> = OnceLock::new();
@@ -56,36 +61,28 @@ fn main(_: Vec<OsString>) {
 fn serve() -> anyhow::Result<()> {
     let stop = Arc::new(Event::new()?);
     let told = stop.clone();
-    let status = service_control_handler::register(NAME, move |what| match what {
+    let status: Arc<OnceLock<ServiceStatusHandle>> = Arc::default();
+    let known = status.clone();
+    let handle = service_control_handler::register(NAME, move |what| match what {
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         ServiceControl::Stop | ServiceControl::Shutdown => {
+            // **At once**: `Stop-Service` gives up on a service that is still
+            // "running" two seconds later, and a tunnel may take longer.
+            if let Some(status) = known.get() {
+                let _ = tell(status, ServiceState::StopPending, ServiceExitCode::NO_ERROR);
+            }
             told.set();
             ServiceControlHandlerResult::NoError
         }
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
-    let tell = |state, exit_code| {
-        status.set_service_status(ServiceStatus {
-            service_type: ServiceType::OWN_PROCESS,
-            current_state: state,
-            controls_accepted: match state {
-                ServiceState::Running => {
-                    ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN
-                }
-                _ => ServiceControlAccept::empty(),
-            },
-            exit_code,
-            checkpoint: 0,
-            wait_hint: Duration::from_secs(10),
-            process_id: None,
-        })
-    };
+    let status = status.get_or_init(|| handle);
     let well = ServiceExitCode::NO_ERROR;
-    tell(ServiceState::StartPending, well)?;
-    let served = listen(stop).and_then(|(pipe, config)| {
+    tell(status, ServiceState::StartPending, well)?;
+    let served = listen(stop).and_then(|(pipe, config, users)| {
         // Now it can be asked, which is what "running" is taken to mean.
-        tell(ServiceState::Running, well)?;
-        answer(&pipe, &config)
+        tell(status, ServiceState::Running, well)?;
+        answer(&pipe, &config, users)
     });
     let ended = match served {
         Ok(()) => well,
@@ -95,35 +92,111 @@ fn serve() -> anyhow::Result<()> {
             ServiceExitCode::ServiceSpecific(1)
         }
     };
-    tell(ServiceState::Stopped, ended)?;
+    tell(status, ServiceState::Stopped, ended)?;
     Ok(())
 }
 
-fn listen(stop: Arc<Event>) -> anyhow::Result<(Pipe, Config)> {
+fn tell(
+    status: &ServiceStatusHandle,
+    state: ServiceState,
+    exit_code: ServiceExitCode,
+) -> windows_service::Result<()> {
+    status.set_service_status(ServiceStatus {
+        service_type: ServiceType::OWN_PROCESS,
+        current_state: state,
+        controls_accepted: match state {
+            ServiceState::Running => ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+            _ => ServiceControlAccept::empty(),
+        },
+        exit_code,
+        checkpoint: 0,
+        wait_hint: Duration::from_secs(20),
+        process_id: None,
+    })
+}
+
+/// Those the configuration names.
+#[derive(Default)]
+struct Users {
+    /// By name, and the SIDs of the same.
+    found: Vec<String>,
+    sids: Vec<String>,
+    /// **Not found yet**: as the machine starts, its domain may be out of reach.
+    missing: Vec<String>,
+}
+
+impl Users {
+    /// Look for those who are missing, and return why each still is.
+    fn look_up(&mut self) -> Vec<String> {
+        let mut why = Vec::new();
+        for user in std::mem::take(&mut self.missing) {
+            match pipe::sid_of(&user) {
+                Ok(sid) => {
+                    self.found.push(user);
+                    self.sids.push(sid);
+                }
+                Err(e) => {
+                    why.push(format!("{e:#}"));
+                    self.missing.push(user);
+                }
+            }
+        }
+        why
+    }
+
+    fn say(&self) {
+        log::info(&format!(
+            "Ready to open a tunnel for {}.",
+            self.found.join(", ")
+        ));
+    }
+}
+
+fn listen(stop: Arc<Event>) -> anyhow::Result<(Pipe, Config, Users)> {
     if names::clear() {
         log::warning("Removed the rules for names that a run before this one had left.");
     }
     let config = Config::load(CONFIG.get().context("no configuration was named")?)?;
-    let find = |user: &String| {
-        // One who is gone is nobody, and no reason to refuse the others.
-        let sid = pipe::sid_of(user);
-        sid.inspect_err(|e| log::warning(&format!("One of `users` can have no tunnel: {e:#}")))
-            .ok()
+    let mut users = Users {
+        missing: config.users.clone(),
+        ..Users::default()
     };
-    let sids: Vec<_> = config.users.iter().filter_map(find).collect();
-    let pipe = Pipe::listen(ASKED_AT, &sids, stop)?;
-    match sids.is_empty() {
-        true => log::warning("Nobody may have a tunnel: the configuration names no user."),
-        false => log::info(&format!(
-            "Ready to open a tunnel for {}.",
-            config.users.join(", ")
-        )),
+    // One who is gone is nobody, and no reason to refuse the others.
+    for why in users.look_up() {
+        log::warning(&format!(
+            "One of `users` can have no tunnel yet, and is looked for again every minute: {why}"
+        ));
     }
-    Ok((pipe, config))
+    let pipe = Pipe::listen(ASKED_AT, &users.sids, stop)?;
+    if config.users.is_empty() {
+        log::warning("Nobody may have a tunnel: the configuration names no user.");
+    } else if !users.found.is_empty() {
+        users.say();
+    }
+    Ok((pipe, config, users))
 }
 
-fn answer(pipe: &Pipe, config: &Config) -> anyhow::Result<()> {
-    while pipe.accept().context("wait for somebody to ask")? {
+/// Wait for somebody to ask, and for those who are missing to be found.
+/// `false` if told to stop first.
+fn accept(pipe: &Pipe, users: &mut Users) -> anyhow::Result<bool> {
+    loop {
+        let until = (!users.missing.is_empty()).then(|| Instant::now() + LOOK_AGAIN);
+        match pipe.accept(until) {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                let before = users.found.len();
+                users.look_up();
+                if users.found.len() > before {
+                    pipe.allow(&users.sids)?;
+                    users.say();
+                }
+            }
+            accepted => return accepted.context("wait for somebody to ask"),
+        }
+    }
+}
+
+fn answer(pipe: &Pipe, config: &Config, mut users: Users) -> anyhow::Result<()> {
+    while accept(pipe, &mut users)? {
         let who = pipe.client();
         match open(pipe, config) {
             Ok((tunnel, request, without_names)) => {

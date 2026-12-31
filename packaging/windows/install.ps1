@@ -52,13 +52,20 @@ if ($LASTEXITCODE) { throw "$exe does not run. Does this machine have vcruntime1
 
 if (-not (Test-Path $config)) {
     $text = (& $exe --example-config) -join "`n"
-    # In single quotes, in which a backslash is one.
-    $users = ($User | ForEach-Object { "'$_'" }) -join ', '
-    $names = -join ($HostName | ForEach-Object { "`n  '$_'," })
+    # In single quotes a backslash is one, and there can be no single quote.
+    $quote = {
+        if ($_ -notlike "*'*") { "'$_'" }
+        else { '"' + $_.Replace('\', '\\').Replace('"', '\"') + '"' }
+    }
+    $users = ($User | ForEach-Object $quote) -join ', '
+    $names = -join ($HostName | ForEach-Object $quote | ForEach-Object { "`n  $_," })
     if ($User) { $text = $text.Replace("`nusers = []", "`nusers = [$users]") }
     if ($HostName) { $text = $text.Replace("`nnames = [", "`nnames = [$names") }
     # Not Set-Content: what that calls UTF-8 depends on the PowerShell.
     [IO.File]::WriteAllText($config, "$text`n")
+} elseif ($User -or $HostName) {
+    Write-Warning ("-User and -HostName were not used: $config is there already. " +
+        "Change it, and then: Restart-Service $service")
 }
 
 # What the service says is in the Application log. Windows needs a file that has

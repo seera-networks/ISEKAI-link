@@ -18,13 +18,13 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSidToSidW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    IsWellKnownSid, LookupAccountNameW, SidTypeAlias, SidTypeGroup, SidTypeUser,
-    SidTypeWellKnownGroup, WinLocalSystemSid, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
-    SECURITY_MAX_SID_SIZE,
+    IsWellKnownSid, LookupAccountNameW, SetKernelObjectSecurity, SidTypeAlias, SidTypeGroup,
+    SidTypeUser, SidTypeWellKnownGroup, WinLocalSystemSid, DACL_SECURITY_INFORMATION,
+    OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_APPEND_DATA, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION, WRITE_DAC,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -119,22 +119,16 @@ fn is_systems(pipe: &File) -> io::Result<bool> {
     }
 }
 
-/// The helper's end. One reads and one writes, each from a thread of its own.
-pub(crate) struct Pipe {
-    pipe: OwnedHandle,
-    /// Ends whatever is being waited for.
-    stop: Arc<Event>,
-}
+/// What Windows is told of who may use the pipe.
+struct Rights(PSECURITY_DESCRIPTOR);
 
-impl Pipe {
-    /// Make the pipe `path`, for the users in `sids` and nobody else: not even
-    /// an administrator.
-    pub fn listen(path: &str, sids: &[String], stop: Arc<Event>) -> anyhow::Result<Self> {
+impl Rights {
+    /// SYSTEM's, for the users in `sids`, and nothing in it from anywhere else.
+    fn of(sids: &[String]) -> anyhow::Result<Self> {
         let users: String = sids
             .iter()
             .map(|sid| format!("(A;;{ACCESS:#x};;;{sid})"))
             .collect();
-        // SYSTEM's, and nothing in it from anywhere else.
         let rights = format!("O:SYG:SYD:P(A;;GA;;;SY){users}");
         let mut descriptor = std::ptr::null_mut();
         // SAFETY: the string ends in zero, and there is room for the answer.
@@ -149,9 +143,32 @@ impl Pipe {
         if done == 0 {
             return Err(io::Error::last_os_error()).context(rights);
         }
+        Ok(Self(descriptor))
+    }
+}
+
+impl Drop for Rights {
+    fn drop(&mut self) {
+        // SAFETY: it was allocated for this, and is not used after it.
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// The helper's end. One reads and one writes, each from a thread of its own.
+pub(crate) struct Pipe {
+    pipe: OwnedHandle,
+    /// Ends whatever is being waited for.
+    stop: Arc<Event>,
+}
+
+impl Pipe {
+    /// Make the pipe `path`, for the users in `sids` and nobody else: not even
+    /// an administrator.
+    pub fn listen(path: &str, sids: &[String], stop: Arc<Event>) -> anyhow::Result<Self> {
+        let rights = Rights::of(sids)?;
         let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: descriptor,
+            lpSecurityDescriptor: rights.0,
             bInheritHandle: 0,
         };
         // SAFETY: the name ends in zero, and the attributes are there until it
@@ -161,7 +178,11 @@ impl Pipe {
                 wide(path).as_ptr(),
                 // The first of its name or none: never one more of somebody
                 // else's.
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX
+                    | FILE_FLAG_OVERLAPPED
+                    | FILE_FLAG_FIRST_PIPE_INSTANCE
+                    // For `allow`.
+                    | WRITE_DAC,
                 PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
                 // **And the only one, as there is one tunnel.**
                 1,
@@ -171,22 +192,33 @@ impl Pipe {
                 &attributes,
             )
         };
-        let error = io::Error::last_os_error();
-        // SAFETY: it is not used after this.
-        unsafe { LocalFree(descriptor) };
         if pipe == INVALID_HANDLE_VALUE {
-            return Err(error).with_context(|| format!("make the pipe {path}"));
+            return Err(io::Error::last_os_error())
+                .with_context(|| format!("make the pipe {path}"));
         }
         // SAFETY: it was just made, and nobody else has it.
         let pipe = unsafe { OwnedHandle::from_raw_handle(pipe) };
         Ok(Self { pipe, stop })
     }
 
-    /// Wait for somebody. `false` if told to stop first.
-    pub fn accept(&self) -> io::Result<bool> {
+    /// From now on it is for the users in `sids`.
+    pub fn allow(&self, sids: &[String]) -> anyhow::Result<()> {
+        let rights = Rights::of(sids)?;
+        // SAFETY: the pipe is open, and the descriptor is one.
+        let done =
+            unsafe { SetKernelObjectSecurity(self.handle(), DACL_SECURITY_INFORMATION, rights.0) };
+        if done == 0 {
+            return Err(io::Error::last_os_error()).context("change who may use the pipe");
+        }
+        Ok(())
+    }
+
+    /// Wait for somebody. `false` if told to stop first, and `TimedOut` after
+    /// `until`.
+    pub fn accept(&self, until: Option<Instant>) -> io::Result<bool> {
         loop {
             // SAFETY: see `io`.
-            let done = self.io(None, |at| unsafe { ConnectNamedPipe(self.handle(), at) });
+            let done = self.io(until, |at| unsafe { ConnectNamedPipe(self.handle(), at) });
             let Err(e) = done else {
                 return Ok(true);
             };
@@ -224,7 +256,9 @@ impl Pipe {
     /// **Not `FlushFileBuffers`**: nothing but the other end finishes that, and
     /// one that never reads would keep the service from stopping.
     pub fn wait_gone(&self, until: Instant) {
-        while self.read(&mut [0; 256], Some(until)).is_ok() {}
+        // The time is looked at here too: one that never stops sending is never
+        // waited for.
+        while Instant::now() < until && self.read(&mut [0; 4096], Some(until)).is_ok() {}
     }
 
     /// Read what is there, or wait for something. `TimedOut` after `until`.
