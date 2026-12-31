@@ -49,7 +49,7 @@ pub fn run(config: PathBuf) -> anyhow::Result<()> {
 
 fn main(_: Vec<OsString>) {
     if let Err(e) = serve() {
-        log::error(&format!("The helper stops: {e:#}"));
+        log::error(&format!("The helper is no service: {e:#}"));
     }
 }
 
@@ -64,7 +64,7 @@ fn serve() -> anyhow::Result<()> {
         }
         _ => ServiceControlHandlerResult::NotImplemented,
     })?;
-    let tell = |state, code| {
+    let tell = |state, exit_code| {
         status.set_service_status(ServiceStatus {
             service_type: ServiceType::OWN_PROCESS,
             current_state: state,
@@ -74,20 +74,29 @@ fn serve() -> anyhow::Result<()> {
                 }
                 _ => ServiceControlAccept::empty(),
             },
-            exit_code: ServiceExitCode::ServiceSpecific(code),
+            exit_code,
             checkpoint: 0,
             wait_hint: Duration::from_secs(10),
             process_id: None,
         })
     };
-    tell(ServiceState::StartPending, 0)?;
+    let well = ServiceExitCode::NO_ERROR;
+    tell(ServiceState::StartPending, well)?;
     let served = listen(stop).and_then(|(pipe, config)| {
         // Now it can be asked, which is what "running" is taken to mean.
-        tell(ServiceState::Running, 0)?;
+        tell(ServiceState::Running, well)?;
         answer(&pipe, &config)
     });
-    tell(ServiceState::Stopped, served.is_err().into())?;
-    served
+    let ended = match served {
+        Ok(()) => well,
+        // **Said before Windows is told**, which may end the process at once.
+        Err(e) => {
+            log::error(&format!("The helper stops: {e:#}"));
+            ServiceExitCode::ServiceSpecific(1)
+        }
+    };
+    tell(ServiceState::Stopped, ended)?;
+    Ok(())
 }
 
 fn listen(stop: Arc<Event>) -> anyhow::Result<(Pipe, Config)> {

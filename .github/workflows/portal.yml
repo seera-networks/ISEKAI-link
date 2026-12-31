@@ -540,14 +540,20 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release -p companion -p companion-helper -p portal-client
           cargo test --release --no-run -p companion --test tunnel
-          mkdir out
-          copy target/release/isekai-companion.exe, target/release/companion-helper.exe, target/release/portal-client.exe out
-          copy (dir target/release/deps/tunnel-*.exe | select -First 1).FullName out/tunnel.exe
-          copy (dir -Recurse target/release/build -Filter msquic.dll | select -First 1).FullName out
+          ..\scripts\bundle-apps.ps1 target\release target\dist companion isekai-companion portal-client companion-helper
+          ..\scripts\fetch-wintun.ps1 target\dist\companion
+          copy (dir -Recurse target/release/build -Filter tunnel-*.exe | select -First 1).FullName target/dist/companion/tunnel.exe
+          ..\packaging\windows\install.ps1 -From target\dist\companion -User $env:USERNAME -HostName wiki.corp.example
+          foreach ($n in 1..3) { foreach ($mtu in 1500, 9000, 65535) {
+            $env:COMPANION_MTU = $mtu
+            "mtu ${mtu}: " + (target/dist/companion/tunnel.exe --ignored --nocapture | sls 'Mbit')
+          } }
+          ../packaging/windows/uninstall.ps1
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: companion-windows-try
-          path: rust/out
+          path: rust/target/dist/companion
           retention-days: 3
 
   # ------------------------------------------------------------------ Release
