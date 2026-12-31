@@ -306,6 +306,26 @@ mod tests {
         }
     }
 
+    /// **Written as `[text](address)`, not as a bare address.** GitHub takes a
+    /// bare one to go on until a space, so in Japanese, with `）` and the rest
+    /// of the sentence straight after it, the link went nowhere.
+    #[test]
+    fn every_address_is_a_markdown_link() {
+        for (name, text) in [
+            ("privacy-policy.ja", TEXT_JA),
+            ("privacy-policy.en", TEXT_EN),
+            ("usage-stats.ja", stats::TEXT_JA),
+            ("usage-stats.en", stats::TEXT_EN),
+        ] {
+            let mut addresses = 0;
+            for (at, _) in text.match_indices("https://") {
+                addresses += 1;
+                assert!(text[..at].ends_with("]("), "a bare address in {name}.md");
+            }
+            assert!(addresses > 0, "{name}.md links to nothing");
+        }
+    }
+
     /// Both renderings have to be real documents — an empty or stub one would
     /// mean somebody is agreeing to nothing.
     #[test]

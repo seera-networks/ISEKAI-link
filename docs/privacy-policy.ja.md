@@ -135,9 +135,9 @@ portal-server が提供するサービスの一覧は当該端末内にとどま
 その 1 日分の合計を、1 日に 1 回当社に送信します。既定では送信しません。
 送ることを選ばなくても、すべての機能を利用できます。
 
-送信するのは次のものだけです。数える項目の一覧は「ISEKAI link 利用統計に
-ついて」（https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.ja.md）に記載し、アプリは送ることを選ぶ前に
-これを表示します。
+送信するのは次のものだけです。数える項目の一覧は
+「[ISEKAI link 利用統計について](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/usage-stats.ja.md)」
+に記載し、アプリは送ることを選ぶ前にこれを表示します。
 
 - 数えた日付（UTC。時刻は送りません）
 - アプリの種類と版、OS の種類（`linux`、`macos`、`windows`、`android`、
