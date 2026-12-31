@@ -232,6 +232,12 @@ journalctl --user -u isekai-companion -f
 - There is no IPv6 in the tunnel. Asking for a host's IPv6 address gets "none",
   so programs go on with IPv4.
 - `--idle-timeout` is how many seconds a connection is kept unused.
+- **It sends no usage statistics unless you turn them on here**, with
+  `isekai-companion --share-stats on`. What you chose in `portal-client` does not
+  count. `--share-stats off`, `status` and `show`, `--stats` and `--reset-stats`
+  are as [in `portal-client`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/portal.md#what-a-run-counted),
+  and the totals are Companion's own. The reports name the application as
+  `portal-client`, and hold none of your hosts, services or addresses.
 
 ## When it does not work
 
