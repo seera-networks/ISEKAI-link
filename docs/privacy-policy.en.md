@@ -87,11 +87,12 @@ by a person at a keyboard. Where it is, we also receive:
 When traffic passes through the relay, our servers handle:
 
 - **IP addresses and port numbers.** To establish a direct path, the service
-  observes the public address your device appears from and tells the other side
-  what it is. This is inherent to how the connection is made. An address of
-  the device itself, which may be one on your local network, may also be given
-  to the other side. That is sent inside the encrypted connection between the
-  two devices, and we cannot read it.
+  observes the public address your device appears from and tells your device
+  what it is. This is inherent to how the connection is made. It is your device,
+  not our servers, that gives this public address to the other side. It may also
+  give an address of the device itself, which may be one on your local network.
+  Both are sent inside the encrypted connection between the two devices, where we
+  cannot read them.
 - how long each relay server takes to answer your device, and whether it was
   reached over IPv4 or IPv6, which is used to choose a relay near you
 - connection identifiers, listener identifiers, grants, pairing codes and
