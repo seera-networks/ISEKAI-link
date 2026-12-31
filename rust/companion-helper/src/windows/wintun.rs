@@ -5,10 +5,12 @@ use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use anyhow::Context as _;
 use windows_sys::core::{GUID, PCWSTR};
-use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, HANDLE};
+use windows_sys::Win32::Devices::DeviceAndDriverInstallation::CMP_WaitNoPendingInstallEvents;
+use windows_sys::Win32::Foundation::{ERROR_NO_MORE_ITEMS, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
@@ -23,6 +25,9 @@ pub const ADAPTER: GUID = GUID::from_u128(0x3d7f2eb2_a889_4ea0_8941_354b184fb23d
 
 /// How much waits in either direction. More than the pipe holds.
 const RING: u32 = 8 << 20;
+
+/// How long Windows has to be done with an adapter that was just made.
+const TO_SETTLE: Duration = Duration::from_secs(5);
 
 type Ptr = *mut c_void;
 
@@ -126,7 +131,16 @@ impl Adapter {
         if adapter.is_null() {
             return Err(io::Error::last_os_error()).context("make the tunnel's adapter");
         }
-        Ok(Self { adapter, api })
+        let adapter = Self { adapter, api };
+        // **It is there, and Windows may not be done with it.** Made again soon
+        // after the one before, about one in a hundred has its driver installed
+        // once more. That restarts it, and ends whatever goes through it by then.
+        // SAFETY: it takes a number.
+        let settled = unsafe { CMP_WaitNoPendingInstallEvents(TO_SETTLE.as_millis() as u32) };
+        if settled != WAIT_OBJECT_0 {
+            log::warning("Windows is still installing devices, which may end the tunnel.");
+        }
+        Ok(adapter)
     }
 
     pub fn luid(&self) -> NET_LUID_LH {

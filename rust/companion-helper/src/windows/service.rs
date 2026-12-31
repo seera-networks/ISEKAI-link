@@ -203,10 +203,11 @@ fn set_up(request: &Request, config: &Config) -> anyhow::Result<(Tunnel, Option<
     if let Some(other) = routes::in_the_way(&table, request.address, Some(INTERFACE)) {
         bail!("{} is in use here already, by {other}", request.address);
     }
-    let adapter = Adapter::create()?;
-    net::configure(adapter.luid(), &wintun::ADAPTER, request)
-        .with_context(|| format!("set up {INTERFACE}"))?;
-    let session = adapter.start()?;
+    let session = start(request).or_else(|e| {
+        // Windows may have restarted it meanwhile: see `Adapter::create`.
+        log::warning(&format!("Making the adapter again: {e:#}"));
+        start(request)
+    })?;
     let (names, without_names) = match Names::take(&request.names, request.name_server) {
         Ok(names) => (Some(names), None),
         Err(e) => (None, Some(format!("{e:#}"))),
@@ -216,6 +217,13 @@ fn set_up(request: &Request, config: &Config) -> anyhow::Result<(Tunnel, Option<
         session,
     };
     Ok((tunnel, without_names))
+}
+
+fn start(request: &Request) -> anyhow::Result<Session> {
+    let adapter = Adapter::create()?;
+    net::configure(adapter.luid(), &wintun::ADAPTER, request)
+        .with_context(|| format!("set up {INTERFACE}"))?;
+    adapter.start()
 }
 
 /// Carry packets both ways, until either end is gone. Says which.

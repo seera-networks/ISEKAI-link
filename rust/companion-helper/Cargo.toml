@@ -26,6 +26,7 @@ rustix = { version = "1", features = ["net"] }
 windows-service = "0.8"
 # The rest is asked of Windows directly, `wintun.dll` included.
 windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
