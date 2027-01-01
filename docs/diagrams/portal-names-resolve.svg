@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="259" viewBox="0 0 940 259" role="img" aria-labelledby="svg-title">
+  <title id="svg-title">--peer の値から接続先を決める順序</title>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-names-resolve.ts","sourceSha256":"b74b659e98a41a0437d8bb9e06aacd00e544e4a5a287eed7aacbef0247f980e3"}</metadata>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="259" fill="#ffffff"/>
+
+  <path d="M448,44 L512,44" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M524,44 L512,52 L512,40 z" fill="#22201b"/>
+  <path d="M320,64 L320,84" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M320,96 L316,84 L324,84 z" fill="#22201b"/>
+  <path d="M448,112 L512,112" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M524,112 L512,120 L512,108 z" fill="#22201b"/>
+  <path d="M320,132 L320,152" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M320,164 L316,152 L324,152 z" fill="#22201b"/>
+  <rect x="188" y="28" width="260" height="36" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="524" y="28" width="228" height="36" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="188" y="96" width="260" height="36" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="524" y="96" width="228" height="36" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="188" y="164" width="260" height="76" rx="8" fill="#b91c1c" stroke="#b91c1c" stroke-width="2.5"/>
+  <text x="319" y="49" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">ep: で始まる？</text>
+  <text x="637" y="49" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">その Endpoint ID に接続</text>
+  <text x="319" y="117" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">portal-aliases.json に別名がある？</text>
+  <text x="637" y="117" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">別名が指す Endpoint ID に接続</text>
+  <text x="319" y="185" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">エラー</text>
+  <text x="319" y="205" text-anchor="middle" font-size="14" fill="#ffffff">登録済みの別名を並べる。サーバの</text>
+  <text x="319" y="225" text-anchor="middle" font-size="14" fill="#ffffff">名乗りでは引かない</text>
+  <text x="486" y="36" text-anchor="middle" font-size="14" fill="#22201b">はい</text>
+  <text x="352" y="81" text-anchor="middle" font-size="14" fill="#22201b">いいえ</text>
+  <text x="486" y="104" text-anchor="middle" font-size="14" fill="#22201b">はい</text>
+  <text x="352" y="149" text-anchor="middle" font-size="14" fill="#22201b">いいえ</text>
+</svg>
