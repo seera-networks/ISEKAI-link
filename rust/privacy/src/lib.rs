@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// Bump it whenever the documents change in a way a person would want to know
 /// about. A test keeps it in step with what the documents themselves say.
-pub const VERSION: &str = "2026-12-19";
+pub const VERSION: &str = "2027-01-01";
 
 /// Where the authoritative copy of the Japanese text lives.
 ///
@@ -303,6 +303,26 @@ mod tests {
                 text.contains(VERSION),
                 "privacy-policy.{name}.md does not state version {VERSION}",
             );
+        }
+    }
+
+    /// **Written as `[text](address)`, not as a bare address.** GitHub takes a
+    /// bare one to go on until a space, so in Japanese, with `）` and the rest
+    /// of the sentence straight after it, the link went nowhere.
+    #[test]
+    fn every_address_is_a_markdown_link() {
+        for (name, text) in [
+            ("privacy-policy.ja", TEXT_JA),
+            ("privacy-policy.en", TEXT_EN),
+            ("usage-stats.ja", stats::TEXT_JA),
+            ("usage-stats.en", stats::TEXT_EN),
+        ] {
+            let mut addresses = 0;
+            for (at, _) in text.match_indices("https://") {
+                addresses += 1;
+                assert!(text[..at].ends_with("]("), "a bare address in {name}.md");
+            }
+            assert!(addresses > 0, "{name}.md links to nothing");
         }
     }
 

@@ -2,7 +2,7 @@
 
 版: 2026-12-19
 
-この文書は、プライバシーポリシー（https://github.com/seera-networks/ISEKAI-link/blob/main/docs/privacy-policy.ja.md）第 3.7 節の
+この文書は、[プライバシーポリシー](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/privacy-policy.ja.md)第 3.7 節の
 「利用統計」を詳しく説明するものです。
 アプリは、送ることを選ぶ前にこの文書を表示します。
 
@@ -129,4 +129,4 @@ ISEKAI link のアプリは、接続がどれくらい成功したか、直結�
 
 ## 7. お問い合わせ
 
-プライバシーポリシー（https://github.com/seera-networks/ISEKAI-link/blob/main/docs/privacy-policy.ja.md）の「お問い合わせ」をご覧ください。
+[プライバシーポリシー](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/privacy-policy.ja.md)の「お問い合わせ」をご覧ください。
