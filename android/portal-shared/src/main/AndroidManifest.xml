@@ -23,7 +23,16 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+        </activity>
 
+        <!-- Receives the Auth0 redirect, closes the sign-in Custom Tab and
+             passes the redirect on to MainActivity (ISK-297). -->
+        <activity
+            android:name=".AuthRedirectActivity"
+            android:exported="true"
+            android:noHistory="true"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar">
             <!-- Auth0 Authorization Code + PKCE redirect. The scheme is set
                  per app (manifestPlaceholders authCallbackScheme in each app
                  module's build.gradle.kts), so two ISEKAI apps on one phone

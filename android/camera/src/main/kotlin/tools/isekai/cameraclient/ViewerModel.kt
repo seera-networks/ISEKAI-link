@@ -1,6 +1,7 @@
 package tools.isekai.cameraclient
 
 import android.app.Application
+import android.content.Context
 import android.content.pm.ApplicationInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -197,10 +198,11 @@ class ViewerModel(application: Application) : AndroidViewModel(application) {
         SecureStore.set(getApplication(), SecureStore.AUTH0_MANUAL_TOKEN, token)
     }
 
-    fun signIn() {
+    /** [from]: the Activity the user tapped Sign in on, so the sign-in tab closes after (ISK-297). */
+    fun signIn(from: Context? = null) {
         viewModelScope.launch {
             try {
-                auth.signIn()
+                auth.signIn(from)
                 _cameraStatus.value = null
             } catch (e: Auth0Client.Failure) {
                 Log.e(TAG, "sign in failed", e)
