@@ -108,13 +108,19 @@ class Auth0Client(private val context: Context) {
         class Server(detail: String) : Failure(detail)
     }
 
-    suspend fun logIn(): Auth0Tokens {
+    /**
+     * [from] should be the Activity the user tapped Sign in on: the Custom Tab
+     * then opens in the app's own task, and AuthRedirectActivity closes it
+     * when Auth0 redirects back (ISK-297). Without an Activity it opens in a
+     * task of its own and stays behind the app after sign-in.
+     */
+    suspend fun logIn(from: Context = context): Auth0Tokens {
         val verifier = randomUrlSafeString()
         val state = randomUrlSafeString(16)
         val authorizeUri = authorizeUri(challengeFor(verifier), state)
 
         val deferred = Auth0CallbackBroker.beginWaiting()
-        if (!launchCustomTab(authorizeUri)) {
+        if (!launchCustomTab(from, authorizeUri)) {
             Auth0CallbackBroker.cancelPending()
             throw Failure.CouldNotStart
         }
@@ -172,16 +178,20 @@ class Auth0Client(private val context: Context) {
             .appendQueryParameter("code_challenge_method", "S256")
             .build()
 
-    private fun launchCustomTab(uri: Uri): Boolean =
+    private fun launchCustomTab(
+        from: Context,
+        uri: Uri,
+    ): Boolean =
         try {
             val customTabsIntent = CustomTabsIntent.Builder().build()
-            // AuthStore (and therefore this client) is constructed with the
-            // ViewModel's Application context, not an Activity one -- an
-            // Application context isn't itself part of a task back stack, so
-            // Android requires this flag before it will let it start an
-            // activity at all.
-            customTabsIntent.intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-            customTabsIntent.launchUrl(context, uri)
+            // From an Activity the tab joins the app's task, so the redirect
+            // can close it (AuthRedirectActivity). An Application context
+            // isn't part of any task, and Android won't start an activity
+            // from it without NEW_TASK; the tab then gets a task of its own.
+            if (from.findActivity() == null) {
+                customTabsIntent.intent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            customTabsIntent.launchUrl(from, uri)
             true
         } catch (e: Exception) {
             android.util.Log.e("IsekaiFFI", "launchCustomTab failed", e)
@@ -238,4 +248,14 @@ class Auth0Client(private val context: Context) {
         val digest = MessageDigest.getInstance("SHA-256").digest(verifier.toByteArray())
         return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     }
+}
+
+/** The Activity behind a (possibly wrapped) Context, or null for an Application. */
+internal fun Context.findActivity(): android.app.Activity? {
+    var current: Context? = this
+    while (current is android.content.ContextWrapper) {
+        if (current is android.app.Activity) return current
+        current = current.baseContext
+    }
+    return null
 }
