@@ -146,6 +146,16 @@ val generateJniLibs by tasks.registering(Exec::class) {
     }
 }
 
+/**
+ * One debug key for every CI build (ISK-296), from the environment, never from
+ * the repository. The Android workflow writes it from a secret just before
+ * building, so a new test build installs over the last one (`adb install -r`)
+ * and keeps the app's Endpoint key, pairing and sign-in. Unset (a fork, a
+ * local build) means Android's own per-machine debug key, as before. It signs
+ * debug builds only; the release key is a different one.
+ */
+val debugSigningKeystore: String? = System.getenv("ISEKAI_DEBUG_KEYSTORE")?.ifBlank { null }
+
 android {
     namespace = "tools.isekai.cameraclient"
     compileSdk = 34
@@ -175,6 +185,19 @@ android {
         // and the first native call fails -- an x86_64 emulator given an
         // arm64-only APK, or a phone given an x86_64-only one.
         ndk { abiFilters += cameraAbis }
+    }
+
+    signingConfigs {
+        if (debugSigningKeystore != null) {
+            getByName("debug") {
+                storeFile = file(debugSigningKeystore)
+                // The standard debug-keystore values: the key is the secret,
+                // these are not.
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     compileOptions {
