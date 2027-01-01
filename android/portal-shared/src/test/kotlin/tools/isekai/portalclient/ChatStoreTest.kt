@@ -8,6 +8,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.CyclicBarrier
+import kotlin.concurrent.thread
 
 class ChatStoreTest {
     @get:Rule
@@ -108,5 +110,31 @@ class ChatStoreTest {
         assertEquals("x".repeat(60), chat(log = listOf("you" to "x".repeat(100))).displayTitle)
         assertEquals("New chat", chat(log = emptyList()).displayTitle)
         assertEquals("New chat", chat(log = listOf("ollama" to "hi"), title = " ").displayTitle)
+    }
+
+    /**
+     * #557 review: two saves of one chat at once shared its temporary file,
+     * and the one that lost the rename deleted the good copy. Each round
+     * starts two saves together; the chat must be there after every round.
+     */
+    @Test
+    fun overlappingSavesOfOneChatNeverLoseIt() {
+        val id = store.newId()
+        val big = List(400) { i -> (if (i % 2 == 0) "you" else "ollama") to "x".repeat(500) }
+        val rounds = 200
+        var lost = 0
+        repeat(rounds) { round ->
+            val barrier = CyclicBarrier(2)
+            val savers = List(2) { n ->
+                thread {
+                    barrier.await()
+                    store.save(chat(id = id, updated = round * 2L + n, log = big))
+                }
+            }
+            savers.forEach { it.join() }
+            if (store.load(id) == null) lost++
+        }
+        assertEquals("rounds that lost the chat", 0, lost)
+        assertEquals(listOf("$id.json"), dir.list()!!.toList())
     }
 }

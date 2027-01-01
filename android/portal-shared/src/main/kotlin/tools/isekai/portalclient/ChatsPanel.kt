@@ -47,7 +47,9 @@ import java.util.Date
  * renamed), its date and the model it last used. Tap one to open it; press
  * and hold it, or use its ⋮, to rename or delete it.
  *
- * [enabled] false while a reply is being written: one reply at a time.
+ * [enabled] false while a reply is being written: one reply at a time. The
+ * chat on screen cannot be deleted then either, as that reply is still being
+ * written into it; Stop it first.
  */
 @Composable
 internal fun ChatsPanel(
@@ -152,8 +154,16 @@ private fun ChatRow(
             ) { Text("⋮", style = MaterialTheme.typography.titleMedium) }
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                 DropdownMenuItem(text = { Text("Rename") }, onClick = { menuOpen = false; onRename() })
+                // Not the chat whose reply is still being written (#557 review).
+                val canDelete = enabled || !current
                 DropdownMenuItem(
-                    text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                    text = {
+                        Text(
+                            if (canDelete) "Delete" else "Delete (Stop the reply first)",
+                            color = if (canDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    },
+                    enabled = canDelete,
                     onClick = { menuOpen = false; onDelete() },
                 )
             }

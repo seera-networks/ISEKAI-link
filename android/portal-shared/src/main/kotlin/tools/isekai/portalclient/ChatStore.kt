@@ -43,7 +43,9 @@ private const val TAG = "ChatStore"
  * the others with it. Writes go to a temporary file first and are renamed
  * into place, so a crash mid-write leaves the old copy, not half a chat.
  *
- * Blocking file I/O: call off the main thread.
+ * Blocking file I/O: call off the main thread. [save] and [delete] take a
+ * lock: two saves of one chat share its temporary file, and overlapping ones
+ * could otherwise rename it away from each other and lose the chat.
  */
 internal class ChatStore(private val dir: File) {
 
@@ -57,6 +59,7 @@ internal class ChatStore(private val dir: File) {
 
     fun load(id: String): SavedChat? = fileFor(id)?.let { read(it) }
 
+    @Synchronized
     fun save(chat: SavedChat) {
         val file = fileFor(chat.id) ?: return
         dir.mkdirs()
@@ -79,6 +82,7 @@ internal class ChatStore(private val dir: File) {
         }
     }
 
+    @Synchronized
     fun delete(id: String) {
         fileFor(id)?.delete()
     }

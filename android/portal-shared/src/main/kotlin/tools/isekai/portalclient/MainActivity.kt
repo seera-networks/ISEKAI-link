@@ -64,6 +64,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
@@ -103,6 +104,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.Executors
 
 // Hardcoded for this PoC -- pointed at one known portal-server. No settings
 // UI, per the plan's minimal-UI scope.
@@ -553,8 +555,15 @@ internal fun openThisEndpoint(legacyKeyFile: File): OpenedEndpoint {
  * Saved chats are written here, not in the screen's own scope: leaving the
  * app (Back, or swiping it away) disposes the screen and cancels that scope,
  * which would drop a write still in flight.
+ *
+ * One thread, so saves, renames and deletes run one at a time and in the
+ * order they were asked for: an older save cannot land after a newer one,
+ * nor a waiting save bring a deleted chat back (#557 review).
  */
-private val chatWriteScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+private val chatWriteScope = CoroutineScope(
+    SupervisorJob() + Executors.newSingleThreadExecutor { r -> Thread(r, "chat-writes").apply { isDaemon = true } }
+        .asCoroutineDispatcher(),
+)
 
 /** A reply placeholder that has received nothing yet is not worth keeping. */
 private fun List<Pair<String, String>>.withoutEmptyReply(): List<Pair<String, String>> =
@@ -1219,7 +1228,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     Backend.LEMONADE -> askLemonadeChatStream(port, targetModel, history, userPrompt, systemPrompt)
                 }
                 stream.collect { delta ->
-                    val last = chatLog.last()
+                    // The chat may have been emptied meanwhile (New chat);
+                    // then the rest of this reply has nowhere to go.
+                    val last = chatLog.lastOrNull() ?: return@collect
                     chatLog = chatLog.dropLast(1) + (last.first to last.second + delta)
                 }
             } catch (e: Exception) {
@@ -1232,12 +1243,13 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 // end in the IOException that close causes rather than in
                 // a CancellationException, and that is no lost connection.
                 if (e is CancellationException || !isActive) {
-                    val last = chatLog.last()
-                    if (last.first == who && last.second.isEmpty()) chatLog = chatLog.dropLast(1)
+                    val last = chatLog.lastOrNull()
+                    if (last != null && last.first == who && last.second.isEmpty()) chatLog = chatLog.dropLast(1)
                     if (e is CancellationException) throw e
                     return@launch
                 }
-                val last = chatLog.last()
+                // Emptied meanwhile (New chat): not this chat's error.
+                val last = chatLog.lastOrNull() ?: return@launch
                 val soFar = if (last.first == who) last.second else ""
                 Log.w("PortalChat", "chat request failed", e)
                 val networkJustChanged =
@@ -1755,12 +1767,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         }
         val renamed = chat.copy(title = clean)
         savedChats = savedChats.map { if (it.id == chat.id) renamed else it }
-        scope.launch(Dispatchers.IO) { chatStore.save(renamed) }
+        chatWriteScope.launch { chatStore.save(renamed) }
     }
 
     fun deleteChat(chat: SavedChat) {
+        // Its reply is still being written into chatLog: Stop it first
+        // (the panel does not offer Delete for it then).
+        if (chat.id == chatId && !canSwitchChat) return
         savedChats = savedChats.filter { it.id != chat.id }
-        scope.launch(Dispatchers.IO) { chatStore.delete(chat.id) }
+        chatWriteScope.launch { chatStore.delete(chat.id) }
         if (chat.id == chatId) startNewChat()
     }
 
