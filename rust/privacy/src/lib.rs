@@ -386,16 +386,24 @@ mod tests {
     /// deciding about a transfer abroad needs both.
     #[test]
     fn both_documents_say_where_the_relays_are() {
-        for place in ["Tokyo", "San Jose"] {
+        // Without the line breaks, which can fall inside a name, and as one
+        // phrase: "Tokyo" alone is also in the operator's address.
+        let folded = |text: &str| text.split_whitespace().collect::<String>();
+        for (name, text, relays) in [
+            (
+                "ja",
+                TEXT_JA,
+                "リレーサーバは日本国内（東京）および米国（カリフォルニア州サンノゼ）",
+            ),
+            (
+                "en",
+                TEXT_EN,
+                "relay servers in Japan (Tokyo) and the United States (San Jose, California)",
+            ),
+        ] {
             assert!(
-                TEXT_EN.contains(place),
-                "privacy-policy.en.md does not mention {place}",
-            );
-        }
-        for place in ["東京", "サンノゼ"] {
-            assert!(
-                TEXT_JA.contains(place),
-                "privacy-policy.ja.md does not mention {place}",
+                folded(text).contains(&folded(relays)),
+                "privacy-policy.{name}.md does not say where the relays are",
             );
         }
     }
