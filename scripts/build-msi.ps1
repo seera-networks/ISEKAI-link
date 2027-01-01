@@ -35,9 +35,12 @@ $version = $Matches[1]
 
 # WiX and its extensions, kept for the next time, and apart from any other WiX.
 $tools = Join-Path $root "rust/target/wix-$wix"
-New-Item -ItemType Directory -Force $tools | Out-Null
 $exe = Join-Path $tools 'wix.exe'
 if (-not (Test-Path $exe)) {
+    # What is there without it is part of one, and dotnet does not install over
+    # that: CI's cache of rust/target keeps its directories and not its files.
+    if (Test-Path $tools) { Remove-Item -Recurse -Force $tools }
+    New-Item -ItemType Directory -Force $tools | Out-Null
     dotnet tool install wix --version $wix --tool-path $tools
     if ($LASTEXITCODE) { throw 'WiX was not installed' }
 }
