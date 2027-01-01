@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="384" viewBox="0 0 940 384" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">開けたポートは、使わなくなれば自然に閉じる</title>
+  <desc id="svg-desc">要素: 閉じている、開いている、待ち受けがいない、30 分無通信、12 時間、明示</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-lifecycle.ts","sourceSha256":"305fd6edbd7b06b5e2ca71585fde2ddf605b851267ee08f99929c7328ffbf434"}</metadata>
+  <defs>
+    <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="384" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">開けたポートは、使わなくなれば自然に閉じる</text>
+
+  <rect x="20" y="56" width="316" height="104" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="40" y="87" font-size="15" font-weight="700" fill="#22201b">閉じている</text>
+  <text x="40" y="115" font-size="14" font-weight="400" fill="#22201b">既定の状態</text>
+  <text x="40" y="134.6" font-size="14" font-weight="400" fill="#22201b">上限の範囲内でも届かない</text>
+
+  <rect x="604" y="56" width="316" height="104" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="624" y="87" font-size="15" font-weight="700" fill="#ffffff">開いている</text>
+  <text x="624" y="115" font-size="14" font-weight="400" fill="#ffffff">dev:5173 が届く</text>
+
+  <rect x="20" y="200" width="900" height="164" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+
+  <text x="36" y="231" font-size="15" font-weight="700" fill="#22201b">閉じる条件（どれか 1 つで閉じる。接続中のものは切らない）</text>
+
+  <rect x="36" y="244" width="208" height="100" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="56" y="275" font-size="15" font-weight="700" fill="#22201b">待ち受けがいない</text>
+  <text x="56" y="303" font-size="14" font-weight="400" fill="#22201b">開発サーバを止めた</text>
+  <text x="56" y="322.6" font-size="14" font-weight="400" fill="#22201b">（2 回続けて確認）</text>
+
+  <rect x="260" y="244" width="204" height="100" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="280" y="275" font-size="15" font-weight="700" fill="#22201b">30 分無通信</text>
+  <text x="280" y="303" font-size="14" font-weight="400" fill="#22201b">最後の接続が閉じてから</text>
+
+  <rect x="480" y="244" width="204" height="100" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="500" y="275" font-size="15" font-weight="700" fill="#22201b">12 時間</text>
+  <text x="500" y="303" font-size="14" font-weight="400" fill="#22201b">開けてからの寿命の上限</text>
+
+  <rect x="700" y="244" width="204" height="100" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="720" y="275" font-size="15" font-weight="700" fill="#22201b">明示</text>
+  <text x="720" y="303" font-size="14" font-weight="400" fill="#22201b">--unexpose</text>
+  <text x="720" y="322.6" font-size="14" font-weight="400" fill="#22201b">コマンドの終了</text>
+
+  <path d="M336,87 L604,87" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+  <text x="470" y="81" text-anchor="middle" font-size="14" fill="#22201b">--expose（上限の範囲内だけ）</text>
+
+  <path d="M604,134 L336,134" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+  <text x="470" y="128" text-anchor="middle" font-size="14" fill="#22201b">閉じる条件</text>
+</svg>
