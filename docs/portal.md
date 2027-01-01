@@ -361,6 +361,12 @@ Leave it running. The listener id is printed for diagnostics: a client on a
 grant looks the current one up for itself, and only the one-shot capability
 path below needs it by hand.
 
+**Started by hand like this, it does not come back by itself.** If nothing
+reaches the control plane for five minutes, the server exits with an error and
+leaves restarting to whatever started it. On a machine meant to stay reachable,
+run it [under systemd](#leaving-it-running-under-systemd), whose unit restarts
+it.
+
 `--register` is only needed the first time, when the key is new. Keep
 `portal-server.pem`: a new key is a new Endpoint ID, and every grant made
 against the old one stops applying.
