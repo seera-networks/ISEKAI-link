@@ -132,11 +132,21 @@ and is not sent to us. ISEKAI Companion's log may be kept in the log of the
 operating system (the systemd journal on Linux, the event log on Windows), and
 includes such things as the name of a service that a connection was refused to.
 
+Our servers also record a trace of each request they handle: which account made
+it and from which organisation, whether that person is a member of it or a
+guest, which device, connection, listener, grant or ticket it concerned, the
+device at the other end, the kind of service being connected to, which relay
+was used, its result, how long it took and, for a relayed connection, how many
+bytes went each way. A trace carries no IP address and no
+content of what you send. We use traces to investigate faults, and keep them in
+the monitoring service in section 6.1.
+
 ### 3.6 What we do not collect
 
-The service uses no third-party push notification, advertising, analytics, or
-crash and error reporting service. We do not send your information to third
-parties for any of those purposes. The usage statistics in section 3.7, if you
+The applications use no third-party push notification, advertising, analytics,
+or crash and error reporting service, and send nothing to third parties for any
+of those purposes. Our servers' own traces, which we use to investigate faults,
+are described in section 3.5 and kept at the processor in section 6.1. The usage statistics in section 3.7, if you
 choose to share them, go to our own servers only, never to a third-party
 analytics service.
 
@@ -295,6 +305,9 @@ provider's servers.**
   section 3.1.
 - **Microsoft Corporation** receives and stores the email you send us, and
   handles the information in section 3.8.
+- **Grafana Cloud (Grafana Labs Inc.)** is where we monitor our servers. It holds
+  the traces in section 3.5, and measurements of the servers themselves, none of
+  which can be tied to an account.
 
 Otherwise we do not disclose personal information to third parties without your
 consent, except where the law requires it.
@@ -307,10 +320,13 @@ We transfer personal data to third parties in foreign countries as follows.
 | --- | --- | --- | --- |
 | Okta, Inc. (Auth0) | United States | the information in section 3.1 | provision to a party that has established a system conforming to the standard in Article 16 of the APPI Enforcement Rules (we have entered into a data processing addendum with them) |
 | Microsoft Corporation | United States | the information in section 3.8 | the same (their data processing addendum is part of our agreement with them) |
+| Grafana Labs Inc. (Grafana Cloud) | United States | the traces in section 3.5 | the same (we have entered into a data processing agreement with them) |
 
-Okta, Inc. uses sub-processors in providing the service. We have confirmed that
-it imposes obligations on them equivalent to or stronger than its own, and we
-review how that is carried out at regular intervals.
+Okta, Inc. and Grafana Labs Inc. use sub-processors in providing their services.
+We have confirmed that they impose obligations on them equivalent to or stronger
+than their own, and we review how that is carried out at regular intervals.
+[TO CONFIRM: the regular review for Grafana Labs Inc., for example asking for
+their audit report once a year.]
 
 Microsoft Corporation uses sub-processors as well. In its data processing
 addendum it undertakes to bind them in writing to at least the level of data
@@ -321,9 +337,10 @@ data-protection regime of the country the data is transferred to, an outline of
 the measures the recipient takes, and how often and by what means we review
 them.
 
-**The information in sections 3.2 to 3.5 and 3.7 — device information,
-connection information, video, operational logs and usage statistics — is not
-transferred to any third party in a foreign country.**
+**Apart from the traces above, the information in sections 3.2 to 3.5 and 3.7
+— device information, connection information, video, operational logs and
+usage statistics — is not transferred to any third party in a foreign
+country.**
 
 ## 7. How long we keep it
 
@@ -332,6 +349,7 @@ transferred to any third party in a foreign country.**
 | Account information | until you close your account |
 | Device registrations (section 3.2) | kept without a set period; not deleted when you remove the device, nor when you close your account (see below) |
 | Connection logs | 3 years from collection |
+| Traces of requests (section 3.5) | 14 days from the request |
 | How long relay servers take to answer, and whether over IPv4 or IPv6 | about 1 hour from measurement |
 | A device's key history (section 3.2) | kept without a set period; no longer given out by the Identity API once you remove the device |
 | Video, and what a portal forwards | not retained — relayed only |
@@ -440,7 +458,9 @@ reasons.
   the one the service assigns to it, which may be in either country.
 - **Countries in which personal data is handled**: the information in sections
   3.2 to 3.5 and 3.7 is handled in Japan and, for connections that go through our relay
-  in the United States, in **the United States**. The account information in
+  in the United States, in **the United States**. The traces in section 3.5 are
+  kept in **the United States** by our monitoring provider, for every request,
+  including those handled in Japan. The account information in
   section 3.1 is held primarily in the Japan region by our authentication
   provider, and may also be handled in **the United States, Germany and
   Romania** through its sub-processors. What you send when you write to us
