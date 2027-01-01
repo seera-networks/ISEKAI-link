@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="572" viewBox="0 0 940 572" role="img" aria-labelledby="svg-title svg-desc">
   <title id="svg-title">どちらのマシンも、portal-server で出し、portal-client か Companion で使う</title>
-  <desc id="svg-desc">要素: Claude、adb サーバ :5037 プロキシ :8080、portal-client（使う）、portal-server（出す）、portal-server（出す）、Companion（使う・承認の通知）、開発サーバ、ブラウザ</desc>
-  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-both-ways.ts","sourceSha256":"d2049a0ee2a834ba6f418d222afdcdd889c37be2dce19ffdec3b0ffe784cd694"}</metadata>
+  <desc id="svg-desc">要素: Claude、adb サーバ :5037 プロキシ :8080、portal-client（使う）、portal-server（出す）、portal-server（出す）、portal-client / Companion（使う）、開発サーバ、ブラウザ</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-both-ways.ts","sourceSha256":"8f6af4e556e2b247adecd5a9875bce4ef9b5c3804b06a5785fcd7c8c88ad5523"}</metadata>
   <defs>
     <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
@@ -48,8 +48,9 @@
   <text x="40" y="422.6" font-size="14" font-weight="400" fill="#22201b">[dynamic.dev]</text>
 
   <rect x="564" y="344" width="356" height="104" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
-  <text x="584" y="375" font-size="15" font-weight="700" fill="#ffffff">Companion（使う・承認の通知）</text>
-  <text x="584" y="403" font-size="14" font-weight="400" fill="#ffffff">epyc の dev:5173</text>
+  <text x="584" y="375" font-size="15" font-weight="700" fill="#ffffff">portal-client / Companion（使う）</text>
+  <text x="584" y="403" font-size="14" font-weight="400" fill="#ffffff">--map 5173:dev:5173</text>
+  <text x="584" y="422.6" font-size="14" font-weight="400" fill="#ffffff">Companion は承認の通知も出す</text>
 
   <rect x="20" y="468" width="356" height="84" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
   <text x="40" y="499" font-size="15" font-weight="700" fill="#22201b">開発サーバ</text>
@@ -57,7 +58,7 @@
 
   <rect x="564" y="468" width="356" height="84" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
   <text x="584" y="499" font-size="15" font-weight="700" fill="#22201b">ブラウザ</text>
-  <text x="584" y="527" font-size="14" font-weight="400" fill="#22201b">http://epyc.isekai.internal:5173</text>
+  <text x="584" y="527" font-size="14" font-weight="400" fill="#22201b">http://localhost:5173</text>
 
   <path d="M198,200 L198,220" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
 
