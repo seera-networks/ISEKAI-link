@@ -713,7 +713,9 @@ jobs:
           $msi = 'isekai-companion-windows.msi'
           scripts/build-msi.ps1 dist/isekai-companion "dist/$msi"
           $sha256 = (Get-FileHash -Algorithm SHA256 "dist/$msi").Hash.ToLower()
-          Set-Content -NoNewline "dist/$msi.sha256" "$sha256  $msi`n"
+          # Named, not positional: since pwsh 7.6 the positional form binds the
+          # checksum text as the path.
+          Set-Content -Path "dist/$msi.sha256" -Value "$sha256  $msi`n" -NoNewline
 
       # **Zipped here rather than in the release job**, because
       # `upload-artifact` does not preserve file permissions — everything comes
