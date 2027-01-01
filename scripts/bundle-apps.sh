@@ -25,7 +25,7 @@
 #   ├── <app>              launcher, one per app
 #   ├── bin/               the binaries
 #   ├── lib/               libmsquic and whatever else they pull in
-#   └── systemd/           on Linux, a unit for any app that has one
+#   └── systemd/           on Linux, the units of any app that has some
 #
 # **Two families are deliberately left out.** The C runtime, because mixing a
 # bundled glibc with the host's loader is what breaks tarballs like this one.
@@ -45,6 +45,17 @@ stage="${out_dir}/${name}"
 # Resolved from this script's own location, not the working directory: the
 # callers are workflow steps whose cwd is incidental.
 units="$(cd "$(dirname "$0")/.." && pwd)/packaging/systemd"
+# The units of an app: a service, or a socket and the service it starts for each
+# connection. `companion-helper` is installed as `isekai-companion-helper`, and
+# its units are named after that.
+units_of() {
+    local name unit
+    for name in "$1" "isekai-$1"; do
+        for unit in "${name}.service" "${name}.socket" "${name}@.service"; do
+            [ ! -f "${units}/${unit}" ] || echo "${unit}"
+        done
+    done
+}
 rm -rf "${stage}"
 mkdir -p "${stage}/bin" "${stage}/lib"
 
@@ -137,7 +148,8 @@ cannot be bundled" > "/dev/stderr"} /=> \//{print $3}' \
         cat > "${stage}/${app}" <<LAUNCHER
 #!/bin/sh
 # Run ${app} against the libraries shipped in this bundle.
-here="\$(cd "\$(dirname "\$0")" && pwd)"
+# Through a link too, such as one in /usr/local/bin.
+here="\$(dirname "\$(readlink -f "\$0")")"
 exec env LD_LIBRARY_PATH="\${here}/lib\${LD_LIBRARY_PATH:+:\${LD_LIBRARY_PATH}}" \\
     "\${here}/bin/${app}" "\$@"
 LAUNCHER
@@ -155,10 +167,11 @@ LAUNCHER
     # touching this script.
     #
     for app in "${apps[@]}"; do
-        [ -f "${units}/${app}.service" ] || continue
-        mkdir -p "${stage}/systemd"
-        cp -a "${units}/${app}.service" "${stage}/systemd/"
-        echo "shipping ${app}.service"
+        for unit in $(units_of "${app}"); do
+            mkdir -p "${stage}/systemd"
+            cp -a "${units}/${unit}" "${stage}/systemd/"
+            echo "shipping ${unit}"
+        done
     done
     ;;
 
@@ -306,12 +319,13 @@ Linux)
     # on every ordinary push.
     shipped=0
     for app in "${apps[@]}"; do
-        [ -f "${units}/${app}.service" ] || continue
-        if [ ! -f "${stage}/systemd/${app}.service" ]; then
-            echo "missing from the bundle: systemd/${app}.service" >&2
-            exit 1
-        fi
-        shipped=$((shipped + 1))
+        for unit in $(units_of "${app}"); do
+            if [ ! -f "${stage}/systemd/${unit}" ]; then
+                echo "missing from the bundle: systemd/${unit}" >&2
+                exit 1
+            fi
+            shipped=$((shipped + 1))
+        done
     done
     if [ "${shipped}" -gt 0 ]; then
         echo "verified: ${shipped} systemd unit(s) shipped"

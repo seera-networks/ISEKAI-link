@@ -16,12 +16,11 @@ WorkingDirectory=%h/.config/isekai-companion
 # **No --accept-privacy-policy.** Run it by hand once to read the policy and
 # agree. When the policy changes this stops until that is done again, and says
 # so in the journal: agreeing is for a person to do.
-ExecStart=%h/.local/bin/isekai-companion
+#
+# The launcher of the release archive, which finds the libraries beside it.
+ExecStart=/usr/local/isekai-companion/isekai-companion
 # What it exits with then. Starting it again would only print the policy again.
 RestartPreventExitStatus=78
-# libmsquic, for a binary built from source. Fill in what this prints:
-#   ls -d rust/target/release/build/seera-msquic-*/out/lib*
-#Environment=LD_LIBRARY_PATH=
 
 Restart=on-failure
 RestartSec=30

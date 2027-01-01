@@ -233,22 +233,32 @@ jobs:
         run: cargo test -p companion-core
       # **The one runner a real tunnel can be tried on**: root to make one, and
       # systemd-resolved for its names. Installed as docs/companion.md says to,
-      # units and all, so that the units are tried too. The test itself runs as
-      # the runner's own user, as Companion does.
+      # out of an archive made as the release's is, so that the archive and the
+      # units are tried too. Of a debug build: what is tried is the installing.
+      # The test itself runs as the runner's own user, as Companion does.
       - name: Test Companion on a real tunnel
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           cargo test -p companion -p companion-helper
-          cargo build -p companion-helper
-          sudo install -D -m 0755 target/debug/companion-helper \
+          cargo build -p companion -p companion-helper -p portal-client
+          ../scripts/bundle-apps.sh target/debug target/dist isekai-companion \
+            isekai-companion portal-client companion-helper
+          sudo cp -r target/dist/isekai-companion /usr/local/isekai-companion
+          sudo ln -s ../isekai-companion/isekai-companion \
+            ../isekai-companion/portal-client /usr/local/bin/
+          isekai-companion --version
+          portal-client --version
+          cd /usr/local/isekai-companion
+          sudo install -D -m 0755 bin/companion-helper \
             /usr/local/libexec/isekai-companion-helper
+          sudo install -m 0644 systemd/isekai-companion-helper* /etc/systemd/system/
+          systemd-analyze --user verify systemd/isekai-companion.service
           printf 'users = ["%s"]\nnames = ["wiki.corp.example"]\n' "$USER" |
             sudo tee /etc/isekai-companion.toml
-          sudo install -m 0644 ../packaging/systemd/isekai-companion-helper* \
-            /etc/systemd/system/
           sudo systemctl daemon-reload
           sudo systemctl start isekai-companion-helper.socket
+          cd -
           COMPANION_HELPER=/run/isekai-companion.sock \
             cargo test -p companion --test tunnel -- --ignored --nocapture
       - name: What the tunnel helper logged
@@ -647,8 +657,11 @@ jobs:
         with:
           workspaces: rust
 
+      # Companion is for Linux and Windows, so far.
       - name: Build
-        run: cargo build --release -p portal-server -p portal-client
+        run: >-
+          cargo build --release -p portal-server -p portal-client
+          ${{ runner.os != 'macOS' && '-p companion -p companion-helper' || '' }}
         working-directory: rust
 
       # `libmsquic` lives only inside cargo's build-script output, under a path
@@ -658,6 +671,15 @@ jobs:
       - name: Bundle with the libraries (Linux, macOS)
         if: runner.os != 'Windows'
         run: scripts/bundle-apps.sh rust/target/release dist portal-${{ matrix.os }} portal-server portal-client
+
+      # Apart from the above, as it is installed by an administrator and the
+      # other is unpacked anywhere. With portal-client, which signs in and pairs
+      # for it.
+      - name: Bundle Companion (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          scripts/bundle-apps.sh rust/target/release dist isekai-companion-${{ matrix.os }} \
+            isekai-companion portal-client companion-helper
 
       # Developer ID and notarization, so a download runs without Gatekeeper
       # refusing it. The why, and what happens without the secrets, is in the
@@ -678,6 +700,21 @@ jobs:
         shell: pwsh
         run: scripts/bundle-apps.ps1 rust/target/release dist portal-${{ matrix.os }} portal-server portal-client
 
+      # **Not signed**, and Windows says so to whoever opens it, which is why its
+      # checksum goes with it. The `compile` job above makes one the same way on
+      # every push, installs it and removes it.
+      - name: Make Companion's installer (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          scripts/bundle-apps.ps1 rust/target/release dist isekai-companion `
+            isekai-companion portal-client companion-helper
+          scripts/fetch-wintun.ps1 dist/isekai-companion
+          $msi = 'isekai-companion-windows.msi'
+          scripts/build-msi.ps1 dist/isekai-companion "dist/$msi"
+          $sha256 = (Get-FileHash -Algorithm SHA256 "dist/$msi").Hash.ToLower()
+          Set-Content -NoNewline "dist/$msi.sha256" "$sha256  $msi`n"
+
       # **Zipped here rather than in the release job**, because
       # `upload-artifact` does not preserve file permissions — everything comes
       # back `644`. The launcher and the binaries would arrive without their
@@ -687,7 +724,11 @@ jobs:
       # zip's own bit is nobody's business.
       - name: Archive (Linux, macOS)
         if: runner.os != 'Windows'
-        run: cd dist && zip -r "portal-${{ matrix.os }}.zip" "portal-${{ matrix.os }}"
+        run: |
+          cd dist
+          for bundle in portal-${{ matrix.os }} isekai-companion-${{ matrix.os }}; do
+            [ ! -d "$bundle" ] || zip -r "$bundle.zip" "$bundle"
+          done
 
       # The same shape — one top-level directory named after the platform — so
       # the page's `unzip … && cd …` reads the same on every platform. Nothing
@@ -700,7 +741,10 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: portal-${{ matrix.os }}
-          path: dist/portal-${{ matrix.os }}.zip
+          path: |
+            dist/*.zip
+            dist/*.msi
+            dist/*.msi.sha256
           if-no-files-found: error
 
   release:
@@ -712,7 +756,7 @@ jobs:
       contents: write
     steps:
       # The archives are already zips — see the bundle job — so this only
-      # collects them.
+      # collects them, and Companion's installer.
       - uses: actions/download-artifact@v4
         with:
           pattern: portal-*
@@ -750,6 +794,6 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            artifacts/*.zip \
+            artifacts/* \
             || gh release upload "$GITHUB_REF_NAME" \
-              --repo "$GITHUB_REPOSITORY" --clobber artifacts/*.zip
+              --repo "$GITHUB_REPOSITORY" --clobber artifacts/*

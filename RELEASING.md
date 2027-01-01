@@ -113,11 +113,14 @@ and spending the time on a release you think is broken.
 ## 4. Check the release
 
 - Every workflow started by the tag passed.
-- The release has its 11 assets: `portal-*.zip` for macOS, Ubuntu (x86-64 and
+- The release has its 15 assets: `portal-*.zip` for macOS, Ubuntu (x86-64 and
   arm64, `portal-ubuntu-22.04-arm.zip`) and Windows, `camera-apps-*.zip` for
-  macOS, Ubuntu and Windows, `isekai-localline-android-vX.Y.Z.apk` (ISEKAI
-  LocalLine) and `isekai-companion-android-vX.Y.Z.apk` (ISEKAI Companion), each
-  with its `.sha256`. (The chat app was
+  macOS, Ubuntu and Windows, ISEKAI Companion for the desktop
+  (`isekai-companion-ubuntu-24.04.zip`, `isekai-companion-ubuntu-22.04-arm.zip`,
+  and `isekai-companion-windows.msi` with its `.sha256`),
+  `isekai-localline-android-vX.Y.Z.apk` (ISEKAI LocalLine) and
+  `isekai-companion-android-vX.Y.Z.apk` (ISEKAI Companion), each with its
+  `.sha256`. (The chat app was
   `isekai-lmchat-android-vX.Y.Z.apk`, package `tools.isekai.lmchat`, up to
   v0.10.9 and
   `isekai-portal-android-vX.Y.Z.apk`, package `tools.isekai.portalclient`, up to
@@ -125,6 +128,9 @@ and spending the time on a release you think is broken.
 - Each APK: `sha256sum -c` passes, `apksigner verify --print-certs` shows
   `CN=Seera Networks` with certificate SHA-256 `d5fa8a89…33e6`, and
   `aapt dump badging` shows the tag's `versionName`.
+- Companion's installer: `sha256sum -c` passes, and it installs on a Windows that
+  has no Visual C++ runtime. **It is not signed**, so Windows warns whoever opens
+  it: say so in the release's notes, until there is a certificate for it.
 - The macOS zips: unzipped on a Mac, `codesign -dv --verbose=2 bin/portal-server`
   (and `bin/camera-server`) shows `Authority=Developer ID Application: …` and
   `flags=0x10000(runtime)`, and `spctl --assess --type execute -v` answers
