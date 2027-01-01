@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="416" viewBox="0 0 940 416" role="img" aria-labelledby="svg-title svg-desc">
-  <title id="svg-title">手元の PC で出す 2 つの仕組み（Q12。未決）</title>
+  <title id="svg-title">手元の PC で出す 2 つの仕組み（Q12。未決・両案併記）</title>
   <desc id="svg-desc">要素: epyc、手元の PC、epyc、手元の PC、利点と代償、利点と代償</desc>
-  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-share-ways.ts","sourceSha256":"1f66766632d604f4014af4ca7eaf6cbafe6a653ee0387c297ff0de4ccfc8b334"}</metadata>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-share-ways.ts","sourceSha256":"ad58111b81e28f9c1d9de7a76e80df24c228fed280b52a21748745a0ea9be930"}</metadata>
   <defs>
     <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
@@ -13,11 +13,11 @@
   </style>
   <rect x="0" y="0" width="940" height="416" fill="#ffffff"/>
 
-  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">手元の PC で出す 2 つの仕組み（Q12。未決）</text>
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">手元の PC で出す 2 つの仕組み（Q12。未決・両案併記）</text>
 
   
 
-  <text x="194" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">A：独立した Endpoint（いまの §8。暫定の推奨）</text>
+  <text x="194" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">A：独立した Endpoint（いまの §8）</text>
 
   
 

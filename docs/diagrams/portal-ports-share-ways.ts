@@ -6,14 +6,14 @@ import {diagram, areas, box, caption, connect} from 'svg-diagram';
 const head = (text: string) => caption(text, {bold: true, tone: 'text'});
 
 export default () =>
-  diagram({theme: 'teal', title: '手元の PC で出す 2 つの仕組み（Q12。未決）', legend: false}).add(
-    caption('手元の PC で出す 2 つの仕組み（Q12。未決）', {bold: true, tone: 'text'}),
+  diagram({theme: 'teal', title: '手元の PC で出す 2 つの仕組み（Q12。未決・両案併記）', legend: false}).add(
+    caption('手元の PC で出す 2 つの仕組み（Q12。未決・両案併記）', {bold: true, tone: 'text'}),
     areas(`
       ha   ha   .  hb   hb
       ae   ap   .  be   bp
       an   an   .  bn   bn
     `, {
-      ha: head('A：独立した Endpoint（いまの §8。暫定の推奨）'),
+      ha: head('A：独立した Endpoint（いまの §8）'),
       hb: head('B：手元の PC が張った接続の上'),
       ae: box({title: 'epyc', body: 'portal-client --peer pc', tone: 'solid'}),
       ap: box({title: '手元の PC', body: 'portal-server（常駐）\nリスナと Grant を持つ', tone: 'new'}),
