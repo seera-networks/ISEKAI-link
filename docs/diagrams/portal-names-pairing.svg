@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="544" viewBox="0 0 940 544" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">ペアリングの行に別名を載せる：名前は ID と同じ経路で届く</title>
+  <desc id="svg-desc">要素: 1. サーバで portal-server --pair、Proxy、2. 貼り付け用の行を、人が運ぶ、3. 手元の PC で貼って実行、4. 手元に残るもの</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-names-pairing.ts","sourceSha256":"0f9c411d35884db214d6a1fbc4149ec4adb42fcf80544fcfdbe717d4969eb21d"}</metadata>
+  <defs>
+    <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="544" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">ペアリングの行に別名を載せる：名前は ID と同じ経路で届く</text>
+
+  <rect x="20" y="56" width="496" height="104" rx="8" fill="#1d5fa8" stroke="#1d5fa8" stroke-width="2.5"/>
+  <text x="40" y="87" font-size="15" font-weight="700" fill="#ffffff">1. サーバで portal-server --pair</text>
+  <text x="40" y="115" font-size="14" font-weight="400" fill="#ffffff">コードを発行し、貼り付け用の行を印字する。名前は --device-name か</text>
+  <text x="40" y="134.6" font-size="14" font-weight="400" fill="#ffffff">OS のホスト名</text>
+
+  <rect x="636" y="56" width="284" height="340" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="656" y="87" font-size="15" font-weight="700" fill="#22201b">Proxy</text>
+  <text x="656" y="115" font-size="14" font-weight="400" fill="#22201b">コードを引き換えて Grant を作るだけ。</text>
+  <text x="656" y="134.6" font-size="14" font-weight="400" fill="#22201b">ID と名前の組は通らないので、すり</text>
+  <text x="656" y="154.2" font-size="14" font-weight="400" fill="#22201b">替えられない</text>
+
+  <rect x="20" y="184" width="496" height="104" rx="8" fill="#dce9f7" stroke="#1d5fa8" stroke-width="2.5"/>
+  <text x="40" y="215" font-size="15" font-weight="700" fill="#22201b">2. 貼り付け用の行を、人が運ぶ</text>
+  <text x="40" y="243" font-size="14" font-weight="400" fill="#22201b">portal-client --pair K7QM-3XPD --peer ep:7f3c9e21…f1a2b3c --alias</text>
+  <text x="40" y="262.6" font-size="14" font-weight="400" fill="#22201b">epyc</text>
+
+  <rect x="20" y="312" width="496" height="84" rx="8" fill="#1d5fa8" stroke="#1d5fa8" stroke-width="2.5"/>
+  <text x="40" y="343" font-size="15" font-weight="700" fill="#ffffff">3. 手元の PC で貼って実行</text>
+  <text x="40" y="371" font-size="14" font-weight="400" fill="#ffffff">--alias の値は、貼る前に書き換えてよい</text>
+
+  <rect x="20" y="420" width="496" height="104" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="40" y="451" font-size="15" font-weight="700" fill="#22201b">4. 手元に残るもの</text>
+  <text x="40" y="479" font-size="14" font-weight="400" fill="#22201b">portal-peers.json：ペアリング（ID）</text>
+  <text x="40" y="498.6" font-size="14" font-weight="400" fill="#22201b">portal-aliases.json：epyc → ep:7f3c…</text>
+
+  <path d="M268,160 L268,184" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M268,288 L268,312" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M268,396 L268,420" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M516,354 L636,354" fill="none" stroke="#22201b" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#dsl-arrow)"/>
+  <text x="576" y="348" text-anchor="middle" font-size="14" fill="#22201b">コードだけ</text>
+</svg>

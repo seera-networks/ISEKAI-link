@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="347" viewBox="0 0 940 347" role="img" aria-labelledby="svg-title">
+  <title id="svg-title">--peer の値から接続先を決める順序</title>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-names-resolve.ts","sourceSha256":"989d7612fbe3ba110fbc2ec723e997c7cf34be7bb61f36f8699dd25970f1273b"}</metadata>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="347" fill="#ffffff"/>
+
+  <path d="M284,44 L348,44" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M360,44 L348,52 L348,40 z" fill="#22201b"/>
+  <path d="M156,64 L156,84" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M156,96 L152,84 L160,84 z" fill="#22201b"/>
+  <path d="M284,124 L348,124" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M360,124 L348,128 L348,120 z" fill="#22201b"/>
+  <path d="M156,152 L156,172" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M156,184 L152,172 L160,172 z" fill="#22201b"/>
+  <path d="M284,200 L348,200" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M360,200 L348,208 L348,196 z" fill="#22201b"/>
+  <path d="M156,220 L156,240" fill="none" stroke="#22201b" stroke-width="2"/>
+  <path d="M156,252 L152,240 L160,240 z" fill="#22201b"/>
+  <rect x="24" y="28" width="260" height="36" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="360" y="28" width="556" height="36" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="24" y="96" width="260" height="56" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="360" y="96" width="556" height="56" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="24" y="184" width="260" height="36" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="360" y="184" width="556" height="36" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <rect x="24" y="252" width="260" height="76" rx="8" fill="#b91c1c" stroke="#b91c1c" stroke-width="2.5"/>
+  <text x="155" y="49" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">ep: と 64 文字の ID？</text>
+  <text x="637" y="49" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">その Endpoint ID に接続</text>
+  <text x="155" y="127" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">ep: と ID の先頭（4 文字以上）？</text>
+  <text x="637" y="117" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">手元のペアリング記録で一意に前方一致すれば、その ID に接続（Proxy の一覧とは</text>
+  <text x="637" y="137" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">照合しない）</text>
+  <text x="155" y="205" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">portal-aliases.json に別名がある？</text>
+  <text x="637" y="205" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">別名が指す Endpoint ID に接続</text>
+  <text x="155" y="273" text-anchor="middle" font-size="14" font-weight="700" fill="#ffffff">エラー</text>
+  <text x="155" y="293" text-anchor="middle" font-size="14" fill="#ffffff">候補と登録済みの別名を並べる。</text>
+  <text x="155" y="313" text-anchor="middle" font-size="14" fill="#ffffff">サーバの名乗りでは引かない</text>
+  <text x="322" y="36" text-anchor="middle" font-size="14" fill="#22201b">はい</text>
+  <text x="188" y="81" text-anchor="middle" font-size="14" fill="#22201b">いいえ</text>
+  <text x="322" y="114" text-anchor="middle" font-size="14" fill="#22201b">はい</text>
+  <text x="188" y="169" text-anchor="middle" font-size="14" fill="#22201b">いいえ</text>
+  <text x="322" y="192" text-anchor="middle" font-size="14" fill="#22201b">はい</text>
+  <text x="188" y="237" text-anchor="middle" font-size="14" fill="#22201b">いいえ</text>
+</svg>
