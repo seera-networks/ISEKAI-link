@@ -23,6 +23,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -34,6 +39,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -192,6 +200,97 @@ private fun signInMismatchHint(e: Throwable): String? =
     } else {
         null
     }
+
+/** Green: direct. Blue: through a relay. */
+private val DirectGreen = Color(0xFF2E9E5B)
+private val RelayBlue = Color(0xFF2F7BE5)
+
+/**
+ * A dot and a few words saying how sharing is connected.
+ *
+ * Green is a direct path, blue the relay, a pulsing grey dot a connection
+ * being made, red one that needs the person (signed out, paired with nobody,
+ * or no path at all). **The words always say it too**, so the colour is never
+ * the only sign.
+ */
+private data class ShareLook(val color: Color, val label: String, val pulsing: Boolean)
+
+@Composable
+private fun shareLook(state: ShareService.State, route: ShareService.Route?): ShareLook = when (state) {
+    is ShareService.State.Off -> ShareLook(Color.Gray, "Not sharing", false)
+    is ShareService.State.Connecting -> ShareLook(Color.Gray, "Connecting...", true)
+    is ShareService.State.Stuck -> ShareLook(MaterialTheme.colorScheme.error, "Not connected", false)
+    is ShareService.State.Sharing -> when (route) {
+        ShareService.Route.DIRECT -> ShareLook(DirectGreen, "Connected directly", false)
+        ShareService.Route.RELAY -> ShareLook(RelayBlue, "Connected through a relay", false)
+        ShareService.Route.NONE -> ShareLook(MaterialTheme.colorScheme.error, "Connected, but no path is left", false)
+        // Sharing has started; the core's first route is a moment behind.
+        null -> ShareLook(Color.Gray, "Connected", true)
+    }
+}
+
+/** The dot itself, pulsing while a connection is being made. */
+@Composable
+private fun ShareDot(look: ShareLook) {
+    val alpha = if (look.pulsing) {
+        val pulse = rememberInfiniteTransition(label = "share status")
+        pulse.animateFloat(
+            initialValue = 1f,
+            targetValue = 0.3f,
+            animationSpec = infiniteRepeatable(tween(700), RepeatMode.Reverse),
+            label = "share status alpha",
+        ).value
+    } else {
+        1f
+    }
+    Box(
+        Modifier
+            .size(12.dp)
+            .background(look.color.copy(alpha = look.color.alpha * alpha), CircleShape)
+    )
+}
+
+@Composable
+private fun ShareStatus(state: ShareService.State, route: ShareService.Route?, count: Int) {
+    val look = shareLook(state, route)
+    val label = if (state is ShareService.State.Off || count == 0) look.label
+        else look.label + " · " + if (count == 1) "1 service" else "$count services"
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.semantics(mergeDescendants = true) {},
+    ) {
+        ShareDot(look)
+        Text(label, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+/** Two overlapping sheets: copy. Drawn, as the app carries no icon set. */
+@Composable
+private fun CopyGlyph(color: Color) {
+    androidx.compose.foundation.Canvas(Modifier.size(18.dp)) {
+        val w = 1.8.dp.toPx()
+        val r = androidx.compose.ui.geometry.CornerRadius(2.dp.toPx())
+        val sheet = androidx.compose.ui.geometry.Size(size.width * 0.62f, size.height * 0.62f)
+        val stroke = androidx.compose.ui.graphics.drawscope.Stroke(width = w)
+        drawRoundRect(color, topLeft = androidx.compose.ui.geometry.Offset(w, w), size = sheet, cornerRadius = r, style = stroke)
+        drawRoundRect(
+            color,
+            topLeft = androidx.compose.ui.geometry.Offset(size.width - sheet.width - w, size.height - sheet.height - w),
+            size = sheet, cornerRadius = r, style = stroke,
+        )
+    }
+}
+
+/** A cross: remove. */
+@Composable
+private fun CloseGlyph(color: Color) {
+    androidx.compose.foundation.Canvas(Modifier.size(14.dp)) {
+        val w = 2.dp.toPx()
+        drawLine(color, androidx.compose.ui.geometry.Offset(0f, 0f), androidx.compose.ui.geometry.Offset(size.width, size.height), w)
+        drawLine(color, androidx.compose.ui.geometry.Offset(size.width, 0f), androidx.compose.ui.geometry.Offset(0f, size.height), w)
+    }
+}
 
 /** "relay" or "direct", and the round trip once there is one. */
 private fun routeLine(route: PathStatus?, rttMs: Double?): String? {
@@ -1321,6 +1420,142 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         })
     }
 
+    // Account, pairing and keys: one ⋮ menu and its dialogs, the same in
+    // both apps.
+    var menuOpen by remember { mutableStateOf(false) }
+    var pairDialog by remember { mutableStateOf(false) }
+    var tokenDialog by remember { mutableStateOf(false) }
+    var idDialog by remember { mutableStateOf(false) }
+    // Saveable: "Save sealed next key" leaves for the system's file picker,
+    // and an Activity recreated meanwhile has to bring the dialog -- and the
+    // launcher inside it that takes the picker's answer -- back.
+    var keyHistoryDialog by rememberSaveable { mutableStateOf(false) }
+    var usageDialog by remember { mutableStateOf(false) }
+    val accountDialogs: @Composable () -> Unit = {
+        if (pairDialog) {
+            AlertDialog(
+                onDismissRequest = { pairDialog = false },
+                title = { Text("Pair with a server") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Enter the pairing code from your server.", style = MaterialTheme.typography.bodyMedium)
+                        LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = { pairDialog = false; pair() }, enabled = canPair) { Text("Pair") }
+                },
+                dismissButton = { TextButton(onClick = { pairDialog = false }) { Text("Cancel") } },
+            )
+        }
+
+        if (tokenDialog) {
+            AlertDialog(
+                onDismissRequest = { tokenDialog = false },
+                title = { Text("Access token") },
+                text = {
+                    LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
+                        manualToken = it
+                    }
+                },
+                confirmButton = { TextButton(onClick = { tokenDialog = false }) { Text("Done") } },
+            )
+        }
+
+        if (idDialog) {
+            AlertDialog(
+                onDismissRequest = { idDialog = false },
+                title = { Text("This phone's Endpoint ID") },
+                text = {
+                    Text(
+                        if (openError != null) "None: this app's Endpoint key could not be opened." else endpointId,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
+                            idDialog = false
+                        },
+                        enabled = endpointId.isNotEmpty(),
+                    ) { Text("Copy") }
+                },
+                dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
+            )
+        }
+
+        // The same panel as Companion's (P8c covers both portal apps, #530), in a
+        // dialog: LocalLine's screen is the chat.
+        if (keyHistoryDialog) {
+            AlertDialog(
+                onDismissRequest = { keyHistoryDialog = false },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
+            )
+        }
+
+        // The same section as Companion's, in a dialog for the same reason.
+        if (usageDialog) {
+            AlertDialog(
+                onDismissRequest = { usageDialog = false },
+                text = {
+                    Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                        UsageStatsSection()
+                    }
+                },
+                confirmButton = { TextButton(onClick = { usageDialog = false }) { Text("Close") } },
+            )
+        }
+    }
+    /** The menu items both apps have; [extra] goes between pairing and the ID. */
+    val accountMenu: @Composable ColumnScope.(extra: @Composable ColumnScope.() -> Unit) -> Unit = { extra ->
+        if (authTokens != null) {
+            DropdownMenuItem(
+                text = { Text("Sign out") },
+                onClick = { menuOpen = false; authStore.signOut() },
+            )
+        } else {
+            DropdownMenuItem(
+                text = { Text("Sign in with Auth0") },
+                enabled = !authWorking,
+                onClick = { menuOpen = false; signIn() },
+            )
+            DropdownMenuItem(
+                text = { Text("Use an access token…") },
+                onClick = { menuOpen = false; tokenDialog = true },
+            )
+        }
+        DropdownMenuItem(
+            text = { Text("Pair with a code…") },
+            // Re-pairing replaces the Endpoint a live session is
+            // using; Disconnect first, as the field always required.
+            enabled = session == null,
+            onClick = { menuOpen = false; pairDialog = true },
+        )
+        extra()
+        DropdownMenuItem(
+            text = { Text("This phone's Endpoint ID") },
+            onClick = { menuOpen = false; idDialog = true },
+        )
+        DropdownMenuItem(
+            text = { Text("Key history") },
+            onClick = { menuOpen = false; keyHistoryDialog = true },
+        )
+        DropdownMenuItem(
+            text = { Text("Usage statistics") },
+            onClick = { menuOpen = false; usageDialog = true },
+        )
+    }
+
     if (isCompanionApp) {
         // The Companion app has one job, and it goes first, as the main glass
         // card; account and pairing follow in a second one. No heading: the
@@ -1333,64 +1568,69 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
+            // One line on top: signed in and paired, or the one next step.
+            // Account, pairing, the Endpoint ID and keys are in the ⋮ menu,
+            // as in LocalLine.
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                val (dot, headline) = when {
+                    openError != null -> MaterialTheme.colorScheme.error to "Endpoint key could not be opened"
+                    !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
+                    !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
+                    else -> IsekaiColors.Ok to "Signed in · paired"
+                }
+                Box(Modifier.weight(1f).glass()) {
+                    Row(
+                        modifier = Modifier.padding(start = 16.dp, end = 10.dp, top = 6.dp, bottom = 6.dp).heightIn(min = 40.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(Modifier.size(10.dp).background(dot, CircleShape))
+                        Text(headline, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
+                        when {
+                            openError != null -> {}
+                            !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
+                                Text(if (authWorking) "Signing in…" else "Sign in")
+                            }
+                            !paired -> Button(onClick = { pairDialog = true }) { Text("Pair…") }
+                        }
+                    }
+                }
+                Box {
+                    TextButton(
+                        onClick = { menuOpen = true },
+                        modifier = Modifier.semantics { contentDescription = "Account, pairing and keys" },
+                    ) {
+                        Text("⋮", style = MaterialTheme.typography.titleLarge)
+                    }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        accountMenu {}
+                    }
+                }
+            }
+
+            // Errors stay on the screen, not in the menu.
+            openError?.let { why ->
+                EndpointOpenProblem(why, onTryAgain = ::openAgain, onStartNew = ::startAsNewEndpoint)
+            }
+            if (status.isNotBlank()) {
+                Text(
+                    status,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            authError?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+
             Column(
                 modifier = Modifier.fillMaxWidth().glass(strong = true).padding(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 ShareSection(paired = paired, signedIn = authTokens != null)
             }
-
-            // Account and pairing: the second card, same glass, quieter.
-            Column(
-                modifier = Modifier.fillMaxWidth().glass().padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                // --- Account (Auth0) ---------------------------------------------
-                Text("Account", style = MaterialTheme.typography.titleMedium)
-                if (authTokens != null) {
-                    Text("Signed in with Auth0.", style = MaterialTheme.typography.bodySmall)
-                    Button(onClick = { authStore.signOut() }) { Text("Sign out") }
-                } else {
-                    Button(
-                        onClick = {
-                            authError = null
-                            scope.launch {
-                                try {
-                                    authStore.signIn(context)
-                                } catch (e: Exception) {
-                                    authError = e.message
-                                }
-                            }
-                        },
-                        enabled = !authWorking,
-                    ) { Text(if (authWorking) "Signing in…" else "Sign in with Auth0") }
-                    LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
-                        manualToken = it
-                    }
-                    authError?.let {
-                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    }
-                }
-                Text("Endpoint ID: $endpointId", style = MaterialTheme.typography.bodySmall)
-                openError?.let { why ->
-                    EndpointOpenProblem(why, onTryAgain = ::openAgain, onStartNew = ::startAsNewEndpoint)
-                }
-                LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
-                Button(onClick = { pair() }, enabled = canPair) { Text("Pair") }
-
-                if (status.isNotBlank()) {
-                    Text(
-                        status,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (statusIsError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-
-                KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
-
-                UsageStatsSection()
-            }
         }
+        accountDialogs()
         return
     }
 
@@ -1399,17 +1639,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // connection and offers the one next step (sign in, pair, connect or
     // disconnect); everything else -- account, pairing, this phone's Endpoint
     // ID -- is in the ⋮ menu.
-    var menuOpen by remember { mutableStateOf(false) }
-    var pairDialog by remember { mutableStateOf(false) }
-    var tokenDialog by remember { mutableStateOf(false) }
-    var idDialog by remember { mutableStateOf(false) }
     var detailsDialog by remember { mutableStateOf(false) }
     var modelDialog by remember { mutableStateOf(false) }
-    // Saveable: "Save sealed next key" leaves for the system's file picker,
-    // and an Activity recreated meanwhile has to bring the dialog -- and the
-    // launcher inside it that takes the picker's answer -- back.
-    var keyHistoryDialog by rememberSaveable { mutableStateOf(false) }
-    var usageDialog by remember { mutableStateOf(false) }
 
     // `reverseScrolling`: 0 is the bottom, so the newest text stays in view
     // as a reply streams in, with nothing to recompute per token.
@@ -1463,49 +1694,16 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     Text("⋮", style = MaterialTheme.typography.titleLarge)
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                    if (authTokens != null) {
+                    accountMenu {
                         DropdownMenuItem(
-                            text = { Text("Sign out") },
-                            onClick = { menuOpen = false; authStore.signOut() },
-                        )
-                    } else {
-                        DropdownMenuItem(
-                            text = { Text("Sign in with Auth0") },
-                            enabled = !authWorking,
-                            onClick = { menuOpen = false; signIn() },
+                            text = { Text("Service and model") },
+                            onClick = { menuOpen = false; modelDialog = true },
                         )
                         DropdownMenuItem(
-                            text = { Text("Use an access token…") },
-                            onClick = { menuOpen = false; tokenDialog = true },
+                            text = { Text("Connection details") },
+                            onClick = { menuOpen = false; detailsDialog = true },
                         )
                     }
-                    DropdownMenuItem(
-                        text = { Text("Pair with a code…") },
-                        // Re-pairing replaces the Endpoint a live session is
-                        // using; Disconnect first, as the field always required.
-                        enabled = session == null,
-                        onClick = { menuOpen = false; pairDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Service and model") },
-                        onClick = { menuOpen = false; modelDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Connection details") },
-                        onClick = { menuOpen = false; detailsDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("This phone's Endpoint ID") },
-                        onClick = { menuOpen = false; idDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Key history") },
-                        onClick = { menuOpen = false; keyHistoryDialog = true },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Usage statistics") },
-                        onClick = { menuOpen = false; usageDialog = true },
-                    )
                 }
             }
         }
@@ -1571,36 +1769,6 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 Button(onClick = { send() }, enabled = canSend) { Text("Send") }
             }
         }
-    }
-
-    if (pairDialog) {
-        AlertDialog(
-            onDismissRequest = { pairDialog = false },
-            title = { Text("Pair with a server") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Enter the pairing code from your server.", style = MaterialTheme.typography.bodyMedium)
-                    LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { pairDialog = false; pair() }, enabled = canPair) { Text("Pair") }
-            },
-            dismissButton = { TextButton(onClick = { pairDialog = false }) { Text("Cancel") } },
-        )
-    }
-
-    if (tokenDialog) {
-        AlertDialog(
-            onDismissRequest = { tokenDialog = false },
-            title = { Text("Access token") },
-            text = {
-                LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
-                    manualToken = it
-                }
-            },
-            confirmButton = { TextButton(onClick = { tokenDialog = false }) { Text("Done") } },
-        )
     }
 
     if (modelDialog) {
@@ -1708,59 +1876,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         )
     }
 
-    if (idDialog) {
-        AlertDialog(
-            onDismissRequest = { idDialog = false },
-            title = { Text("This phone's Endpoint ID") },
-            text = {
-                Text(
-                    if (openError != null) "None: this app's Endpoint key could not be opened." else endpointId,
-                    style = MaterialTheme.typography.bodySmall,
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        context.getSystemService(ClipboardManager::class.java)
-                            ?.setPrimaryClip(ClipData.newPlainText("Endpoint ID", endpointId))
-                        idDialog = false
-                    },
-                    enabled = endpointId.isNotEmpty(),
-                ) { Text("Copy") }
-            },
-            dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
-        )
-    }
 
-    // The same panel as Companion's (P8c covers both portal apps, #530), in a
-    // dialog: LocalLine's screen is the chat.
-    if (keyHistoryDialog) {
-        AlertDialog(
-            onDismissRequest = { keyHistoryDialog = false },
-            text = {
-                Column(
-                    modifier = Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
-                }
-            },
-            confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
-        )
-    }
 
-    // The same section as Companion's, in a dialog for the same reason.
-    if (usageDialog) {
-        AlertDialog(
-            onDismissRequest = { usageDialog = false },
-            text = {
-                Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                    UsageStatsSection()
-                }
-            },
-            confirmButton = { TextButton(onClick = { usageDialog = false }) { Text("Close") } },
-        )
-    }
+    accountDialogs()
 }
 
 /**
@@ -1872,17 +1990,53 @@ private fun ChatBubble(who: String, text: String, streaming: Boolean = false) {
 }
 
 /**
- * Starts and stops [ShareService]: one service from the paired server on a
- * fixed 127.0.0.1 port, for other apps on this phone (Lemonade Mobile, a
- * browser) to use while this app is in the background.
+ * A row being edited: the port as typed, so a half-typed one can be shown as an error.
+ * [savedPort] is the port the row had when its field was last left, kept while the
+ * field is half-typed so the row is not lost if Android ends the app then. It is not
+ * updated on each key: deleting 13305 passes through 1330, a valid port. [id] keeps
+ * a row's fields with it when another row is removed.
+ */
+/** What a person types into the other app: a web address, except for SSH. */
+private fun shareAddress(f: ShareForward): String =
+    if (f.service.trim().lowercase() == "ssh") "127.0.0.1:${f.port}" else "http://127.0.0.1:${f.port}"
+
+/**
+ * Starts and stops [ShareService]: services from the paired server, each on a
+ * fixed 127.0.0.1 port, for other apps on this phone (Lemonade Mobile, an SSH
+ * app, a browser) to use while this app is in the background. **Several at
+ * once**: every line on the list is shared, over one connection.
+ *
+ * The lines are kept across launches. Adding or removing one means Stop,
+ * change, Start: the services share one connection, so changing one
+ * reconnects them all.
  */
 @Composable
 private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     val context = LocalContext.current
     val state by ShareService.state.collectAsState()
-    var service by remember { mutableStateOf(DEFAULT_SHARE_SERVICE) }
-    var portText by remember { mutableStateOf(DEFAULT_SHARE_PORT.toString()) }
-    val port = portText.toIntOrNull()?.takeIf { it in 1024..65535 }
+    val route by ShareService.route.collectAsState()
+    // Every line on the list is shared. A line someone had unticked before
+    // there were no ticks is left out rather than shared unasked.
+    var entries by remember {
+        mutableStateOf(ShareService.savedEntries(context).filter { it.on })
+    }
+    val save: (List<ShareEntry>) -> Unit = { next ->
+        entries = next
+        ShareService.saveEntries(context, next)
+    }
+    /** The first port from the default up that no line has. */
+    fun nextFreePort(list: List<ShareEntry>): Int {
+        val used = list.map { it.port }.toSet()
+        return (DEFAULT_SHARE_PORT..65535).firstOrNull { it !in used } ?: DEFAULT_SHARE_PORT
+    }
+    var newService by remember { mutableStateOf("") }
+    var newPortText by remember { mutableStateOf(nextFreePort(entries).toString()) }
+    val newPort = newPortText.toIntOrNull()?.takeIf { it in 1024..65535 }
+    val portTaken = newPort != null && entries.any { it.port == newPort }
+    val serviceTaken = entries.any { it.service == newService.trim() }
+    val canAdd = newService.isNotBlank() && newPort != null && !portTaken && !serviceTaken
+    val forwards = entries.map { ShareForward(it.service, it.port) }
+    val canShare = entries.isNotEmpty()
     val on = state !is ShareService.State.Off
 
     // Both of these change while this screen is away (in Settings, or with
@@ -1914,13 +2068,13 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     // either way; without it there is just no notification to stop it from.
     val askNotifications = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { _ -> ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT) }
+    ) { _ -> ShareService.start(context, forwards) }
 
     val beginSharing = {
         if (Build.VERSION.SDK_INT >= 33) {
             askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
-            ShareService.start(context, service.trim(), port ?: DEFAULT_SHARE_PORT)
+            ShareService.start(context, forwards)
         }
     }
 
@@ -1945,58 +2099,100 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
 
     Text("Share with other apps", style = MaterialTheme.typography.titleMedium)
     Text(
-        "Keeps a service from your server on this phone at 127.0.0.1, so another app can use it " +
-            "while this one is in the background. Any app on the phone can reach it while sharing is on.",
+        "Each service is kept on this phone at 127.0.0.1, for other apps to use. " +
+            "Any app on the phone can reach them while sharing is on.",
         style = MaterialTheme.typography.bodySmall,
     )
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        OutlinedTextField(
-            value = service,
-            onValueChange = { service = it },
-            label = { Text("Service") },
-            modifier = Modifier.weight(1f),
-            singleLine = true,
-            enabled = !on,
-        )
-        OutlinedTextField(
-            value = portText,
-            onValueChange = { portText = it.filter(Char::isDigit).take(5) },
-            label = { Text("Port") },
-            modifier = Modifier.width(110.dp),
-            singleLine = true,
-            enabled = !on,
-            isError = port == null,
-        )
-    }
-    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(
             onClick = { if (restricted) askAboutRestriction = true else beginSharing() },
-            enabled = !on && paired && signedIn && port != null && service.isNotBlank(),
+            enabled = !on && paired && signedIn && canShare,
         ) { Text("Start sharing") }
         Button(onClick = { ShareService.stop(context) }, enabled = on) { Text("Stop") }
+    }
+    ShareStatus(state, route, entries.size)
+    when (val s = state) {
+        is ShareService.State.Connecting -> if (s.why.isNotEmpty()) Text(s.why, style = MaterialTheme.typography.bodySmall)
+        is ShareService.State.Stuck -> Text(s.why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        else -> {}
     }
     if (!signedIn) {
         Text("Sharing needs an Auth0 sign-in (the fallback token is not enough).", style = MaterialTheme.typography.bodySmall)
     }
 
-    when (val s = state) {
-        is ShareService.State.Off -> {}
-        is ShareService.State.Connecting -> Text(
-            "Connecting \"${s.service}\"..." + if (s.why.isEmpty()) "" else " (${s.why})",
-            style = MaterialTheme.typography.bodySmall,
-        )
-        is ShareService.State.Stuck -> Text(s.why, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        is ShareService.State.Sharing -> {
-            Text("Sharing \"${s.service}\". In the other app, use this server address:", style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("http://127.0.0.1:${s.port}", style = MaterialTheme.typography.bodyLarge)
-                TextButton(onClick = {
-                    context.getSystemService(ClipboardManager::class.java)
-                        ?.setPrimaryClip(ClipData.newPlainText("Server address", "http://127.0.0.1:${s.port}"))
-                }) { Text("Copy") }
+    // One line per service: how it is connected, its address, copy, remove.
+    val look = shareLook(state, route)
+    val divider = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+    Column {
+        if (entries.isNotEmpty()) HorizontalDivider(color = divider)
+        entries.forEach { e ->
+            key(e.service, e.port) {
+                val address = shareAddress(ShareForward(e.service, e.port))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                ) {
+                    Box(Modifier.semantics { contentDescription = look.label }) { ShareDot(look) }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(e.service, style = MaterialTheme.typography.titleSmall)
+                        Text(address, style = MaterialTheme.typography.bodyMedium, color = IsekaiColors.TextMuted)
+                    }
+                    IconButton(
+                        onClick = {
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(ClipData.newPlainText("Server address", address))
+                        },
+                        modifier = Modifier.semantics { contentDescription = "Copy the address for ${e.service}" },
+                    ) { CopyGlyph(IsekaiColors.Mint) }
+                    IconButton(
+                        onClick = { save(entries.filterNot { it == e }) },
+                        enabled = !on,
+                        modifier = Modifier.semantics { contentDescription = "Remove ${e.service}" },
+                    ) { CloseGlyph(if (on) IsekaiColors.TextFaint.copy(alpha = 0.5f) else IsekaiColors.TextMuted) }
+                }
+                HorizontalDivider(color = divider)
             }
         }
     }
+
+    // The one add line.
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = newService,
+            onValueChange = { newService = it },
+            label = { Text("Service") },
+            modifier = Modifier.weight(1f),
+            singleLine = true,
+            enabled = !on,
+            isError = serviceTaken,
+        )
+        OutlinedTextField(
+            value = newPortText,
+            onValueChange = { v -> newPortText = v.filter(Char::isDigit).take(5) },
+            label = { Text("Port") },
+            modifier = Modifier.width(88.dp),
+            singleLine = true,
+            enabled = !on,
+            isError = newPortText.isNotEmpty() && (newPort == null || portTaken),
+        )
+        OutlinedButton(
+            onClick = {
+                val next = entries + ShareEntry(newService.trim(), newPort!!, on = true)
+                save(next)
+                newService = ""
+                newPortText = nextFreePort(next).toString()
+            },
+            enabled = !on && canAdd,
+        ) { Text("Add") }
+    }
+    when {
+        on -> Text("To add or remove a service, press Stop first.", style = MaterialTheme.typography.bodySmall)
+        portTaken -> Text("Port $newPort is already used by another service.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        serviceTaken -> Text("\"${newService.trim()}\" is already on the list.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        newPortText.isNotEmpty() && newPort == null -> Text("Use a port from 1024 to 65535.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    }
+
     if (stopped) {
         Text(
             "Sharing stopped: Android ended it while ${context.getString(R.string.app_name)} was in the background.",

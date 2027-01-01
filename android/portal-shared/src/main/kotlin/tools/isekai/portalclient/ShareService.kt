@@ -32,17 +32,35 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
+import uniffi.portal_client_ffi.PathStatus
 import uniffi.portal_client_ffi.PortalConfig
 import uniffi.portal_client_ffi.PortalException
 import uniffi.portal_client_ffi.PortalSession
-import uniffi.portal_client_ffi.connect as portalConnect
+import uniffi.portal_client_ffi.ServiceForward
+import uniffi.portal_client_ffi.SessionObserver
+import uniffi.portal_client_ffi.SessionState
+import uniffi.portal_client_ffi.connectServices
 import java.io.File
 
 private const val TAG = "PortalShare"
 
-/** Lemonade Server's own default port, so the address other apps are given looks familiar. */
-const val DEFAULT_SHARE_PORT = 13305
+/** The first port offered for a new row: an easy number, free on most phones. */
+const val DEFAULT_SHARE_PORT = 8000
 const val DEFAULT_SHARE_SERVICE = "lemonade"
+
+/** One service shared on one local port. */
+data class ShareForward(val service: String, val port: Int) {
+    override fun toString() = "$service on 127.0.0.1:$port"
+}
+
+/**
+ * A row on the share screen. Kept across launches (the screen used to forget
+ * the service and go back to "lemonade" every time the app was opened), and
+ * shared only when [on].
+ */
+data class ShareEntry(val service: String, val port: Int, val on: Boolean = true)
 
 private const val CHANNEL_ID = "share"
 private const val NOTIFICATION_ID = 1
@@ -52,8 +70,9 @@ private const val PREFS = "share"
 private const val KEY_WANTED = "wanted"
 private const val ACTION_START = "tools.isekai.portalclient.SHARE_START"
 private const val ACTION_STOP = "tools.isekai.portalclient.SHARE_STOP"
-private const val EXTRA_SERVICE = "service"
-private const val EXTRA_PORT = "port"
+private const val KEY_ENTRIES = "entries"
+private const val EXTRA_SERVICES = "services"
+private const val EXTRA_PORTS = "ports"
 
 /** Same cadence and backoff as the chat screen's own session, for the same reasons. */
 private const val HEALTH_POLL_MS = 4_000L
@@ -63,9 +82,16 @@ private const val PORT_RELEASE_MS = 200L
 private const val PAIRING_POLL_MS = 5_000L
 private val BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L)
 
+/** Attempts in a row that find a port taken before the dot says stuck instead of connecting. */
+private const val PORT_IN_USE_STUCK_AFTER = 3
+
+/** Sharing was asked for with no server paired (the pairing went while sharing). */
+private class NotPaired(message: String) : Exception(message)
+
 /**
- * Keeps one service from the paired `portal-server` on a fixed local port for
- * **other apps on this phone**: Lemonade Mobile configured with
+ * Keeps services from the paired `portal-server` on fixed local ports for
+ * **other apps on this phone** -- several at once, each on its own port, over
+ * one connection (`connectServices`): Lemonade Mobile configured with
  * `http://127.0.0.1:13305`, a browser, anything that takes a server address.
  *
  * **Why a foreground service and not the chat screen's session.** That session
@@ -96,26 +122,96 @@ class ShareService : Service() {
     sealed class State {
         object Off : State()
         /** [why] is empty on the first attempt, when nothing has gone wrong yet. */
-        data class Connecting(val service: String, val port: Int, val why: String) : State()
-        data class Sharing(val service: String, val port: Int) : State()
-        data class Stuck(val service: String, val port: Int, val why: String) : State()
+        data class Connecting(val forwards: List<ShareForward>, val why: String) : State()
+        data class Sharing(val forwards: List<ShareForward>) : State()
+        data class Stuck(val forwards: List<ShareForward>, val why: String) : State()
+    }
+
+    /**
+     * Which path the shared services are on, for the dot on the screen.
+     *
+     * **Kept apart from [State]** because the core reports it on its own
+     * schedule: the first route can arrive before `connectServices` returns,
+     * and later ones whenever the traffic moves, without the state changing.
+     */
+    enum class Route {
+        /** A direct path between the phone and the server is carrying the traffic. */
+        DIRECT,
+        /** The relay is carrying it (a direct path may still be on the way). */
+        RELAY,
+        /** The relay leg went and nothing replaced it yet. */
+        NONE,
     }
 
     companion object {
         private val _state = MutableStateFlow<State>(State.Off)
         val state: StateFlow<State> = _state.asStateFlow()
 
-        fun start(context: Context, service: String, port: Int) {
+        private val _route = MutableStateFlow<Route?>(null)
+
+        /**
+         * Which dial a route belongs to. A session being closed in the
+         * background after a network change can still report, and its route
+         * must not paint the dot of the one that replaced it. **Here, with
+         * [_route]**, not on the service instance, so the reports of an
+         * instance that was stopped are refused too; and bumped whenever a
+         * session is let go (see [letGo]), not only on the next dial.
+         */
+        private val dials = java.util.concurrent.atomic.AtomicLong()
+
+        /** From now on, no route of the sessions dialled so far is shown. */
+        private fun letGo() {
+            dials.incrementAndGet()
+        }
+        /** `null` while not sharing, and while the core has not said yet. */
+        val route: StateFlow<Route?> = _route.asStateFlow()
+
+        /** Which [Route] a [PathStatus] is: the same reading as the chat screen's route line. */
+        fun routeOf(status: PathStatus): Route = when {
+            !status.onRelay -> Route.DIRECT
+            status.relay == null -> Route.NONE
+            else -> Route.RELAY
+        }
+
+        /** Shares every one of [forwards] at once; a second start replaces the first. */
+        fun start(context: Context, forwards: List<ShareForward>) {
+            require(forwards.isNotEmpty()) { "nothing to share" }
             acknowledgeStopped(context)
             prefs(context).edit().putBoolean(KEY_WANTED, true).apply()
             // Now rather than in onStartCommand, or the screen would see
             // "wanted but Off" for a moment and report a stop.
-            _state.value = State.Connecting(service, port, why = "")
+            _state.value = State.Connecting(forwards, why = "")
             val intent = Intent(context, ShareService::class.java)
                 .setAction(ACTION_START)
-                .putExtra(EXTRA_SERVICE, service)
-                .putExtra(EXTRA_PORT, port)
+                .putExtra(EXTRA_SERVICES, forwards.map { it.service }.toTypedArray())
+                .putExtra(EXTRA_PORTS, forwards.map { it.port }.toIntArray())
             context.startForegroundService(intent)
+        }
+
+        /** The screen's rows as last saved, or the one default row. */
+        fun savedEntries(context: Context): List<ShareEntry> {
+            val json = prefs(context).getString(KEY_ENTRIES, null)
+            val saved = runCatching {
+                val array = JSONArray(json ?: "[]")
+                (0 until array.length()).map { i ->
+                    val o = array.getJSONObject(i)
+                    ShareEntry(o.getString("service"), o.getInt("port"), o.optBoolean("on", true))
+                }
+            }.getOrElse {
+                Log.w(TAG, "the saved share list could not be read; starting over: $it")
+                emptyList()
+            }
+            // Nothing saved yet: one empty row, not ticked, so a first run does not
+            // offer a service the person never chose.
+            return saved.ifEmpty { listOf(ShareEntry("", DEFAULT_SHARE_PORT, on = false)) }
+        }
+
+        fun saveEntries(context: Context, entries: List<ShareEntry>) {
+            val array = JSONArray()
+            entries.forEach {
+                array.put(JSONObject().put("service", it.service).put("port", it.port).put("on", it.on))
+            }
+            prefs(context).edit().putString(KEY_ENTRIES, array.toString()).apply()
         }
 
         fun stop(context: Context) {
@@ -146,6 +242,7 @@ class ShareService : Service() {
      */
     @Volatile
     private var session: PortalSession? = null
+
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     /** Bumped by a network arriving or a sign-in, to cut a backoff short. */
@@ -159,26 +256,31 @@ class ShareService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val service = intent?.getStringExtra(EXTRA_SERVICE) ?: DEFAULT_SHARE_SERVICE
-        val port = intent?.getIntExtra(EXTRA_PORT, DEFAULT_SHARE_PORT) ?: DEFAULT_SHARE_PORT
+        val services = intent?.getStringArrayExtra(EXTRA_SERVICES)
+        val ports = intent?.getIntArrayExtra(EXTRA_PORTS)
+        val forwards = if (services != null && ports != null && services.size == ports.size && services.isNotEmpty()) {
+            services.zip(ports.toList()).map { (s, p) -> ShareForward(s, p) }
+        } else {
+            listOf(ShareForward(DEFAULT_SHARE_SERVICE, DEFAULT_SHARE_PORT))
+        }
 
         // Within a few seconds of startForegroundService, or Android kills the app.
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            notification("Connecting to \"$service\"..."),
+            notification("Connecting to ${names(forwards)}..."),
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
         )
         watchNetwork()
         // Before the first connect returns, which can take a while: until now
         // the screen would still read Off, with Start enabled and Stop not.
-        _state.value = State.Connecting(service, port, why = "")
-        // A second Start (another service or port) replaces the running one.
+        _state.value = State.Connecting(forwards, why = "")
+        // A second Start (other services or ports) replaces the running one.
         val previous = loop
         loop = scope.launch {
             previous?.let { it.cancel(); it.join() }
             closeSession()
-            shareLoop(service, port)
+            shareLoop(forwards)
         }
         // Not sticky: restarting after Android killed the process would need
         // the pairing and a fresh token with nobody there to fix either.
@@ -199,28 +301,34 @@ class ShareService : Service() {
         @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
         GlobalScope.launch(Dispatchers.IO + NonCancellable) {
             running?.join()
+            letGo()
             session?.disconnect()
             session = null
         }
+        letGo()
         _state.value = State.Off
+        _route.value = null
         // The ongoing notification goes with the service, and the person is
         // probably in the other app, wondering why it stopped working.
         if (wasStopped(this)) notifyStopped()
         super.onDestroy()
     }
 
-    private suspend fun shareLoop(service: String, port: Int) {
+    private suspend fun shareLoop(forwards: List<ShareForward>) {
         // The screen's own instance: a sign-in there is seen here, and the two
         // never refresh against each other.
         val authStore = AuthStore.shared(applicationContext)
         var attempt = 0
+        // Consecutive attempts that found a port taken.
+        var portInUse = 0
         while (scope.isActive) {
             val waking = wake.value
             val why = try {
-                val s = connectOnce(authStore, service, port)
+                val s = connectOnce(authStore, forwards)
                 attempt = 0
-                publish(State.Sharing(service, port), "Sharing \"$service\" on 127.0.0.1:$port")
-                Log.i(TAG, "sharing \"$service\" on $port")
+                portInUse = 0
+                publish(State.Sharing(forwards), "Sharing " + forwards.joinToString { "${it.service} on :${it.port}" })
+                Log.i(TAG, "sharing $forwards")
                 // Until it ends on its own (a revoked Grant, a dead peer) or a
                 // network change takes it away (the callback below). A wake
                 // ends the wait early, so that redial doesn't sit out a poll.
@@ -242,7 +350,7 @@ class ShareService : Service() {
                 throw e
             } catch (e: AuthError) {
                 // Nothing here fixes this one: wait for a sign-in in the app.
-                publish(State.Stuck(service, port, e.message ?: "sign in again"), "Sign in to ${getString(R.string.app_name)} to share")
+                publish(State.Stuck(forwards, e.message ?: "sign in again"), "Sign in to ${getString(R.string.app_name)} to share")
                 authStore.tokens.first { it != null && authStore.isSignedIn }
                 continue
             } catch (e: PortalException.PairAgain) {
@@ -251,43 +359,65 @@ class ShareService : Service() {
                 // starts its record over. Redialing with backoff would spin
                 // forever, so wait for a pairing -- the app rewrites
                 // `paired_endpoint` -- and only then try again.
-                publish(State.Stuck(service, port, e.message ?: "pair again"), "Pair with the server again in ${getString(R.string.app_name)} to share")
+                publish(State.Stuck(forwards, e.message ?: "pair again"), "Pair with the server again in ${getString(R.string.app_name)} to share")
                 val paired = File(filesDir, "paired_endpoint")
                 val seen = paired.lastModified()
                 while (scope.isActive && paired.lastModified() == seen) delay(PAIRING_POLL_MS)
                 attempt = 0
                 continue
+            } catch (e: NotPaired) {
+                // The screen does not start unpaired, so the pairing went
+                // while sharing. Waiting does not help: say so, and wait for
+                // a new one the same way as above.
+                publish(State.Stuck(forwards, e.message ?: "not paired"), "Pair with a server in ${getString(R.string.app_name)} to share")
+                val paired = File(filesDir, "paired_endpoint")
+                val seen = paired.lastModified()
+                while (scope.isActive && paired.lastModified() == seen) delay(PAIRING_POLL_MS)
+                attempt = 0
+                portInUse = 0
+                continue
             } catch (e: PortalException.PortInUse) {
-                "port $port is already in use"
+                portInUse++
+                // The message names the port, which matters with several.
+                e.message ?: "a port is already in use"
             } catch (e: Exception) {
                 e.message ?: e.toString()
             }
+            if (why == "the session ended" || why == "the network changed") portInUse = 0
             attempt++
             val wait = BACKOFF_MS[minOf(attempt - 1, BACKOFF_MS.lastIndex)]
             // A wake already in (a network change, a sign-in) means no wait at all.
             val now = wake.value != waking
-            Log.w(TAG, "share \"$service\" on $port: $why; " + if (now) "retrying now" else "retrying in ${wait}ms")
-            publish(State.Connecting(service, port, why), "Reconnecting (\"$why\")")
+            Log.w(TAG, "share $forwards: $why; " + if (now) "retrying now" else "retrying in ${wait}ms")
+            // Another app holding a port for good looks like this: still
+            // retried, in case it lets go, but shown as stuck once it has
+            // held through a few attempts, since waiting is unlikely to help.
+            if (portInUse >= PORT_IN_USE_STUCK_AFTER) {
+                publish(State.Stuck(forwards, why), "A port is taken by another app (\"$why\")")
+            } else {
+                publish(State.Connecting(forwards, why), "Reconnecting (\"$why\")")
+            }
             withTimeoutOrNull(wait) { wake.first { it != waking } }
         }
     }
 
-    private suspend fun connectOnce(authStore: AuthStore, service: String, port: Int): PortalSession {
+    private suspend fun connectOnce(authStore: AuthStore, forwards: List<ShareForward>): PortalSession {
         val pairedEndpoint = File(filesDir, "paired_endpoint").takeIf { it.exists() }?.readText()?.trim().orEmpty()
         if (pairedEndpoint.isEmpty()) {
-            throw IllegalStateException("not paired yet: pair in ${getString(R.string.app_name)} first")
+            throw NotPaired("not paired yet: pair in ${getString(R.string.app_name)} first")
         }
         withContext(Dispatchers.IO) { openThisEndpoint(File(filesDir, "endpoint_key.pem")) }
         val token = authStore.accessToken()
         val stored = authStore.tokens.value
         return withContext(Dispatchers.IO) {
-            portalConnect(
+            connectServices(
                 config = PortalConfig(
                     identityUrl = IDENTITY_URL,
                     proxyUrl = PROXY_URL,
                     protocol = PROTOCOL,
                     auth0Token = token,
-                    service = service,
+                    // Not read by connectServices: `forwards` says which.
+                    service = forwards.first().service,
                     expectedEndpoint = pairedEndpoint,
                     register = false,
                     // Same as the chat screen: keep the old registration name
@@ -297,16 +427,30 @@ class ShareService : Service() {
                 ),
                 refreshToken = stored?.refreshToken,
                 accessTokenExpiresAtUnix = ((stored?.expiresAt ?: 0L) / 1000).toULong(),
-                // The foreground notification already polls isClosed().
-                observer = null,
-                listenPort = port.toUShort(),
+                // Only the route is read here. Ends of sessions are still
+                // noticed by polling isClosed(), as before.
+                observer = routeObserver(dials.incrementAndGet()),
+                forwards = forwards.map { ServiceForward(it.service, it.port.toUShort()) },
             ).also { session = it }
         }
+    }
+
+    /** Hands the core's routes for dial [dial] to [route], while that dial is the latest. */
+    private fun routeObserver(dial: Long) = object : SessionObserver {
+        override fun onState(state: SessionState, detail: String) {}
+
+        // Called on the core's threads; a StateFlow is safe to set from any.
+        override fun onPath(status: PathStatus) {
+            if (dials.get() == dial) _route.value = routeOf(status)
+        }
+
+        override fun onRtt(rttMs: Double) {}
     }
 
     private suspend fun closeSession() {
         val s = session ?: return
         session = null
+        letGo()
         withContext(Dispatchers.IO + NonCancellable) { s.disconnect() }
     }
 
@@ -336,6 +480,7 @@ class ShareService : Service() {
                     // Before the wake: the loop tells this case from a session
                     // that ended on its own by `session` no longer being its.
                     session = null
+                    if (old != null) letGo()
                     wake.value++
                     if (old == null) return@launch
                     Log.i(TAG, "default network changed: closing the session and redialling")
@@ -353,8 +498,12 @@ class ShareService : Service() {
         networkCallback = callback
     }
 
+    private fun names(forwards: List<ShareForward>) = forwards.joinToString { "\"${it.service}\"" }
+
     private fun publish(state: State, text: String) {
         _state.value = state
+        // Not on `Sharing`: its route may already have arrived (see [route]).
+        if (state !is State.Sharing) _route.value = null
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(text))
     }
 
