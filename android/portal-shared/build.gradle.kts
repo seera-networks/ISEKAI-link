@@ -273,9 +273,10 @@ android {
         kotlinCompilerExtensionVersion = "1.5.14"
     }
 
-    // The JVM unit tests (src/test) cover the text parsers, which use no
-    // Android API. Default values instead of "Method ... not mocked" keep a
-    // stray android.* call in a file's static setup from failing the run.
+    // The JVM unit tests (src/test) cover code that uses no Android API: the
+    // text parsers and ChatStore. Default values instead of "Method ... not
+    // mocked" keep a stray android.* call (ChatStore's android.util.Log) from
+    // failing the run.
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
@@ -323,4 +324,7 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     testImplementation("junit:junit:4.13.2")
+    // The real org.json: android.jar's copy is a stub off the device, and
+    // ChatStore reads and writes its files with it.
+    testImplementation("org.json:json:20240303")
 }
