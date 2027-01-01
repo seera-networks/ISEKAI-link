@@ -21,8 +21,7 @@ $ curl https://wiki.corp.example/          # the real name, so https works
   machine stays as it was, name lookups included.
 
 The server is an ordinary [`portal-server`](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/portal.md),
-unchanged. This is a command-line program, for Linux and Windows so far, and is
-built from source: no release has it yet.
+unchanged. This is a command-line program, for Linux and Windows so far.
 
 ## The two programs
 
@@ -44,39 +43,42 @@ tunnel is, however Companion ends.
   gone. The driver is [Wintun](https://www.wintun.net), by the authors of
   WireGuard.
 
-## 1. Build it
+## 1. Get it
 
-As in [Build.md](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/Build.md),
-and then:
+From the [releases](https://github.com/seera-networks/ISEKAI-link/releases), any
+after v0.11.0. Each of these has `isekai-companion`, its helper and `portal-client`:
 
-```sh
-cd rust
-cargo build --release -p companion -p companion-helper -p portal-client
-```
+| | |
+| --- | --- |
+| Linux, x86-64 | `isekai-companion-ubuntu-24.04.zip`, for Ubuntu 24.04 and anything with as new a glibc |
+| Linux, arm64 | `isekai-companion-ubuntu-22.04-arm.zip`, for Ubuntu 22.04 and anything with as new a glibc |
+| Windows, x86-64 | `isekai-companion-windows.msi` |
 
-On Windows the programs need some libraries beside them. In PowerShell, this puts
-all of it in `rust\target\dist\companion`, and lets it be found from this window:
+Or [build it](#build-it-yourself).
 
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-..\scripts\bundle-apps.ps1 target\release target\dist companion isekai-companion portal-client companion-helper
-..\scripts\fetch-wintun.ps1 target\dist\companion
-$env:Path += ";$PWD\target\dist\companion"
-```
-
-## 2. Install the helper, as the administrator
+## 2. Install it, as the administrator
 
 ### Linux
 
+With the archive unpacked, in the directory it is in:
+
 ```sh
-sudo install -D -m 0755 target/release/companion-helper \
-    /usr/local/libexec/isekai-companion-helper
-sudo install -m 0644 ../packaging/systemd/isekai-companion-helper* \
-    /etc/systemd/system/
-target/release/companion-helper --example-config |
-    sudo tee /etc/isekai-companion.toml
-sudoedit /etc/isekai-companion.toml
+sudo rm -rf /usr/local/isekai-companion       # an earlier version
+sudo cp -r isekai-companion-ubuntu-24.04 /usr/local/isekai-companion
+cd /usr/local/isekai-companion
+sudo ln -sf ../isekai-companion/isekai-companion ../isekai-companion/portal-client \
+    /usr/local/bin/
+sudo install -D -m 0755 bin/companion-helper /usr/local/libexec/isekai-companion-helper
+sudo install -m 0644 systemd/isekai-companion-helper* /etc/systemd/system/
 sudo systemctl daemon-reload
+```
+
+For a later version, do the same again, and start Companion again. The first time,
+this as well:
+
+```sh
+bin/companion-helper --example-config | sudo tee /etc/isekai-companion.toml
+sudoedit /etc/isekai-companion.toml
 sudo systemctl enable --now isekai-companion-helper.socket
 ```
 
@@ -88,25 +90,35 @@ users = ["alice"]
 names = ["wiki.corp.example"]
 ```
 
-### Windows
+To remove it all, with `isekai-companion` stopped:
 
-Make an installer, in `rust`. This needs a [.NET SDK](https://dotnet.microsoft.com/download),
-8 or later:
-
-```powershell
-..\scripts\build-msi.ps1 target\dist\companion target\dist\isekai-companion.msi
+```sh
+sudo systemctl disable --now isekai-companion-helper.socket
+sudo rm -r /usr/local/isekai-companion /usr/local/libexec/isekai-companion-helper \
+    /usr/local/bin/isekai-companion /usr/local/bin/portal-client \
+    /etc/systemd/system/isekai-companion-helper* /etc/isekai-companion.toml
+sudo systemctl daemon-reload
 ```
 
-Open it, and it asks who may have a tunnel, which is you unless you change it,
-and for which real host names. It runs on this machine and on others, from
-Windows 10 version 1809 and Windows Server 2019 on. It is not signed, and Windows
-says so.
+### Windows
+
+Open the installer, and it asks who may have a tunnel, which is you unless you
+change it, and for which real host names. It runs on Windows 10 version 1809 and
+Windows Server 2019, and on later ones.
+
+**It is not signed, and Windows says so**: that it protected your PC, or that the
+publisher is unknown. The release has the installer's SHA-256 beside it, to compare
+with what this prints:
+
+```powershell
+(Get-FileHash isekai-companion-windows.msi).Hash
+```
 
 To install it without being asked anything, as an administrator. **Nobody may
 have a tunnel unless `USERS` says who**:
 
 ```powershell
-msiexec /i isekai-companion.msi /qn USERS="alice,CORP\bob" HOSTNAMES="wiki.corp.example"
+msiexec /i isekai-companion-windows.msi /qn USERS="alice,CORP\bob" HOSTNAMES="wiki.corp.example"
 ```
 
 All of it is in `C:\Program Files\ISEKAI Companion`: the helper, a service that is
@@ -122,14 +134,6 @@ A later version is installed over this one, and leaves `helper.toml` as it is.
 Uninstall it in Windows' Settings: that removes all of it, `helper.toml` too, and
 the driver unless another program uses that. What Companion keeps for each user
 stays. Windows itself remembers the name of the network.
-
-Without a .NET SDK, a script installs the helper alone, in PowerShell as an
-administrator. `uninstall.ps1`, beside it, removes it again:
-
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-..\packaging\windows\install.ps1 -From target\dist\companion -User alice -HostName wiki.corp.example
-```
 
 ### Both
 
@@ -207,15 +211,12 @@ where a name cannot be used. They are kept in
 machine starts to use the same /24, the hosts move to another and this is said
 at start.
 
-To have it running whenever you are signed in, once it has run by hand, on Linux.
-From the root of the repository:
+To have it running whenever you are signed in, once it has run by hand, on Linux:
 
 ```sh
-install -D rust/target/release/isekai-companion ~/.local/bin/isekai-companion
-install -D -m 0644 packaging/systemd/isekai-companion.service \
+install -D -m 0644 /usr/local/isekai-companion/systemd/isekai-companion.service \
     ~/.config/systemd/user/isekai-companion.service
-# A binary built from source needs LD_LIBRARY_PATH: the file says how to find it.
-systemctl --user edit --full isekai-companion
+systemctl --user daemon-reload
 systemctl --user enable --now isekai-companion
 journalctl --user -u isekai-companion -f
 ```
@@ -250,3 +251,40 @@ journalctl --user -u isekai-companion -f
 | a browser does not find a host and `ping` does | the browser asks a name server of its own ("secure DNS"). Turn that off, or make an exception for the name |
 | `connection refused` | the log says why: the server cannot be reached, or does not offer the service, or the service is down |
 | a server was not reachable, and now is | after a failure it is tried again within 15 seconds, or a minute if it looked as though you had to do something |
+
+## Build it yourself
+
+As in [Build.md](https://github.com/seera-networks/ISEKAI-link/blob/main/docs/Build.md),
+and then:
+
+```sh
+cd rust
+cargo build --release -p companion -p companion-helper -p portal-client
+```
+
+On Linux, this makes what the archive has, in `target/dist/isekai-companion`. From
+there on it is [as above](#2-install-it-as-the-administrator):
+
+```sh
+../scripts/bundle-apps.sh target/release target/dist isekai-companion \
+    isekai-companion portal-client companion-helper
+```
+
+On Windows, in PowerShell, this makes the installer. It needs a
+[.NET SDK](https://dotnet.microsoft.com/download), 8 or later:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+..\scripts\bundle-apps.ps1 target\release target\dist companion isekai-companion portal-client companion-helper
+..\scripts\fetch-wintun.ps1 target\dist\companion
+..\scripts\build-msi.ps1 target\dist\companion target\dist\isekai-companion-windows.msi
+```
+
+Without a .NET SDK, leave the last of these out. A script then installs the helper
+alone, as an administrator, and `uninstall.ps1`, beside it, removes it again. The
+other programs are run from `target\dist\companion`:
+
+```powershell
+..\packaging\windows\install.ps1 -From target\dist\companion -User alice -HostName wiki.corp.example
+$env:Path += ";$PWD\target\dist\companion"
+```
