@@ -23,7 +23,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -501,7 +503,17 @@ class ShareService : Service() {
 
     private fun names(forwards: List<ShareForward>) = forwards.joinToString { "\"${it.service}\"" }
 
-    private fun publish(state: State, text: String) {
+    /**
+     * Shows [state] on the screen, and [text] in the notification.
+     *
+     * **Not for a loop that was cancelled**: both belong to whoever shares now,
+     * which after Stop and Start is another instance. Cancelling does not stop
+     * a connect in flight, and when that fails (the port is the new session's
+     * by then) it is with its own exception, so the loop gets as far as this
+     * to say it is reconnecting (#605).
+     */
+    private suspend fun publish(state: State, text: String) {
+        currentCoroutineContext().ensureActive()
         _state.value = state
         // Not on `Sharing`: its route may already have arrived (see [route]).
         if (state !is State.Sharing) _route.value = null
