@@ -1,3 +1,7 @@
+<!-- This description becomes the commit message on main when the PR is squash-merged.
+     Before the merge, bring it up to date, and delete these comments, any section
+     left empty, and "Links:" if there are none. -->
+
 ## Summary
 <!-- 2–3 lines: what changes and why. A reviewer should be able to stop here. -->
 
