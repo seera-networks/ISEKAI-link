@@ -146,9 +146,26 @@ val generateJniLibs by tasks.registering(Exec::class) {
     }
 }
 
+/**
+ * One debug key for every CI build (ISK-296), from the environment, never from
+ * the repository. The Android workflow writes it from a secret just before
+ * building, so a new test build installs over the last one (`adb install -r`)
+ * and keeps the app's Endpoint key, pairing and sign-in. Unset (a fork, a
+ * local build) means Android's own per-machine debug key, as before. It signs
+ * debug builds only; the release key is a different one.
+ */
+val debugSigningKeystore: String? = System.getenv("ISEKAI_DEBUG_KEYSTORE")?.ifBlank { null }
+
 android {
     namespace = "tools.isekai.cameraclient"
     compileSdk = 34
+    // The same NDK the portal apps pin (`:portal-shared`). r29 links for 16 KB
+    // pages by default; the older NDK the CI runner ships left libmsquic.so
+    // 4 KB aligned, which Android 15+ warns about and Google Play refuses for
+    // apps targeting Android 15. CI installs this exact version and points
+    // ANDROID_NDK_HOME/ROOT at it, so cargo-ndk and seera-msquic's CMake
+    // build use it too.
+    ndkVersion = "29.0.14206865"
 
     defaultConfig {
         applicationId = "tools.isekai.cameraclient"
@@ -168,6 +185,19 @@ android {
         // and the first native call fails -- an x86_64 emulator given an
         // arm64-only APK, or a phone given an x86_64-only one.
         ndk { abiFilters += cameraAbis }
+    }
+
+    signingConfigs {
+        if (debugSigningKeystore != null) {
+            getByName("debug") {
+                storeFile = file(debugSigningKeystore)
+                // The standard debug-keystore values: the key is the secret,
+                // these are not.
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
     }
 
     compileOptions {
@@ -246,8 +276,9 @@ dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     // QR pairing: CameraX for the preview/analysis pipeline, ML Kit for the
-    // actual barcode decode.
-    val cameraxVersion = "1.3.4"
+    // actual barcode decode. 1.4 and later ship libimage_processing_util_jni.so
+    // aligned for 16 KB pages; 1.3.4's was 4 KB aligned.
+    val cameraxVersion = "1.4.2"
     implementation("androidx.camera:camera-core:$cameraxVersion")
     implementation("androidx.camera:camera-camera2:$cameraxVersion")
     implementation("androidx.camera:camera-lifecycle:$cameraxVersion")

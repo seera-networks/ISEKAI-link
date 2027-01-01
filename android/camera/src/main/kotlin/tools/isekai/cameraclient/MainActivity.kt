@@ -283,7 +283,7 @@ private fun ViewerScreen(model: ViewerModel = viewModel()) {
             Text("Signed in with Auth0.", style = MaterialTheme.typography.bodySmall)
             Button(onClick = { model.signOut() }) { Text("Sign out") }
         } else {
-            Button(onClick = { model.signIn() }, enabled = !authWorking) {
+            Button(onClick = { model.signIn(context) }, enabled = !authWorking) {
                 Text(if (authWorking) "Signing in…" else "Sign in with Auth0")
             }
             LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {

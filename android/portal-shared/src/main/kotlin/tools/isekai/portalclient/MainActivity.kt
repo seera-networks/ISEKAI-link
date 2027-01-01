@@ -1302,7 +1302,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         authError = null
         scope.launch {
             try {
-                authStore.signIn()
+                authStore.signIn(context)
             } catch (e: Exception) {
                 authError = e.message
             }
@@ -1356,7 +1356,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                             authError = null
                             scope.launch {
                                 try {
-                                    authStore.signIn()
+                                    authStore.signIn(context)
                                 } catch (e: Exception) {
                                     authError = e.message
                                 }
