@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="228" viewBox="0 0 940 228" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">手元の PC を Endpoint にする準備：人がするのは最初の 2 つだけ</title>
+  <desc id="svg-desc">要素: 1. MSI を開く、2. サインイン、3. 登録とリスナ、4. 自己登録、5. 別名と --map</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-setup.ts","sourceSha256":"6a2809fdc0dff03b5450c7582988c123ef98ba2fa82bcfab2a7ebea401d800c8"}</metadata>
+  <defs>
+    <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="228" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">手元の PC を Endpoint にする準備：人がするのは最初の 2 つだけ</text>
+
+  
+
+  <text x="190" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">人（手元の PC）</text>
+
+  
+
+  <text x="466" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">MSI が自動で</text>
+
+  
+
+  <text x="742" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">サーバ機の Claude</text>
+
+  <rect x="20" y="88" width="156" height="120" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="40" y="119" font-size="15" font-weight="700" fill="#22201b">1. MSI を開く</text>
+  <text x="40" y="147" font-size="14" font-weight="400" fill="#22201b">Companion と</text>
+  <text x="40" y="166.6" font-size="14" font-weight="400" fill="#22201b">portal-server が</text>
+  <text x="40" y="186.2" font-size="14" font-weight="400" fill="#22201b">入る</text>
+
+  <rect x="204" y="88" width="156" height="120" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="224" y="119" font-size="15" font-weight="700" fill="#22201b">2. サインイン</text>
+  <text x="224" y="147" font-size="14" font-weight="400" fill="#22201b">1 回だけ</text>
+  <text x="224" y="166.6" font-size="14" font-weight="400" fill="#22201b">（本人確認）</text>
+
+  <rect x="388" y="88" width="156" height="120" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="408" y="119" font-size="15" font-weight="700" fill="#22201b">3. 登録とリスナ</text>
+  <text x="408" y="147" font-size="14" font-weight="400" fill="#22201b">自己登録の窓を</text>
+  <text x="408" y="166.6" font-size="14" font-weight="400" fill="#22201b">10 分だけ開ける</text>
+
+  <rect x="572" y="88" width="156" height="120" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="592" y="119" font-size="15" font-weight="700" fill="#22201b">4. 自己登録</text>
+  <text x="592" y="147" font-size="14" font-weight="400" fill="#22201b">コードは打たない</text>
+
+  <rect x="756" y="88" width="156" height="120" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="776" y="119" font-size="15" font-weight="700" fill="#22201b">5. 別名と --map</text>
+  <text x="776" y="147" font-size="14" font-weight="400" fill="#22201b">名乗りから</text>
+  <text x="776" y="166.6" font-size="14" font-weight="400" fill="#22201b">別名 pc を作る</text>
+
+  <path d="M176,148 L204,148" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M360,148 L388,148" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M544,148 L572,148" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M728,148 L756,148" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+</svg>

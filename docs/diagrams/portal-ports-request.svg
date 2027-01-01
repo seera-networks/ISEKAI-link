@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="307" viewBox="0 0 940 307" role="img" aria-labelledby="svg-title">
-  <title id="svg-title">サーバ機から開ける依頼が来たとき、手元の PC の Companion が決める順序</title>
-  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-request.ts","sourceSha256":"e9a557c6e124c51da8c626df800837bb92ad0126b60b76d4ba8abed3ac015c62"}</metadata>
+  <title id="svg-title">相手から開ける依頼が来たとき、出す側の portal-server が決める順序</title>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-request.ts","sourceSha256":"7bf082d52a0187f25e427ecb1d27efe3c09a70aeb917737c6d155c1cb025063e"}</metadata>
   <style>
     text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
     .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }

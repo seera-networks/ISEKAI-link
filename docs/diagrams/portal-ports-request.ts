@@ -4,7 +4,7 @@
 import {diagram, decisionLadder} from 'svg-diagram';
 
 export default () =>
-  diagram({theme: 'teal', title: 'サーバ機から開ける依頼が来たとき、手元の PC の Companion が決める順序'}).add(
+  diagram({theme: 'teal', title: '相手から開ける依頼が来たとき、出す側の portal-server が決める順序'}).add(
     decisionLadder(
       [
         {q: '依頼元が peers に無い、または exclude にある？', yes: '拒否', tone: 'solid-danger'},
