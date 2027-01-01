@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="440" viewBox="0 0 940 440" role="img" aria-labelledby="svg-title svg-desc">
   <title id="svg-title">逆向き：サーバ機の Claude が、手元の PC の端末と回線を使う</title>
-  <desc id="svg-desc">要素: Claude、portal-client --on-demand、portal-server、adb サーバ :5037、HTTP プロキシ :8080</desc>
-  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-reverse.ts","sourceSha256":"246ac7dda21c02d76f535abb1a19b39c8cf37dcc3ac062b4a7ba826c478fce95"}</metadata>
+  <desc id="svg-desc">要素: Claude、portal-client、ISEKAI Companion（出す側）、adb サーバ :5037、HTTP プロキシ :8080</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-reverse.ts","sourceSha256":"75ddcabe56dcef999b2ce77e6cb948b204c148a7296d90dc65837ea38d772b3f"}</metadata>
   <defs>
     <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
@@ -29,15 +29,16 @@
   <text x="40" y="178.6" font-size="14" font-weight="400" fill="#22201b">curl（HTTPS_PROXY を指定）</text>
 
   <rect x="20" y="228" width="252" height="192" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
-  <text x="40" y="259" font-size="15" font-weight="700" fill="#ffffff">portal-client --on-demand</text>
-  <text x="40" y="287" font-size="14" font-weight="400" fill="#ffffff">127.0.0.1:15037 → adb</text>
-  <text x="40" y="306.6" font-size="14" font-weight="400" fill="#ffffff">127.0.0.1:18080 → proxy</text>
+  <text x="40" y="259" font-size="15" font-weight="700" fill="#ffffff">portal-client</text>
+  <text x="40" y="287" font-size="14" font-weight="400" fill="#ffffff">--request-open local:8080</text>
+  <text x="40" y="306.6" font-size="14" font-weight="400" fill="#ffffff">--map 15037:local:5037</text>
+  <text x="40" y="326.2" font-size="14" font-weight="400" fill="#ffffff">--map 18080:local:8080</text>
 
   <rect x="384" y="228" width="252" height="192" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
-  <text x="404" y="259" font-size="15" font-weight="700" fill="#ffffff">portal-server</text>
-  <text x="404" y="287" font-size="14" font-weight="400" fill="#ffffff">adb は常に出す</text>
-  <text x="404" y="306.6" font-size="14" font-weight="400" fill="#ffffff">proxy は手元で --expose</text>
-  <text x="404" y="326.2" font-size="14" font-weight="400" fill="#ffffff">したときだけ</text>
+  <text x="404" y="259" font-size="15" font-weight="700" fill="#ffffff">ISEKAI Companion（出す側）</text>
+  <text x="404" y="287" font-size="14" font-weight="400" fill="#ffffff">5037：依頼があればすぐ開ける</text>
+  <text x="404" y="306.6" font-size="14" font-weight="400" fill="#ffffff">8080：通知して、人が</text>
+  <text x="404" y="326.2" font-size="14" font-weight="400" fill="#ffffff">許可したら開ける</text>
 
   <rect x="660" y="228" width="252" height="84" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
   <text x="680" y="259" font-size="15" font-weight="700" fill="#22201b">adb サーバ :5037</text>
@@ -50,7 +51,7 @@
   <path d="M146,204 L146,228" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
 
   <path d="M272,324 L384,324" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
-  <text x="328" y="318" text-anchor="middle" font-size="14" fill="#22201b">adb / proxy</text>
+  <text x="328" y="318" text-anchor="middle" font-size="14" fill="#22201b">依頼と中継</text>
 
   <path d="M636,324 L648,324 L648,270 L660,270" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
 
