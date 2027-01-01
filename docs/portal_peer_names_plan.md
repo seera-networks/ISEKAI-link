@@ -46,7 +46,8 @@ Error: paired with 2 portal servers; name one with --peer:
 
 | 場面 | いま | この計画の後 |
 | --- | --- | --- |
-| 接続先を指定する | `--peer ep:7f3c9e21d4a85b6f0c1e2d3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c` | `--peer epyc` |
+| 接続先を指定する | `--peer ep:7f3c9e21d4a85b6f0c1e2d3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c` | `--peer epyc`。別名が無くても `--peer ep:7f3c` で足りる |
+| ペアリングする | 貼る行にあるのは ID だけ。名前は後から自分で付ける | 貼る行に `--alias epyc` が入っていて、貼るだけで名前も付く |
 | 2 台とペアリングしていて止まったとき | 64 文字の ID が 2 つ並ぶだけ | `--peer epyc  ep:7f3c9e21…  announces: epyc` のように、名前とサーバが名乗るホスト名が並ぶ |
 | どのサーバとペアリングしているか調べる | 方法が無い | `portal-client --peers` で一覧が出る |
 | Companion の設定 | `server = "ep:7f3c9e21…"`（64 文字） | `server = "epyc"` |
@@ -76,22 +77,26 @@ Error: paired with 2 portal servers; name one with --peer:
 | どこにあるか | クライアント端末のファイル（`portal-aliases.json`） | サーバのリスナの `metadata.label` |
 | いつ見えるか | いつでも（オフラインでも） | サーバが動いていて、Grant がある間だけ |
 | 信頼できるか | できる（自分で書いた） | できない（自己申告。誰でも `epyc` と名乗れる） |
-| 使い道 | **接続先の指定**（`--peer epyc`、`server = "epyc"`） | **表示**（一覧とエラーで ID の横に出す）と、ペアリング時の別名の初期値 |
+| 使い道 | **接続先の指定**（`--peer epyc`、`server = "epyc"`） | **表示**（一覧とエラーで ID の横に出す）だけ |
 
 ssh でいえば、別名は `~/.ssh/config` の `Host`、名乗りはサーバのホスト名にあたる。
 接続先を名乗りで決めないのは、名乗りが Proxy を経由して届く自己申告であり、
 Pinning（Proxy の言い分を鵜呑みにしない仕組み、`docs/pqc_key_continuity_plan.md`）と
 同じ理由で、接続先の決定に使ってはならないからである。
 
-![別名は接続先を決め、名乗りは表示するだけ。名乗りはペアリング時に一度だけ別名の初期値になる](diagrams/portal-names-two-kinds.svg)
+別名の初期値は、名乗りからではなく、**ペアリングのときにサーバが印字する行**から取る（§4.3）。
+その行は Endpoint ID と同じく、サーバの画面から利用者の手で運ばれ、Proxy を通らない。
+
+![別名は接続先を決め、名乗りは表示するだけ。別名の初期値はペアリングの行の --alias で届き、Proxy を通らない](diagrams/portal-names-two-kinds.svg)
 
 | 項目 | 決定 |
 | --- | --- |
 | 別名の保存先 | ユーザーごとの設定ディレクトリの `portal-aliases.json`。`portal-peers.json` には入れない（§3.2） |
 | 別名の書式 | `[a-z0-9][a-z0-9-]{0,62}`。大文字は小文字にして保存する。`ep:` で始まるものは書式上ありえない |
 | 別名の一意性 | 1 つの別名は 1 つの Endpoint ID だけを指す。1 つの Endpoint ID に付く別名は 1 つ |
-| `--peer` の解釈 | `ep:` で始まれば ID、それ以外は別名として引く。**名乗りでは引かない** |
-| 名乗りの既定値 | OS のホスト名。`--announce-name ""` で名乗らない（§7 Q1） |
+| `--peer` の解釈 | `ep:` で始まれば ID。64 文字に足りなければ、**手元のペアリング記録**の中で一意な前方一致を探す（§3.3）。それ以外は別名として引く。**名乗りでは引かない** |
+| ペアリングの行 | `portal-server --pair` が印字する貼り付け用の行に `--alias <名前>` を足す（§4.3） |
+| 名乗りの既定値 | `--device-name`（登録時に付けた名前）があればそれ、無ければ OS のホスト名。`--announce-name ""` で名乗らない（§7 Q1）。ペアリングの行の名前も同じ規則で決める |
 | 名乗りの表示 | 制御文字と双方向制御文字を除き、64 文字で切る。必ず「名乗り」と分かる形で出す |
 | プロトコル | **変更なし**。`metadata` はすでに仕様にある（spec §8.2.1、§8.10） |
 | 公開 crate | `isekai-p2p-core` に `create_peer_listener_with_metadata` を足す。既存の関数は残す（§7 Q3） |
@@ -131,7 +136,20 @@ Pinning（Proxy の言い分を鵜呑みにしない仕組み、`docs/pqc_key_co
   サーバが動いていなくても成り立つ（`docs/portal.md` §3）ので、名乗りは
   `GET /v1/peer/listeners` で、サーバが動いているときにしか得られない。
 - **Companion** は `companion.toml` の `server = "ep:…"` をそのまま使う
-  （`companion-core/src/hosts.rs`）。
+  （`companion-core/src/hosts.rs`）。`ep:` で始まらない値をエラーにするテストがある
+  （同 491 行目）。
+- **サーバを名指ししないと止まる経路は 2 つある。** ピン留め（`sticky`）した相手が 2 台以上なら、
+  `isekai-p2p/src/peer.rs` の `name_the_peer` が先に `PinRefused::NameThePeer`
+  （`this device has pinned more than one (…)`）を返す。これは手元の記録だけで決まり、
+  Proxy に問い合わせる前である。そうでなければ、Proxy の一覧を見た後で
+  `portal-core/src/session.rs` の `NameTheServer` になる。
+- **`portal-server --pair` は、貼り付け用の行を印字する**
+  （`The peer runs: portal-client --pair <code> --peer <ID>`、`portal-server/src/main.rs`）。
+  ID を URI ではなく `--peer` で渡すのは、cmd.exe で `&` が切れるのを避けるためである。
+  `--pair` と一緒に使う `--peer` は、全長の ID でなければ拒否される
+  （`portal-client/src/main.rs` の `pairing_input`）。
+- **サーバは、運用者が付けた名前をすでに持ちうる。** `--device-name` は登録時に Identity に
+  記録される（`portal-server/src/main.rs`）。既定値は無い。
 
 ---
 
@@ -142,6 +160,9 @@ Pinning（Proxy の言い分を鵜呑みにしない仕組み、`docs/pqc_key_co
 ```sh
 # ペアリングと同時に付ける
 portal-client --register --pair K7QM-3XPD --peer ep:7f3c…a2b3c --alias epyc
+
+# ID の先頭だけで指定する（手元のペアリング記録の中で一意なら）
+portal-client --map 10022:ssh --peer ep:7f3c
 
 # ペアリング済みのサーバに後から付ける・付け替える・外す
 portal-client --alias epyc --peer ep:7f3c…a2b3c
@@ -184,14 +205,23 @@ ports  = { "tcp/22" = "ssh" }
 
 ### 3.3 解決の規則
 
-![--peer の値が ep: で始まればその ID、そうでなければ別名ファイルを引き、無ければエラー。名乗りでは引かない](diagrams/portal-names-resolve.svg)
+![--peer の値が 64 文字の ID ならその ID、ID の先頭なら手元のペアリング記録から一意に選び、それ以外は別名ファイルを引き、無ければエラー。名乗りでは引かない](diagrams/portal-names-resolve.svg)
 
-1. `--peer` の値が `ep:` で始まれば、そのまま Endpoint ID として使う（いまと同じ）。
-2. それ以外は `portal-aliases.json` を引く。無ければエラー。エラーには登録済みの
+1. `--peer` の値が `ep:` と 64 文字の 16 進数なら、そのまま Endpoint ID として使う（いまと同じ）。
+2. `ep:` と、それより短い 16 進数（4 文字以上）なら、**手元の `portal-peers.json` でペアリング済み
+   （`paired`）の ID** の中から、前方一致するものを探す。1 つだけならそれを使い、使った全長の ID を
+   表示する。0 個か 2 個以上ならエラーにし、候補を並べる。
+   - **Proxy の一覧とは照合しない。** 一覧は Proxy の言い分で、前方一致で選ぶと、同じ先頭を持つ
+     鍵を作った相手に誘導されうる（`isekai-p2p-core/src/proxy.rs` の前方一致鍵についての注意と同じ）。
+     手元の記録は自分がペアリングした相手だけである。
+   - `--pair` と一緒に使う `--peer` は、これまでどおり全長に限る（ペアリングを結び付ける ID なので）。
+   - `--allow` で手動で作った Grant の相手は `paired` に無いことがある。そのときは全長で指定する。
+     前方一致のエラーに「全長の ID なら、ペアリングの記録に無くても使える」と添える。
+3. それ以外は `portal-aliases.json` を引く。無ければエラー。エラーには登録済みの
    別名と、その ID の先頭 8 文字を並べる。
-3. **名乗りでは引かない。** 一覧で名乗りが `epyc` のサーバが見えていても、
+4. **名乗りでは引かない。** 一覧で名乗りが `epyc` のサーバが見えていても、
    別名が無ければ `--peer epyc` はエラーにする。
-4. 別名が指す Endpoint ID が、ペアリングの記録（`paired`）に無くてもよい。ただし
+5. 別名が指す Endpoint ID が、ペアリングの記録（`paired`）に無くてもよい。ただし
    `--peers` では「ペアリングの記録なし」と表示する。
 
 ### 3.4 `--peers`：一覧
@@ -200,18 +230,23 @@ ports  = { "tcp/22" = "ssh" }
 $ portal-client --peers
 alias    endpoint            paired       announces
 epyc     ep:7f3c9e21…a2b3c   yes          epyc
-laptop   ep:2b8d4f60…e3d5   yes          DESKTOP-Q1   (offline)
+laptop   ep:2b8d4f60…e3d5   yes          -            (not online)
 -        ep:9a01c3de…77e2f   yes          -
 ```
 
 - 別名と `paired` は手元のファイルから出す。ネットワークが無くても出る。
 - `announces` は `GET /v1/peer/listeners` の `metadata.label`。サインインできない、
   Proxy に届かないときは列全体を `?` にして、理由を 1 行添える。
+- **動いていないサーバの名乗りは出せない。** リースの切れたリスナは一覧に出ない（spec §8.2.4）。
+  名乗りを手元に保存して出すことはしない（保存した名乗りは古くなり、しかも
+  自己申告なので、手元の記録に混ぜたくない）。名前で見分けたいサーバには別名を付ける。
 - ID は「先頭 8 文字…末尾 5 文字」で出す。`--peers --full` で全部出す。
 
 ### 3.5 エラーメッセージ
 
-`NameTheServer`（`portal-core/src/session.rs`）を次の形にする。
+2 つの経路（§2）の両方を直す。
+
+**`NameTheServer`（`portal-core/src/session.rs`、Proxy の一覧を見た後）** を次の形にする。
 
 ```
 Error: paired with 2 portal servers; name one with --peer:
@@ -222,6 +257,11 @@ Give the second a name with: portal-client --alias <name> --peer ep:2b8d…
 
 別名の無いサーバは、ID を省略せずに出す（そのまま貼れるように）。
 
+**`PinRefused::NameThePeer`（`isekai-p2p/src/peer.rs`、手元の記録だけで決まる）** にも、同じく
+別名と ID を並べる。ここは Proxy に問い合わせる前なので、名乗りの列は出さない。
+`isekai-p2p` は `portal-aliases.json` を知らないので、別名の表はエラーを表示する側
+（`portal-core`）で引いて添える。
+
 ---
 
 ## 4. 名乗り（サーバ側）
@@ -229,7 +269,7 @@ Give the second a name with: portal-client --alias <name> --peer ep:2b8d…
 ### 4.1 使い方
 
 ```sh
-portal-server --config portal-server.toml                       # 既定値で名乗る（§7 Q1）
+portal-server --config portal-server.toml                       # 既定値で名乗る（--device-name か OS のホスト名。§7 Q1）
 portal-server --config portal-server.toml --announce-name epyc  # 名前を指定
 portal-server --config portal-server.toml --announce-name ""    # 名乗らない
 ```
@@ -248,19 +288,34 @@ Endpoint の鍵を持つ誰か、と読むべきである）。
   文字列でなければ無視する。端末に出す値はすべてこの処理を通す。
 - 表示では必ず「announces:」の列や接頭辞を付け、別名と見分けられるようにする。
 
-### 4.3 ペアリング時に別名の初期値にする
+### 4.3 ペアリングの行に別名を載せる
 
-`--pair` で `--alias` が無いとき、ペアリングの直後に一度だけ
-`GET /v1/peer/listeners` を呼び、ペアリングした相手の名乗りを見る。次の条件を
-すべて満たすときだけ、その名乗りを別名として登録し、そのことを表示する。
+`portal-server --pair` が印字する貼り付け用の行に、`--alias <名前>` を足す。名前は名乗りと同じ規則
+（`--announce-name`、無ければ `--device-name`、無ければ OS のホスト名）で決め、別名の書式（§0）に
+合わせて小文字にする。合わなければ `--alias` を付けない。
 
-- 名乗りが別名の書式（§0）に合う（小文字にした後で）
-- その別名がまだ使われていない
-- その Endpoint ID にまだ別名が無い
+```
+$ portal-server --config portal-server.toml --pair
+pairing code: K7QM-3XPD
+    endpoint: ep:7f3c9e21d4a85b6f0c1e2d3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c
+...
+The peer runs: portal-client --pair K7QM-3XPD --peer ep:7f3c9e21…f1a2b3c --alias epyc
+```
 
-満たさなければ別名は付けず、`--alias` で付ける方法を表示する。サーバが動いて
-いなければ何もしない。**ペアリング以外の場面では、名乗りから別名を作らない。**
-あとから名乗りを変えたサーバに、手元の名前を書き換えさせないためである。
+![サーバが印字した行を利用者が貼ると、ペアリングと別名の登録が同時に済む。名前は ID と同じ経路で届き、Proxy を通らない](diagrams/portal-names-pairing.svg)
+
+- **名前が ID と同じ経路で届く。** 行は運用者の画面から利用者の手で運ばれる。Proxy を経由する
+  名乗りとは違い、ID と名前の組を Proxy がすり替えることはできない。
+- **貼る前に直せる。** 利用者は `--alias` の値を自分の呼び方に書き換えてから貼れる。
+- **サーバが止まっていても効く。** コードの発行はリスナ無しで動く。
+- **ペアリング後に Proxy に問い合わせない。** 名乗りを別名の初期値にする案（初版の §4.3）では、
+  ペアリングの直後に `GET /v1/peer/listeners` を呼び、相手が動いている必要があった。
+- 別名がすでに使われている、またはその ID にすでに別名があるときは、`portal-client` は
+  ペアリングだけを済ませ、`--alias` で付け直す方法を表示する（ペアリングは失敗させない）。
+- **ペアリング済みの利用者には効かない。** その人には、ID の前方一致（§3.3）と
+  `--peers` の一覧、`--alias` で付ける方法が効く。
+
+**名乗りから別名を作ることはしない。** 名乗りは表示だけに使う。
 
 ---
 
@@ -271,10 +326,10 @@ Endpoint の鍵を持つ誰か、と読むべきである）。
 | `isekai-p2p-core/src/proxy.rs` | `create_peer_listener` で `metadata` を送れるようにする。公開 crate なので、既存の関数は残し、`metadata` を取る関数を足すか、次の minor で引数を足す（§7 Q3） |
 | `isekai-p2p/src/listener.rs`、`config.rs` | リスナを作るときの `metadata` を設定から渡す |
 | `isekai-p2p/src/` に新しいモジュール | `portal-aliases.json` の読み書き（`peer_store.rs` と同じ書き方） |
-| `portal-core/src/session.rs` | `--peer` の解決、`NameTheServer` の表示 |
-| `portal-client` | `--alias`、`--unalias`、`--peers`、`--pair` 後の名乗りの取り込み |
-| `portal-server` | `--announce-name` |
-| `companion-core/src/hosts.rs` | `server` に別名を書けるようにする。読み込み時に解決し、解決できなければ起動を止める |
+| `portal-core/src/session.rs` | `--peer` の解決（前方一致を含む）、`NameTheServer` と `NameThePeer` の表示 |
+| `portal-client` | `--alias`、`--unalias`、`--peers`、`--pair` と一緒の `--alias` |
+| `portal-server` | `--announce-name`、ペアリングの行の `--alias`。OS のホスト名は `gethostname` で取る（`rust/Cargo.lock` に間接依存としてすでにあり、直接の依存に足す） |
+| `companion-core/src/hosts.rs` | `server` に別名を書けるようにする。読み込み時に解決し、解決できなければ起動を止める。`Hosts::parse` は純粋な関数なので、別名の表を引数で渡す。`server = "home"` をエラーと期待する既存のテスト（491 行目）は、別名が無いときのエラーを確かめる形に書き換える |
 | `docs/portal.md`、`docs/companion.md` | 使い方。どの版から使えるかも書く |
 | ISEKAI-link-server | `metadata` を 1 KiB に制限する（§7 Q4）。それ以外は変更なし |
 
@@ -284,19 +339,22 @@ Endpoint の鍵を持つ誰か、と読むべきである）。
 
 | 段階 | 内容 | 確認 |
 | --- | --- | --- |
-| N1 | 別名だけ（§3）。`--alias`、`--unalias`、`--peer <別名>`、`--peers`（名乗りの列なし）、エラーの表示 | 単体：書式、一意性、大文字小文字、`ep:` との判別、壊れたファイル。結合：2 台とペアリングした状態で `--peer epyc` がつながる |
+| N0 | ID の前方一致（§3.3）と、2 つのエラーに候補を並べる（別名はまだ無い） | 単体：一意、0 個、2 個以上、4 文字未満、`--pair` との併用は全長だけ。手元の記録に無い ID では前方一致しない |
+| N1 | 別名（§3）とペアリングの行（§4.3）。`--alias`、`--unalias`、`--peer <別名>`、`--peers`（名乗りの列なし）、エラーの表示 | 単体：書式、一意性、大文字小文字、`ep:` との判別、壊れたファイル。結合：2 台とペアリングした状態で `--peer epyc` がつながる |
 | N2 | Companion の `server = "<別名>"` | 単体：解決できない別名で起動が止まる。別名を付け替えた後の再起動で、ホストのアドレスが変わらない |
-| N3 | 名乗り（§4）。`create_peer_listener` の `metadata`、`--announce-name`、`--peers` とエラーの名乗りの列、ペアリング時の取り込み | 単体：§4.2 の除去と切り詰め（RLO を含む名乗り、1 MB の名乗り、文字列以外）。結合：名乗りが `epyc` でも、別名が無ければ `--peer epyc` がエラーになること |
+| N3 | 名乗り（§4.1、§4.2）。`create_peer_listener` の `metadata`、`--announce-name`、`--peers` と `NameTheServer` の名乗りの列 | 単体：§4.2 の除去と切り詰め（RLO を含む名乗り、1 MB の名乗り、文字列以外）。結合：名乗りが `epyc` でも、別名が無ければ `--peer epyc` がエラーになること |
 | N4 | 文書 | `docs/portal.md` の手順どおりに、Windows と Linux で通す |
 
-N1 だけで今回の不便の大半（64 文字を打つ、書く）は解消する。N3 は「どれがどの
-マシンか」を解消する。
+N0 だけで「64 文字を打つ」が消え、新しいファイルも要らない。N1 で「設定に 64 文字を書く」が
+消え、これからペアリングする人は貼るだけで名前が付く。N3 は、すでにペアリングした人の
+「どれがどのマシンか」を解消する。
 
 ---
 
 ## 7. 決めてほしいこと
 
-**2027-01-01、すべて推奨案で決定した。**
+**2027-01-01、すべて推奨案で決定した。** その後のコードの見直しで、次の 3 つを足した：ID の前方一致（§3.3）、
+ペアリングの行の `--alias`（§4.3。名乗りを別名の初期値にする案を置き換えた）、名乗りの既定値に `--device-name` を先に使う（Q1）。
 
 各項目は同じ形で書く。
 
@@ -306,7 +364,7 @@ N1 だけで今回の不便の大半（64 文字を打つ、書く）は解消�
 
 ### Q1. 名乗りの既定値
 
-- **A（推奨・決定）**：OS のホスト名を名乗る。`--announce-name ""` で名乗らない。
+- **A（推奨・決定）**：`--device-name` があればそれ、無ければ OS のホスト名を名乗る。`--announce-name ""` で名乗らない。
 - **B**：`--announce-name` を指定したときだけ名乗る。
 
 | 観点 | A ホスト名 | B 指定時だけ |
@@ -386,11 +444,11 @@ N1 だけで今回の不便の大半（64 文字を打つ、書く）は解消�
 
 | 観点 | A | B |
 | --- | :---: | :---: |
-| 既存の `--label`、`--device-name`、`--grant-label` と紛れない | ○ | △ `--listener-label` が `--label` 系と紛れる |
+| 既存の名前のフラグと紛れない（サーバに `--device-name`、`--grant-label`、`--ticket-label`、`--provisioning-label`、クライアントに `--label`） | ○ | × `--listener-label` が 4 つ目の `--*-label` になる |
 | 短く、打ちやすい | ○ | △ |
 | 何をするかが名前から分かる | ○ `alias` は ssh などで見慣れている | ○ |
 
-**決め手**：サーバ側で `label` の付くフラグが 3 つになると、どれが何に付く名前か分からなくなる。
+**決め手**：サーバにはすでに `label` の付くフラグが 3 つある。4 つ目を足すと、どれが何に付く名前か分からなくなる。
 `announce`（名乗る）は、名乗りが自己申告であることも名前で伝えられる。
 
 **他の案がよい場面**：既存の `--label` 系をまとめて改名するときは、その命名に合わせる。
