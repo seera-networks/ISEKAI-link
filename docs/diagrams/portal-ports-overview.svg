@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="376" viewBox="0 0 940 376" role="img" aria-labelledby="svg-title svg-desc">
   <title id="svg-title">開けたポートにだけ、手元のブラウザから届く</title>
   <desc id="svg-desc">要素: ブラウザ、ISEKAI Companion、Claude（サーバ機の上）、portal-server、開発サーバ</desc>
-  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-overview.ts","sourceSha256":"ef0697e0822ec7bc86abd637c3021bbf3c48807bba4080cceccb878e0d157a31"}</metadata>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-overview.ts","sourceSha256":"7507e2ca141fce33ff405d328efb22a803edcedc4c7da7c2f9cfac028bd6353d"}</metadata>
   <defs>
     <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>

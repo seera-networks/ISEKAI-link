@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="940" height="384" viewBox="0 0 940 384" role="img" aria-labelledby="svg-title svg-desc">
   <title id="svg-title">開けたポートは、使わなくなれば自然に閉じる</title>
   <desc id="svg-desc">要素: 閉じている、開いている、待ち受けがいない、30 分無通信、12 時間、明示</desc>
-  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-lifecycle.ts","sourceSha256":"305fd6edbd7b06b5e2ca71585fde2ddf605b851267ee08f99929c7328ffbf434"}</metadata>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-lifecycle.ts","sourceSha256":"0b654ebe82206a40ab3c30aa28a7478991dcfb97113a3f60883960567caf16fe"}</metadata>
   <defs>
     <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
