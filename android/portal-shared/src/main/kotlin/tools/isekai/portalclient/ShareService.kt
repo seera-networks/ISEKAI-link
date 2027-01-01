@@ -301,10 +301,11 @@ class ShareService : Service() {
         @OptIn(kotlinx.coroutines.DelicateCoroutinesApi::class)
         GlobalScope.launch(Dispatchers.IO + NonCancellable) {
             running?.join()
-            letGo()
             session?.disconnect()
             session = null
         }
+        // Here and not after the join: by then a new instance may have
+        // dialled, and it is that session's routes this would refuse.
         letGo()
         _state.value = State.Off
         _route.value = null
