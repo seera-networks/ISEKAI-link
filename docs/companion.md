@@ -50,7 +50,7 @@ after v0.11.0. Each of these has `isekai-companion`, its helper and `portal-clie
 
 | | |
 | --- | --- |
-| Linux, x86-64 | `isekai-companion-ubuntu-24.04.zip`, for Ubuntu 24.04 and anything with as new a glibc |
+| Linux, x86-64 | `isekai-companion-ubuntu-22.04.zip`, for Ubuntu 22.04, Debian 12 (a Chromebook's Linux) and anything with as new a glibc |
 | Linux, arm64 | `isekai-companion-ubuntu-22.04-arm.zip`, for Ubuntu 22.04 and anything with as new a glibc |
 | Windows, x86-64 | `isekai-companion-windows.msi` |
 
@@ -64,7 +64,7 @@ With the archive unpacked, in the directory it is in:
 
 ```sh
 sudo rm -rf /usr/local/isekai-companion       # an earlier version
-sudo cp -r isekai-companion-ubuntu-24.04 /usr/local/isekai-companion
+sudo cp -r isekai-companion-ubuntu-22.04 /usr/local/isekai-companion
 cd /usr/local/isekai-companion
 sudo ln -sf ../isekai-companion/isekai-companion ../isekai-companion/portal-client \
     /usr/local/bin/
