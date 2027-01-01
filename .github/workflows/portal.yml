@@ -616,36 +616,65 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
-      # **Ubuntu is pinned here, and the `test` job above is deliberately left
-      # rolling.** What this job produces is downloaded and run on someone
-      # else's machine, so the image is the floor it will run above: built on
-      # `ubuntu-latest`, which became 26.04 on 2026-11-14, these binaries stop
-      # running on the 24.04 LTS where v0.8.5's did. Pinning keeps that floor
-      # where it was, at the cost of renaming the asset after the image.
+      # **The Linux zips are built in an `ubuntu:22.04` container**, on a
+      # current runner. What this job produces is downloaded and run on someone
+      # else's machine, so the system it is built on is the floor it will run
+      # above: glibc 2.35 here. Built on 24.04 the x86-64 zip needed glibc 2.38
+      # and did not start on Debian 12 (2.36), which is what a Chromebook's
+      # Linux runs; built on `ubuntu-latest` (26.04 since 2026-11-14) it stopped
+      # running on 24.04 as well.
       #
-      # **The x86-64 zip is built on 22.04, as the arm64 one is**, for the same
-      # floor: glibc 2.35. Built on 24.04 it needed glibc 2.38, so it did not
-      # start on Debian 12 (2.36), which is what a Chromebook's Linux runs, nor
-      # on Ubuntu 22.04. The asset is `portal-ubuntu-22.04.zip`.
+      # **A container rather than the `ubuntu-22.04` runner image**, which
+      # GitHub retires once 22.04 leaves standard support: the floor is then
+      # whatever image this names, not whatever GitHub still hosts. Moving it
+      # is one line. The asset names keep `ubuntu-22.04` — they name the floor.
+      #
+      # **arm64 has the same floor on purpose** (Jetson-class boards, AMD Kria,
+      # Arm servers): those ship Ubuntu 22.04 — JetPack 6, and AMD's Kria
+      # robotics stack (ROS 2 Humble, Vitis AI) — so one zip runs on 22.04 and
+      # 24.04 alike. The asset is `portal-ubuntu-22.04-arm.zip`.
       #
       # The tests stay on `ubuntu-latest` on purpose: they are the thing that
       # should meet a new image first, and they are not shipped to anybody.
       # `camera-apps.yml` pins for a harder reason as well — OpenCV 4.11.0
       # cannot be compiled against 26.04's FFmpeg 8 at all — and `android.yml`
       # has pinned since before either.
-      #
-      # **`ubuntu-22.04-arm` is Linux arm64** (Jetson-class boards, AMD Kria, Arm
-      # servers), and it is pinned one LTS lower than the x86-64 zip on purpose.
-      # Those boards ship Ubuntu 22.04: JetPack 6, and AMD's Kria robotics stack
-      # (ROS 2 Humble, Vitis AI). Built on 24.04 this zip needed glibc 2.38 and
-      # ran on none of them; built here the floor is glibc 2.35, so the one zip
-      # runs on 22.04 and 24.04 alike. The asset is `portal-ubuntu-22.04-arm.zip`.
       matrix:
-        os: [ubuntu-22.04, ubuntu-22.04-arm, macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - { os: ubuntu-22.04, runner: ubuntu-latest, container: 'ubuntu:22.04' }
+          - { os: ubuntu-22.04-arm, runner: ubuntu-24.04-arm, container: 'ubuntu:22.04' }
+          - { os: macos-15, runner: macos-15 }
+          - { os: windows-latest, runner: windows-latest }
+    runs-on: ${{ matrix.runner }}
+    # Empty on macOS and Windows: there the job runs on the runner itself.
+    container: ${{ matrix.container }}
     # Room for notarization, which can take up to an hour (scripts/sign-macos.sh).
     timeout-minutes: 100
+    # In the container every step's apt-get, prepare-machine.ps1's too, would
+    # otherwise stop at tzdata's question. Nothing reads it elsewhere.
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
+      # **What a bare `ubuntu:22.04` has not got**, and the steps below expect
+      # of a runner: git for the checkout and submodules, sudo and
+      # `apt-add-repository` for `prepare-machine.ps1`, PowerShell to run it,
+      # curl for rustup, and zip and file for bundling. PowerShell comes as
+      # Microsoft's release tarball, which has arm64 as well as x64.
+      - name: Tools a runner would have (Linux container)
+        if: matrix.container
+        run: |
+          apt-get update -y
+          apt-get install -y --no-install-recommends sudo git curl ca-certificates \
+            software-properties-common gpg-agent zip unzip file xz-utils \
+            build-essential pkg-config perl libicu70
+          case "$(uname -m)" in x86_64) arch=x64 ;; aarch64) arch=arm64 ;; esac
+          curl -fsSL -o /tmp/pwsh.tar.gz \
+            "https://github.com/PowerShell/PowerShell/releases/download/v7.4.6/powershell-7.4.6-linux-$arch.tar.gz"
+          mkdir -p /opt/pwsh && tar -xzf /tmp/pwsh.tar.gz -C /opt/pwsh
+          chmod +x /opt/pwsh/pwsh && ln -sf /opt/pwsh/pwsh /usr/local/bin/pwsh
+          # The workspace belongs to the runner's user, not to root.
+          git config --global --add safe.directory '*'
+          ldd --version | head -1
       - uses: actions/checkout@v4
       - uses: ./.github/actions/submodules
       # **Not Windows-only**, however much it looks it: on Linux this installs
