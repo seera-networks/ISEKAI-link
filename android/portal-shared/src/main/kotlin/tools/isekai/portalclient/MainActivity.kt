@@ -1582,6 +1582,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             text = { Text("Usage statistics") },
             onClick = { menuOpen = false; usageDialog = true },
         )
+        DropdownMenuItem(
+            text = { Text("Send feedback") },
+            onClick = { menuOpen = false; sendFeedback(context) },
+        )
     }
 
     if (isCompanionApp) {
