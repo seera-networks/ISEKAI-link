@@ -281,6 +281,12 @@ pub async fn serve(
                                 legs.clone(),
                                 serving.clone(),
                             );
+                            // The initiator chooses the path; this end only
+                            // says which one the peer is using (ISK-282).
+                            tokio::spawn(isekai_p2p::path::say_which_path_the_peer_uses(
+                                conn.clone(),
+                                serving.clone(),
+                            ));
                         }
                         // One task per peer: a forward that stalls must not
                         // stop the next peer being accepted.

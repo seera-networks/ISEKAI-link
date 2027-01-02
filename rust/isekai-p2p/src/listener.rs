@@ -115,7 +115,9 @@ pub enum SignalingEvent {
         connection_id: String,
         peer_endpoint: String,
     },
-    /// A bound connection's leg has ended, so that peer is gone.
+    /// A bound connection's **relay leg** has ended. A connection that moved
+    /// onto a direct path carries on without it, so this alone does not say
+    /// the peer is gone.
     Unbound { connection_id: String },
     /// A connection is waiting because the listener is already serving
     /// [`MAX_CONCURRENT_PEERS`] of them.
@@ -840,7 +842,8 @@ impl ListenerSession {
                 tracing::warn!(
                     connection_id = %id,
                     idle_for = ?guard.last_traffic.elapsed(),
-                    "the proxy no longer lists this connection; unbinding its relay leg",
+                    "the proxy no longer lists this connection; unbinding its relay leg \
+                     (a connection on a direct path carries on without it)",
                 );
             }
             self.unbind(&id);
