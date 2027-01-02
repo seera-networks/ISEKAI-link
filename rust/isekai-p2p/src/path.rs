@@ -1617,9 +1617,250 @@ async fn stay_on_the_relay(
     }
 }
 
+/// Says, on the accepting end, which path the peer is sending on.
+///
+/// **Log only.** The initiator decides which path carries traffic
+/// ([`keep_on_the_best_path`]); the end that accepted the connection follows
+/// what the peer declares and, until this, said nothing about it. Its log had
+/// "advertised a direct path to the peer" and then silence, so whether a
+/// session was on the relay or direct could only be told by capturing packets
+/// (ISK-282). This reads the connection's events and changes nothing.
+///
+/// **The only reader of those events on this end**, which is what makes it
+/// safe: the queue has one consumer, and on the accepting side nothing else
+/// polls it. Returns when `shutdown` is cancelled or the connection ends.
+pub async fn say_which_path_the_peer_uses(conn: Connection, shutdown: CancellationToken) {
+    let Ok(relay_remote) = conn.get_remote_addr() else {
+        return;
+    };
+    let mut view = AcceptingView::new(relay_remote);
+    loop {
+        let event = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            event = std::future::poll_fn(|cx| conn.poll_event(cx)) => event,
+        };
+        let Ok(event) = event else { return };
+        let Some(note) = view.note(&event) else {
+            continue;
+        };
+        let (local, remote) = note.pair;
+        match note.what {
+            Seen::DirectUp => tracing::info!(
+                path_id = note.path_id, %local, %remote,
+                "a direct path to the peer is up",
+            ),
+            Seen::OntoDirect => tracing::info!(
+                path_id = note.path_id, %local, %remote,
+                "the peer moved traffic onto the direct path",
+            ),
+            Seen::OffDirect => tracing::info!(
+                path_id = note.path_id, %local, %remote,
+                "the peer moved traffic off the direct path",
+            ),
+            Seen::DirectRemoved { was_carrying: true } => tracing::info!(
+                path_id = note.path_id, %local, %remote,
+                "the direct path the peer was using was removed; traffic is back on the relay",
+            ),
+            Seen::DirectRemoved {
+                was_carrying: false,
+            } => tracing::info!(
+                path_id = note.path_id, %local, %remote,
+                "a direct path to the peer was removed",
+            ),
+        }
+    }
+}
+
+/// What [`say_which_path_the_peer_uses`] has seen, kept apart from the
+/// connection so a test can reach it.
+#[derive(Debug)]
+struct AcceptingView {
+    /// The remote of the path the handshake ran on: the relay's side.
+    relay_remote: SocketAddr,
+    /// The direct path the peer last declared active, if any.
+    carrying: Option<Pair>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    DirectUp,
+    OntoDirect,
+    OffDirect,
+    DirectRemoved { was_carrying: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Note {
+    pair: Pair,
+    path_id: u32,
+    what: Seen,
+}
+
+impl AcceptingView {
+    fn new(relay_remote: SocketAddr) -> Self {
+        Self {
+            relay_remote,
+            carrying: None,
+        }
+    }
+
+    /// Whether `remote` is the relay's side rather than the peer's own
+    /// address. **By address, not by id**: a relay leg that is replaced comes
+    /// back as a path with an id of its own, at the relay's address (or the
+    /// loopback a tunnel answers on), never at the peer's.
+    fn is_relay(&self, remote: SocketAddr) -> bool {
+        remote == self.relay_remote
+            || remote.ip() == self.relay_remote.ip()
+            || remote.ip().is_loopback()
+    }
+
+    fn note(&mut self, event: &ConnectionEvent) -> Option<Note> {
+        let (pair, path_id, what) = match event {
+            ConnectionEvent::PathAdded {
+                path_id,
+                local_address,
+                peer_address,
+            } if !self.is_relay(*peer_address) => {
+                ((*local_address, *peer_address), *path_id, Seen::DirectUp)
+            }
+            ConnectionEvent::PathStatusChanged {
+                path_id,
+                local_address,
+                peer_address,
+                is_active,
+            } if !self.is_relay(*peer_address) => {
+                let pair = (*local_address, *peer_address);
+                match (*is_active, self.carrying == Some(pair)) {
+                    (true, false) => {
+                        self.carrying = Some(pair);
+                        (pair, *path_id, Seen::OntoDirect)
+                    }
+                    (false, true) => {
+                        self.carrying = None;
+                        (pair, *path_id, Seen::OffDirect)
+                    }
+                    _ => return None,
+                }
+            }
+            ConnectionEvent::PathRemoved {
+                path_id,
+                local_address,
+                peer_address,
+            } if !self.is_relay(*peer_address) => {
+                let pair = (*local_address, *peer_address);
+                let was_carrying = self.carrying == Some(pair);
+                if was_carrying {
+                    self.carrying = None;
+                }
+                (pair, *path_id, Seen::DirectRemoved { was_carrying })
+            }
+            _ => return None,
+        };
+        Some(Note {
+            pair,
+            path_id,
+            what,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The accepting end: a relay on 203.0.113.5, a phone on 198.51.100.7.
+    fn accepting() -> AcceptingView {
+        AcceptingView::new("203.0.113.5:443".parse().unwrap())
+    }
+
+    fn phone_pair() -> Pair {
+        (
+            "192.168.1.137:40000".parse().unwrap(),
+            "198.51.100.7:51000".parse().unwrap(),
+        )
+    }
+
+    /// **What ISK-282 asked for**: the accepting end says when a direct path
+    /// comes up, when the peer moves traffic onto it, and when it is removed
+    /// while carrying traffic, which is the relay taking over again.
+    #[test]
+    fn the_accepting_end_says_when_the_peer_is_direct_and_when_it_falls_back() {
+        let mut view = accepting();
+        let pair = phone_pair();
+        let up = view.note(&ConnectionEvent::PathAdded {
+            path_id: 1,
+            local_address: pair.0,
+            peer_address: pair.1,
+        });
+        assert_eq!(up.map(|n| n.what), Some(Seen::DirectUp));
+        let onto = view.note(&ConnectionEvent::PathStatusChanged {
+            path_id: 1,
+            local_address: pair.0,
+            peer_address: pair.1,
+            is_active: true,
+        });
+        assert_eq!(onto.map(|n| n.what), Some(Seen::OntoDirect));
+        // Said once: the same declaration again is not news.
+        let again = view.note(&ConnectionEvent::PathStatusChanged {
+            path_id: 1,
+            local_address: pair.0,
+            peer_address: pair.1,
+            is_active: true,
+        });
+        assert_eq!(again, None);
+        let removed = view.note(&ConnectionEvent::PathRemoved {
+            path_id: 1,
+            local_address: pair.0,
+            peer_address: pair.1,
+        });
+        assert_eq!(
+            removed.map(|n| n.what),
+            Some(Seen::DirectRemoved { was_carrying: true })
+        );
+    }
+
+    /// A direct path the peer stops using, without removing it, is said too:
+    /// that is the peer preferring the relay again.
+    #[test]
+    fn the_accepting_end_says_when_the_peer_moves_off_the_direct_path() {
+        let mut view = accepting();
+        let pair = phone_pair();
+        for is_active in [true, false] {
+            view.note(&ConnectionEvent::PathStatusChanged {
+                path_id: 1,
+                local_address: pair.0,
+                peer_address: pair.1,
+                is_active,
+            });
+        }
+        assert_eq!(view.carrying, None);
+        let removed = view.note(&ConnectionEvent::PathRemoved {
+            path_id: 1,
+            local_address: pair.0,
+            peer_address: pair.1,
+        });
+        assert_eq!(
+            removed.map(|n| n.what),
+            Some(Seen::DirectRemoved {
+                was_carrying: false
+            })
+        );
+    }
+
+    /// **A replacement relay leg is not a direct path**, whether it comes back
+    /// at the relay's address on another port or on a loopback tunnel.
+    #[test]
+    fn the_accepting_end_does_not_call_a_relay_path_direct() {
+        let mut view = accepting();
+        for remote in ["203.0.113.5:443", "203.0.113.5:8443", "127.0.0.1:50123"] {
+            let note = view.note(&ConnectionEvent::PathAdded {
+                path_id: 2,
+                local_address: "192.168.1.137:40001".parse().unwrap(),
+                peer_address: remote.parse().unwrap(),
+            });
+            assert_eq!(note, None, "{remote} is the relay's side");
+        }
+    }
 
     fn at(base: tokio::time::Instant, secs: u64) -> tokio::time::Instant {
         base + Duration::from_secs(secs)
