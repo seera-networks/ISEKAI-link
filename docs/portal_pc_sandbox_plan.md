@@ -114,7 +114,27 @@ GPU、チームで共有する環境、作業の記録をサーバ機に残す�
 
 ---
 
-## 5. 次にすること
+## 5. 先行事例
+
+`docs/portal_reverse_plan.md` §7 に全体の調査がある。ここでは ③ に関わるものだけを挙げる（2027-01-02 に調べた）。
+
+| 先行事例 | 何をしているか | この計画への示唆 |
+| --- | --- | --- |
+| Windows の MCP の封じ込め | 登録簿に載った MCP サーバは、エージェント用のユーザーと別セッションで動く。やり取りはすべて Windows のプロキシを通り、許可と記録を受ける。載るのは署名され、必要な能力を宣言した部品だけ | 「区画は OS、許可と記録は仲介役」という分担は、この計画と同じ向き |
+| Windows 11 のエージェント用のワークスペース | エージェント専用の標準ユーザーと別のセッション。届くフォルダを限り、操作を記録する | S4 の区画の候補（§2） |
+| Android Device Streaming | 遠隔で使った端末は、セッションの終わりに初期化する | 「使い終わったら捨てる」Windows Sandbox の使い方と同じ考え方 |
+| RunOnMine などのローカルの中継 | 届くフォルダを利用者が選び、シェルのコマンドは手元で承認させる | 交換用のフォルダ（P5）と、区画の起動の承認 |
+
+出典：
+- Windows MCP containment: https://learn.microsoft.com/en-us/windows/ai/mcp/servers/mcp-containment
+- Experimental agentic features: https://support.microsoft.com/en-us/windows/ai/ai-features/experimental-agentic-features
+- Windows Sandbox CLI: https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-cli
+- Android Device Streaming: https://developer.android.com/studio/preview/android-device-streaming
+- RunOnMine: https://github.com/ademisler/RunOnMine
+
+---
+
+## 6. 次にすること
 
 1. **最初のシナリオを選ぶ。** 候補は S1（Windows でのビルドと試験）と S2（インストーラの確認）。どちらも
    Windows Sandbox で閉じていて、ログインが要らない。
@@ -122,7 +142,7 @@ GPU、チームで共有する環境、作業の記録をサーバ機に残す�
 3. **`docs/portal_reverse_plan.md` の ④（承認）と共通の土台ができてから作る。** 区画の起動の承認と記録は、
    それを使う。
 
-## 6. 確かめていないこと
+## 7. 確かめていないこと
 
 - エージェント用のワークスペースを、外部のエージェント（ISEKAI で届く Claude）から使えるか。
 - Windows Sandbox の中で `portal-server` が動くか。区画のネットワークを無しにしたとき、ISEKAI の通信だけを
