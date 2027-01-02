@@ -61,6 +61,11 @@
     <string name="menu_pair_code">Pair with a code…</string>
     <string name="key_history">Key history</string>
     <string name="usage_statistics">Usage statistics</string>
+    <!-- The privacy policy names this item (section 3.8, both languages): change them together. -->
+    <string name="menu_send_feedback">Send feedback</string>
+    <string name="menu_service_status">Service status</string>
+    <string name="no_email_app">No email app found. Write to %1$s</string>
+    <string name="no_browser">No browser to open %1$s</string>
     <string name="key_open_failed_headline">Endpoint key could not be opened</string>
     <string name="not_signed_in">Not signed in</string>
     <string name="not_paired">Not paired with a server</string>
