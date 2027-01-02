@@ -40,6 +40,7 @@ private const val RUST_LOG_FILTER_RELEASE = "warn"
 class PortalApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        UiText.app = this
         val caBundle =
             try {
                 caBundleFile().absolutePath

@@ -270,7 +270,7 @@ class ShareService : Service() {
         ServiceCompat.startForeground(
             this,
             NOTIFICATION_ID,
-            notification("Connecting to ${names(forwards)}..."),
+            notification(tr(R.string.notif_connecting, names(forwards))),
             if (Build.VERSION.SDK_INT >= 34) ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE else 0,
         )
         watchNetwork()
@@ -330,7 +330,7 @@ class ShareService : Service() {
                 val s = connectOnce(authStore, forwards)
                 attempt = 0
                 portInUse = 0
-                publish(State.Sharing(forwards), "Sharing " + forwards.joinToString { "${it.service} on :${it.port}" })
+                publish(State.Sharing(forwards), tr(R.string.notif_sharing, forwards.joinToString { tr(R.string.share_forward, it.service, it.port) }))
                 Log.i(TAG, "sharing $forwards")
                 // Until it ends on its own (a revoked Grant, a dead peer) or a
                 // network change takes it away (the callback below). A wake
@@ -341,19 +341,19 @@ class ShareService : Service() {
                 }
                 if (session === s) {
                     closeSession()
-                    "the session ended"
+                    tr(R.string.why_session_ended)
                 } else {
                     // The old session's listener goes as soon as its close
                     // starts, on another thread. Give that a moment, or this
                     // redial finds the port still taken.
                     delay(PORT_RELEASE_MS)
-                    "the network changed"
+                    tr(R.string.why_network_changed)
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: AuthError) {
                 // Nothing here fixes this one: wait for a sign-in in the app.
-                publish(State.Stuck(forwards, e.message ?: "sign in again"), "Sign in to ${getString(R.string.app_name)} to share")
+                publish(State.Stuck(forwards, e.message ?: "sign in again"), tr(R.string.notif_sign_in, getString(R.string.app_name)))
                 authStore.tokens.first { it != null && authStore.isSignedIn }
                 continue
             } catch (e: PortalException.PairAgain) {
@@ -362,7 +362,7 @@ class ShareService : Service() {
                 // starts its record over. Redialing with backoff would spin
                 // forever, so wait for a pairing -- the app rewrites
                 // `paired_endpoint` -- and only then try again.
-                publish(State.Stuck(forwards, e.message ?: "pair again"), "Pair with the server again in ${getString(R.string.app_name)} to share")
+                publish(State.Stuck(forwards, e.message ?: "pair again"), tr(R.string.notif_pair_again, getString(R.string.app_name)))
                 val paired = File(filesDir, "paired_endpoint")
                 val seen = paired.lastModified()
                 while (scope.isActive && paired.lastModified() == seen) delay(PAIRING_POLL_MS)
@@ -372,7 +372,7 @@ class ShareService : Service() {
                 // The screen does not start unpaired, so the pairing went
                 // while sharing. Waiting does not help: say so, and wait for
                 // a new one the same way as above.
-                publish(State.Stuck(forwards, e.message ?: "not paired"), "Pair with a server in ${getString(R.string.app_name)} to share")
+                publish(State.Stuck(forwards, e.message ?: "not paired"), tr(R.string.notif_pair, getString(R.string.app_name)))
                 val paired = File(filesDir, "paired_endpoint")
                 val seen = paired.lastModified()
                 while (scope.isActive && paired.lastModified() == seen) delay(PAIRING_POLL_MS)
@@ -386,7 +386,7 @@ class ShareService : Service() {
             } catch (e: Exception) {
                 e.message ?: e.toString()
             }
-            if (why == "the session ended" || why == "the network changed") portInUse = 0
+            if (why == tr(R.string.why_session_ended) || why == tr(R.string.why_network_changed)) portInUse = 0
             attempt++
             val wait = BACKOFF_MS[minOf(attempt - 1, BACKOFF_MS.lastIndex)]
             // A wake already in (a network change, a sign-in) means no wait at all.
@@ -396,9 +396,9 @@ class ShareService : Service() {
             // retried, in case it lets go, but shown as stuck once it has
             // held through a few attempts, since waiting is unlikely to help.
             if (portInUse >= PORT_IN_USE_STUCK_AFTER) {
-                publish(State.Stuck(forwards, why), "A port is taken by another app (\"$why\")")
+                publish(State.Stuck(forwards, why), tr(R.string.notif_port_taken, why))
             } else {
-                publish(State.Connecting(forwards, why), "Reconnecting (\"$why\")")
+                publish(State.Connecting(forwards, why), tr(R.string.notif_reconnecting, why))
             }
             withTimeoutOrNull(wait) { wake.first { it != waking } }
         }
@@ -524,7 +524,7 @@ class ShareService : Service() {
         val manager = getSystemService(NotificationManager::class.java)
         if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
             manager?.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Sharing with other apps", NotificationManager.IMPORTANCE_LOW)
+                NotificationChannel(CHANNEL_ID, getString(R.string.channel_sharing), NotificationManager.IMPORTANCE_LOW)
             )
         }
     }
@@ -539,8 +539,8 @@ class ShareService : Service() {
             STOPPED_NOTIFICATION_ID,
             NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_notify_error)
-                .setContentTitle("${getString(R.string.app_name)} stopped sharing")
-                .setContentText("Android stopped it in the background. Tap to open.")
+                .setContentTitle(getString(R.string.notif_stopped_title, getString(R.string.app_name)))
+                .setContentText(getString(R.string.notif_stopped_text))
                 .setAutoCancel(true)
                 .setContentIntent(openApp())
                 .build(),
@@ -558,7 +558,7 @@ class ShareService : Service() {
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(openApp())
-            .addAction(0, "Stop", stop)
+            .addAction(0, getString(R.string.stop), stop)
             .build()
     }
 }

@@ -1,5 +1,6 @@
 package tools.isekai.portalclient
 
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -238,7 +239,7 @@ fun UsageStatsSection() {
     }
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("Usage statistics", style = MaterialTheme.typography.titleMedium)
+        Text(stringResource(R.string.usage_statistics), style = MaterialTheme.typography.titleMedium)
         val current = status
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -260,28 +261,28 @@ fun UsageStatsSection() {
             Text(
                 when {
                     current.shares ->
-                        "Shared since ${current.agreedAt}, agreeing to the explainer of ${current.agreedVersion}."
+                        stringResource(R.string.usage_shared_since, current.agreedAt.orEmpty(), current.agreedVersion.orEmpty())
                     current.outdated ->
-                        "What is sent has changed; nothing is sent until this is chosen again."
-                    else -> "Not shared."
+                        stringResource(R.string.usage_changed)
+                    else -> stringResource(R.string.usage_not_shared)
                 },
                 style = MaterialTheme.typography.bodySmall,
             )
             if (current.waiting.isNotEmpty()) {
-                Text("Not sent yet: ${current.waiting.joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.usage_waiting, current.waiting.joinToString(", ")), style = MaterialTheme.typography.bodySmall)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(onClick = {
                     scope.launch { preview = withContext(Dispatchers.IO) { previewText() } }
-                }) { Text("See what is sent") }
-                OutlinedButton(onClick = { act { usageResetTotals() } }) { Text("Forget the totals") }
+                }) { Text(stringResource(R.string.usage_see_sent)) }
+                OutlinedButton(onClick = { act { usageResetTotals() } }) { Text(stringResource(R.string.usage_forget)) }
             }
             val since = current.totalsSince
             if (since != null && current.totals.isNotBlank()) {
-                Text("Counted on this device since $since:", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.usage_counted_since, since), style = MaterialTheme.typography.bodySmall)
                 Text(current.totals, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
             } else {
-                Text("Counted on this device: nothing yet.", style = MaterialTheme.typography.bodySmall)
+                Text(stringResource(R.string.usage_counted_nothing), style = MaterialTheme.typography.bodySmall)
             }
         }
         error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }

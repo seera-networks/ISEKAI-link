@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The languages the apps are written in (ISK-263). Android 13+ lists them under
+     Settings > Apps > (app) > Language, so the app can be Japanese on an English
+     phone, or the other way round. English is res/values, Japanese res/values-ja. -->
+<locale-config xmlns:android="http://schemas.android.com/apk/res/android">
+    <locale android:name="en" />
+    <locale android:name="ja" />
+</locale-config>
