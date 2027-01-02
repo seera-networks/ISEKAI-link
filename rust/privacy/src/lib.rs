@@ -444,47 +444,52 @@ mod tests {
         }
     }
 
-    /// **What reaches the contact address is covered too**: section 3 says what
-    /// arrives with a message and section 4 what it is used for. The Android
-    /// applications open a draft to that address (`Feedback.kt`), so what the
-    /// draft holds is part of it.
+    /// **What reaches the contact address is covered too**: what arrives with a
+    /// message (section 3), what it is used for (4), who holds it and where (6
+    /// and 10), and for how long (7). The Android applications open a draft to
+    /// that address (`Feedback.kt`), so what the draft holds is part of it.
     #[test]
     fn both_documents_cover_what_people_write_to_us() {
         // Without the line breaks, which can fall inside a phrase.
         let folded = |text: &str| text.split_whitespace().collect::<String>();
-        for (name, text, collected, purpose) in [
+        for (name, text, phrases) in [
             (
                 "ja",
                 TEXT_JA,
                 [
-                    "送信元のメールアドレス",
-                    "アプリの名前と版、Android の版だけをあらかじめ記載します。",
+                    (3, "送信元のメールアドレス"),
+                    (3, "アプリの名前と版、Android の版だけをあらかじめ記載します。"),
+                    (4, "お問い合わせ、ご意見および第 9 節の請求への対応"),
+                    (6, "| Microsoft Corporation | 米国 | 第 3.8 節の情報 |"),
+                    (7, "| お問い合わせの際にいただく情報（第 3.8 節） | 取得から3年 |"),
+                    (10, "メールサービスの提供事業者により**米国**において保管されます。"),
                 ],
-                "お問い合わせ、ご意見および第 9 節の請求への対応",
             ),
             (
                 "en",
                 TEXT_EN,
                 [
-                    "the email address you write from",
-                    "Only the name and version of the application and the version of Android are filled in",
+                    (3, "the email address you write from"),
+                    (3, "Only the name and version of the application and the version of Android are filled in"),
+                    (4, "To answer your enquiries, feedback and requests under section 9"),
+                    (6, "| Microsoft Corporation | United States | the information in section 3.8 |"),
+                    (7, "| What you send when you write to us (section 3.8) | 3 years from when we receive it |"),
+                    (10, "is stored in **the United States** by our email provider."),
                 ],
-                "To answer your enquiries, feedback and requests under section 9",
             ),
         ] {
-            let (_, rest) = text.split_once("### 3.8 ").expect("no section 3.8");
-            let (received, rest) = rest.split_once("## 4. ").expect("no section 4");
-            let (purposes, _) = rest.split_once("## 5. ").expect("no section 5");
-            for phrase in collected {
+            for (section, phrase) in phrases {
+                let (_, rest) = text
+                    .split_once(&format!("\n## {section}. "))
+                    .expect("the section is there");
+                let (body, _) = rest
+                    .split_once(&format!("\n## {}. ", section + 1))
+                    .expect("the next section is there");
                 assert!(
-                    folded(received).contains(&folded(phrase)),
-                    "section 3.8 of privacy-policy.{name}.md does not say: {phrase}",
+                    folded(body).contains(&folded(phrase)),
+                    "section {section} of privacy-policy.{name}.md does not say: {phrase}",
                 );
             }
-            assert!(
-                folded(purposes).contains(&folded(purpose)),
-                "section 4 of privacy-policy.{name}.md does not say: {purpose}",
-            );
         }
     }
 
