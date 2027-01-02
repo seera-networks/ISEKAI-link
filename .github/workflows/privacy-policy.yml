@@ -1,0 +1,63 @@
+name: Privacy policy
+
+# **The tests that read the policy, run when the policy changes.** They hold
+# the two languages to the same version, and that version to the one the
+# applications ask people to agree to; they refuse a draft with a question
+# still in it. `docs/privacy-policy.*.md` is compiled into every application,
+# but it is not under `rust/`, so no path filter saw it: a pull request that
+# changed the text alone ran none of this (#608).
+#
+# It was wider than that. Several workflows watch `rust/privacy` because they
+# build on it, and none of them ran its own tests: no `cargo test` here named
+# `isekai-privacy`.
+#
+# The usage statistics explainer is the same kind of document, and is read by
+# tests in two crates: `isekai-privacy` for its version, and `isekai-stats`
+# for whether it lists the counters that are really sent.
+#
+# Neither crate reaches msquic, so this needs no C toolchain. The submodules
+# are fetched because the workspace does not resolve without their manifests.
+
+on:
+  push:
+    paths:
+      - 'docs/privacy-policy.*.md'
+      - 'docs/usage-stats.*.md'
+      - 'rust/privacy/**'
+      - 'rust/isekai-stats/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - '.github/actions/**'
+      - '.github/workflows/privacy-policy.yml'
+  pull_request:
+    paths:
+      - 'docs/privacy-policy.*.md'
+      - 'docs/usage-stats.*.md'
+      - 'rust/privacy/**'
+      - 'rust/isekai-stats/**'
+      - 'rust/Cargo.toml'
+      - 'rust/Cargo.lock'
+      - '.github/actions/**'
+      - '.github/workflows/privacy-policy.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: The policy says what the apps ask about
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/submodules
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/rust-cache
+        with:
+          workspaces: rust
+      - name: Test
+        run: cargo test --locked -p isekai-privacy -p isekai-stats
