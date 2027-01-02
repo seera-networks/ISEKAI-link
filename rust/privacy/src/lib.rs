@@ -408,6 +408,42 @@ mod tests {
         }
     }
 
+    /// **The chats ISEKAI LocalLine saves are in section 8**, and so is that
+    /// signing out leaves them: the sentence before it says what signing out
+    /// deletes, and on its own it reads as if nothing else were kept.
+    #[test]
+    fn both_documents_say_that_chats_stay_on_the_device() {
+        // Without the line breaks, which can fall inside a phrase.
+        let folded = |text: &str| text.split_whitespace().collect::<String>();
+        for (name, text, phrases) in [
+            (
+                "ja",
+                TEXT_JA,
+                [
+                    "ISEKAI LocalLine の場合: チャットの内容",
+                    "ISEKAI LocalLine のチャットは、サインアウトしても端末に残ります。",
+                ],
+            ),
+            (
+                "en",
+                TEXT_EN,
+                [
+                    "for ISEKAI LocalLine: your chats",
+                    "Chats in ISEKAI LocalLine stay on the device after you sign out.",
+                ],
+            ),
+        ] {
+            let (_, rest) = text.split_once("## 8.").expect("no section 8");
+            let (stored, _) = rest.split_once("## 9.").expect("no section 9");
+            for phrase in phrases {
+                assert!(
+                    folded(stored).contains(&folded(phrase)),
+                    "section 8 of privacy-policy.{name}.md does not say: {phrase}",
+                );
+            }
+        }
+    }
+
     /// Nothing is still waiting to be filled in.
     ///
     /// This replaces a check that the placeholders were *present*, which passed

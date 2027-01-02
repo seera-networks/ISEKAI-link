@@ -354,12 +354,19 @@ The following is stored on your device and not sent to us:
   the server and services each stands for, and the address each has inside the
   tunnel; and, as set by the administrator, the user names of those who may use
   the tunnel and the names allowed
+- for ISEKAI LocalLine: your chats (what you wrote and what the LLM server
+  answered), the name of each, when it was started and last used, and the names of
+  the service and model it used. When you continue a chat, what was said in it so
+  far is sent again to your LLM server, as portal traffic (section 5)
 
 In addition, if you choose to share usage statistics, the daily values not yet
 sent are stored on the device. Unlike everything listed above, those are sent
 to us, as section 3.7 describes.
 
-Signing out of an application deletes the Auth0 tokens from that device.
+Signing out of an application deletes the Auth0 tokens from that device. **Chats in
+ISEKAI LocalLine stay on the device after you sign out.** You can delete them one by
+one from the application's list of chats. Uninstalling the application, or clearing
+its data in Android's settings, deletes all of them.
 
 ## 9. Your rights, and how to exercise them
 
