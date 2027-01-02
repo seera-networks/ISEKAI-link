@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="312" viewBox="0 0 940 312" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">毎回まっさらな Windows で試し、終われば何も残らない</title>
+  <desc id="svg-desc">要素: 1. Claude が依頼、2. 利用者が許す、3. Sandbox が起動、6. Sandbox を捨てる、5. 成果物を受け取る、4. ビルドと試験</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-pc-sandbox-flow.ts","sourceSha256":"49693d7dacd06e3b320de1e0e17200216943c451a45683368a2e3ef4b126dc1b"}</metadata>
+  <defs>
+    <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="312" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">毎回まっさらな Windows で試し、終われば何も残らない</text>
+
+  <rect x="20" y="56" width="280" height="104" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="40" y="87" font-size="15" font-weight="700" fill="#22201b">1. Claude が依頼</text>
+  <text x="40" y="115" font-size="14" font-weight="400" fill="#22201b">「Windows 版のビルドと試験」</text>
+  <text x="40" y="134.6" font-size="14" font-weight="400" fill="#22201b">1 時間</text>
+
+  <rect x="328" y="56" width="280" height="104" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="348" y="87" font-size="15" font-weight="700" fill="#ffffff">2. 利用者が許す</text>
+  <text x="348" y="115" font-size="14" font-weight="400" fill="#ffffff">通知を読んで指で許す</text>
+  <text x="348" y="134.6" font-size="14" font-weight="400" fill="#ffffff">（adb の計画と同じ承認）</text>
+
+  <rect x="636" y="56" width="280" height="104" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="656" y="87" font-size="15" font-weight="700" fill="#22201b">3. Sandbox が起動</text>
+  <text x="656" y="115" font-size="14" font-weight="400" fill="#22201b">まっさらな Windows</text>
+  <text x="656" y="134.6" font-size="14" font-weight="400" fill="#22201b">交換用のフォルダだけ共有</text>
+
+  <rect x="20" y="188" width="280" height="104" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="40" y="219" font-size="15" font-weight="700" fill="#22201b">6. Sandbox を捨てる</text>
+  <text x="40" y="247" font-size="14" font-weight="400" fill="#22201b">中身は何も残らない</text>
+  <text x="40" y="266.6" font-size="14" font-weight="400" fill="#22201b">履歴だけが残る</text>
+
+  <rect x="328" y="188" width="280" height="104" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="348" y="219" font-size="15" font-weight="700" fill="#22201b">5. 成果物を受け取る</text>
+  <text x="348" y="247" font-size="14" font-weight="400" fill="#22201b">交換用のフォルダに</text>
+  <text x="348" y="266.6" font-size="14" font-weight="400" fill="#22201b">成果物とログ</text>
+
+  <rect x="636" y="188" width="280" height="104" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="656" y="219" font-size="15" font-weight="700" fill="#22201b">4. ビルドと試験</text>
+  <text x="656" y="247" font-size="14" font-weight="400" fill="#22201b">インストール、起動、画面の確認</text>
+  <text x="656" y="266.6" font-size="14" font-weight="400" fill="#22201b">利用者は自分の仕事を続ける</text>
+
+  <path d="M300,108 L328,108" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M608,108 L636,108" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M776,160 L776,188" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M636,240 L608,240" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M328,240 L300,240" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+</svg>
