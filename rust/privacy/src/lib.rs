@@ -500,13 +500,23 @@ mod tests {
     /// itself, so the check matched the note rather than any unfilled field and
     /// would have kept passing after every field was filled. Reading the two
     /// documents as they will be published is the useful direction.
+    ///
+    /// **A question left for somebody counts as unfilled too.** #608 carried
+    /// `[TO CONFIRM: ...]` and `【要確認: ...】` while a contract was being
+    /// signed, and this looked for `{{` alone, so it passed. Whitespace is
+    /// taken out before looking, because the documents are wrapped by hand and
+    /// a marker can sit across two lines. The marks are in capitals, so that
+    /// "we may ask you to confirm" stays an ordinary sentence.
     #[test]
     fn nothing_is_left_to_fill_in() {
         for (name, text) in [("ja", TEXT_JA), ("en", TEXT_EN)] {
-            assert!(
-                !text.contains("{{"),
-                "privacy-policy.{name}.md still has a placeholder in it",
-            );
+            let text: String = text.split_whitespace().collect();
+            for mark in ["{{", "TOCONFIRM", "要確認", "TODO", "TBD", "FIXME"] {
+                assert!(
+                    !text.contains(mark),
+                    "privacy-policy.{name}.md still has {mark:?} in it",
+                );
+            }
         }
     }
 
