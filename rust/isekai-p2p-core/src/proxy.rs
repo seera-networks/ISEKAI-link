@@ -2171,6 +2171,11 @@ impl<T: ControlPlaneTransport> ProxyClient<T> {
         }
     }
 
+    /// The Endpoint this client speaks for.
+    pub fn endpoint_id(&self) -> &str {
+        self.key.endpoint_id()
+    }
+
     /// The Endpoint Token in force right now.
     ///
     /// The one source of truth for it: a relay leg opened later has to carry the

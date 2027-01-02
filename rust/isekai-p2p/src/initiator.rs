@@ -318,16 +318,67 @@ fn worth_reporting_closed_again(e: &ProxyError) -> bool {
     }
 }
 
+/// Connections retired but not yet reported closed, by connection id, with the
+/// Endpoint that holds each (ISK-262).
+///
+/// **For the whole process, not one session.** On Android a Wi-Fi → cellular
+/// switch usually ends the session outright and the app starts a new one. The
+/// old session only ever has its old control-plane connection to retry on, and
+/// its runtime, with any retry still waiting, goes when it does. The new
+/// session has a connection that has just been shown to work, so it is the one
+/// that sends what is left in here ([`flush_pending_closed`]).
+fn pending_closed() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, String>> {
+    static PENDING: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    > = std::sync::OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+fn is_pending_closed(connection_id: &str) -> bool {
+    pending_closed()
+        .lock()
+        .map(|pending| pending.contains_key(connection_id))
+        .unwrap_or(false)
+}
+
+fn forget_pending_closed(connection_id: &str) {
+    if let Ok(mut pending) = pending_closed().lock() {
+        pending.remove(connection_id);
+    }
+}
+
+/// The pending connections `endpoint_id` may report.
+fn pending_closed_for(endpoint_id: &str) -> Vec<String> {
+    pending_closed()
+        .lock()
+        .map(|pending| {
+            pending
+                .iter()
+                .filter(|(_, holder)| holder.as_str() == endpoint_id)
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Keep trying to report `connection_id` closed, in the background, after the
 /// first try failed (ISK-262).
 ///
 /// **In the background, because nothing should wait for it.** The caller is
 /// either carrying on with a replacement leg or closing the session, and
-/// neither is helped by holding on for two minutes.
+/// neither is helped by holding on for two minutes. If the session goes
+/// first, the entry stays in [`pending_closed`] for the next one.
 fn report_closed_later(proxy: ProxyClient<MasqueH3Transport>, connection_id: String) {
+    if let Ok(mut pending) = pending_closed().lock() {
+        pending.insert(connection_id.clone(), proxy.endpoint_id().to_owned());
+    }
     tokio::spawn(async move {
         for (attempt, delay) in REPORT_CLOSED_RETRY_DELAYS.iter().enumerate() {
             tokio::time::sleep(*delay).await;
+            if !is_pending_closed(&connection_id) {
+                // Another session sent it first.
+                return;
+            }
             let outcome = tokio::time::timeout(
                 REPORT_CLOSED_RETRY_TIMEOUT,
                 proxy.report_state(&connection_id, "closed", &[]),
@@ -335,6 +386,7 @@ fn report_closed_later(proxy: ProxyClient<MasqueH3Transport>, connection_id: Str
             .await;
             let again = match outcome {
                 Ok(Ok(_)) => {
+                    forget_pending_closed(&connection_id);
                     tracing::info!(
                         connection_id = %connection_id,
                         attempt = attempt + 2,
@@ -344,6 +396,7 @@ fn report_closed_later(proxy: ProxyClient<MasqueH3Transport>, connection_id: Str
                     return;
                 }
                 Ok(Err(e)) if !worth_reporting_closed_again(&e) => {
+                    forget_pending_closed(&connection_id);
                     tracing::debug!(
                         connection_id = %connection_id,
                         "the proxy answered the closed report; not asking again: {e}",
@@ -359,12 +412,72 @@ fn report_closed_later(proxy: ProxyClient<MasqueH3Transport>, connection_id: Str
                 "the closed report failed again: {again}",
             );
         }
+        forget_pending_closed(&connection_id);
         tracing::warn!(
             connection_id = %connection_id,
             "gave up reporting the peer connection closed; the listener's leg \
              stays reserved until the proxy expires it",
         );
     });
+}
+
+/// Send every report still pending for this client's Endpoint, together,
+/// inside one [`REPORT_CLOSED_TIMEOUT`] (ISK-262).
+///
+/// Run when a session's first relay leg is up, which is proof its
+/// control-plane connection works, and on a session's way out. A report that
+/// fails in a way worth retrying stays pending for the next chance.
+async fn flush_pending_closed(proxy: &ProxyClient<MasqueH3Transport>) {
+    let ids = pending_closed_for(proxy.endpoint_id());
+    if ids.is_empty() {
+        return;
+    }
+    let mut reports = tokio::task::JoinSet::new();
+    for id in ids.iter().cloned() {
+        let proxy = proxy.clone();
+        reports.spawn(async move {
+            let outcome = proxy.report_state(&id, "closed", &[]).await;
+            (id, outcome)
+        });
+    }
+    let all = async {
+        let mut outcomes = Vec::new();
+        while let Some(Ok(outcome)) = reports.join_next().await {
+            outcomes.push(outcome);
+        }
+        outcomes
+    };
+    let Ok(outcomes) = tokio::time::timeout(REPORT_CLOSED_TIMEOUT, all).await else {
+        tracing::info!(
+            connections = ids.len(),
+            "timed out reporting earlier peer connections closed; they stay pending",
+        );
+        return;
+    };
+    for (id, outcome) in outcomes {
+        match outcome {
+            Ok(_) => {
+                forget_pending_closed(&id);
+                tracing::info!(
+                    connection_id = %id,
+                    "reported an earlier peer connection closed; the listener's leg is \
+                     free again",
+                );
+            }
+            Err(e) if !worth_reporting_closed_again(&e) => {
+                forget_pending_closed(&id);
+                tracing::debug!(
+                    connection_id = %id,
+                    "the proxy answered the closed report; not asking again: {e}",
+                );
+            }
+            Err(e) => tracing::info!(
+                connection_id = %id,
+                "could not report an earlier peer connection closed yet; it stays \
+                 pending: {e}",
+            ),
+        }
+    }
 }
 
 /// Renews one Peer Connection's lease until dropped.
@@ -1548,6 +1661,12 @@ async fn supervise(
 ) {
     let mut current = Some(first);
     let mut stood_up = Instant::now();
+    // **The first leg is up, so this session's control plane works**: the
+    // time to send what an earlier session could not (ISK-262).
+    tokio::spawn({
+        let proxy = proxy.clone();
+        async move { flush_pending_closed(&proxy).await }
+    });
     while let Some(attachment) = current.take() {
         if let LegOutcome::WoundDown = watch_leg(attachment.relay.ended(), shutdown.clone()).await {
             current = Some(attachment);
@@ -1673,6 +1792,9 @@ async fn supervise(
     }
     if let Some(attachment) = current {
         retire(attachment, &proxy, &ended).await;
+    }
+    if !ended.is_cancelled() {
+        flush_pending_closed(&proxy).await;
     }
     // Whether there was anything left to retire or not: what `close` waits for
     // is that nothing more is going to happen to this session's attachment.
@@ -1949,6 +2071,23 @@ mod tests {
                 "{status}"
             );
         }
+    }
+
+    #[test]
+    fn a_pending_closed_report_is_sent_only_by_the_endpoint_that_holds_it() {
+        {
+            let mut pending = pending_closed().lock().unwrap();
+            pending.insert("conn_t_mine".into(), "ep:t_mine".into());
+            pending.insert("conn_t_other".into(), "ep:t_other".into());
+        }
+        assert_eq!(
+            pending_closed_for("ep:t_mine"),
+            vec!["conn_t_mine".to_owned()]
+        );
+        forget_pending_closed("conn_t_mine");
+        assert!(pending_closed_for("ep:t_mine").is_empty());
+        assert!(is_pending_closed("conn_t_other"));
+        forget_pending_closed("conn_t_other");
     }
 
     #[test]
