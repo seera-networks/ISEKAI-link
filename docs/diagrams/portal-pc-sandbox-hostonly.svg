@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="360" viewBox="0 0 940 360" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">Sandbox はホストとだけ話し、出入りはホストの ISEKAI を通る</title>
+  <desc id="svg-desc">要素: サーバ機の Claude、portal-server（入る口）、Sandbox、インターネット、プロキシ（出る口）</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-pc-sandbox-hostonly.ts","sourceSha256":"697b6010428bdd0acdcd71394b235f17b2a87aa8914f2c4e74a86dfce0373865"}</metadata>
+  <defs>
+    <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="360" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">Sandbox はホストとだけ話し、出入りはホストの ISEKAI を通る</text>
+
+  
+
+  <text x="138" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">外</text>
+
+  
+
+  <text x="466" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">ホスト（手元の PC）</text>
+
+  
+
+  <text x="794" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">Windows Sandbox</text>
+
+  <rect x="20" y="104" width="236" height="104" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="40" y="135" font-size="15" font-weight="700" fill="#22201b">サーバ機の Claude</text>
+  <text x="40" y="163" font-size="14" font-weight="400" fill="#22201b">ビルドと試験を依頼</text>
+
+  <rect x="348" y="104" width="236" height="104" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="368" y="135" font-size="15" font-weight="700" fill="#ffffff">portal-server（入る口）</text>
+  <text x="368" y="163" font-size="14" font-weight="400" fill="#ffffff">承認と記録</text>
+  <text x="368" y="182.6" font-size="14" font-weight="400" fill="#ffffff">Sandbox の ssh へ中継</text>
+
+  <rect x="676" y="104" width="236" height="236" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="696" y="135" font-size="15" font-weight="700" fill="#22201b">Sandbox</text>
+  <text x="696" y="163" font-size="14" font-weight="400" fill="#22201b">ホストとだけ通信できる</text>
+  <text x="696" y="182.6" font-size="14" font-weight="400" fill="#22201b">家の LAN には届かない</text>
+
+  <rect x="20" y="236" width="236" height="104" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="40" y="267" font-size="15" font-weight="700" fill="#22201b">インターネット</text>
+  <text x="40" y="295" font-size="14" font-weight="400" fill="#22201b">許した行き先だけ</text>
+
+  <rect x="348" y="236" width="236" height="104" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="368" y="267" font-size="15" font-weight="700" fill="#ffffff">プロキシ（出る口）</text>
+  <text x="368" y="295" font-size="14" font-weight="400" fill="#ffffff">決まった行き先だけ</text>
+  <text x="368" y="314.6" font-size="14" font-weight="400" fill="#ffffff">crates.io、npm など</text>
+
+  <path d="M256,156 L348,156" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+  <text x="302" y="150" text-anchor="middle" font-size="14" fill="#22201b">ISEKAI</text>
+
+  <path d="M584,156 L676,156" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+  <text x="630" y="150" text-anchor="middle" font-size="14" fill="#22201b">入る</text>
+
+  <path d="M676,288 L584,288" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+  <text x="630" y="282" text-anchor="middle" font-size="14" fill="#22201b">出る</text>
+
+  <path d="M348,288 L256,288" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+</svg>
