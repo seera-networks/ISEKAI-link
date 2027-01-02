@@ -1583,6 +1583,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             onClick = { menuOpen = false; usageDialog = true },
         )
         DropdownMenuItem(
+            text = { Text("Send feedback") },
+            onClick = { menuOpen = false; sendFeedback(context) },
+        )
+        DropdownMenuItem(
             text = { Text("Service status") },
             onClick = { menuOpen = false; openServiceStatus(context) },
         )

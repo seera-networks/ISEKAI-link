@@ -188,6 +188,20 @@ connections is sent.
 - The statistics are used only to see trends, never to decide how the service
   behaves (such as which relay to use).
 
+### 3.8 When you write to us
+
+If you write to the contact in section 1, including to make a request under
+section 9, we receive:
+
+- the email address you write from, and the name your email shows
+- what you send: the subject, the message and any attachments
+
+**Send feedback** in ISEKAI Companion and ISEKAI LocalLine for Android opens a
+draft to that contact in your device's email application. Only the name and
+version of the application and the version of Android are filled in, and you can
+delete them before sending. Nothing reaches us until you send the message from
+your email application.
+
 ## 4. Why we use it
 
 1. To provide the service: authentication, device registration, connection
@@ -198,6 +212,8 @@ connections is sent.
 4. To meet legal obligations.
 5. To publish totals of the usage statistics, in a form that identifies no
    person or device (section 3.7).
+6. To answer your enquiries, feedback and requests under section 9
+   (section 3.8).
 
 ## 5. Video, and what you forward
 
@@ -277,6 +293,8 @@ provider's servers.**
 
 - **Auth0 (Okta, Inc.)** provides authentication and handles the information in
   section 3.1.
+- **Microsoft Corporation** receives and stores the email you send us, and
+  handles the information in section 3.8.
 
 Otherwise we do not disclose personal information to third parties without your
 consent, except where the law requires it.
@@ -288,10 +306,15 @@ We transfer personal data to third parties in foreign countries as follows.
 | Recipient | Country | Information transferred | Basis |
 | --- | --- | --- | --- |
 | Okta, Inc. (Auth0) | United States | the information in section 3.1 | provision to a party that has established a system conforming to the standard in Article 16 of the APPI Enforcement Rules (we have entered into a data processing addendum with them) |
+| Microsoft Corporation | United States | the information in section 3.8 | the same (their data processing addendum is part of our agreement with them) |
 
 Okta, Inc. uses sub-processors in providing the service. We have confirmed that
 it imposes obligations on them equivalent to or stronger than its own, and we
 review how that is carried out at regular intervals.
+
+Microsoft Corporation uses sub-processors as well. In its data processing
+addendum it undertakes to bind them in writing to at least the level of data
+protection required of itself, and to oversee that they keep to it.
 
 On request to the contact in section 1, we will provide information about the
 data-protection regime of the country the data is transferred to, an outline of
@@ -313,6 +336,7 @@ transferred to any third party in a foreign country.**
 | A device's key history (section 3.2) | kept without a set period; no longer given out by the Identity API once you remove the device |
 | Video, and what a portal forwards | not retained — relayed only |
 | Records of which unattended job registered which device (section 3.2) | kept without a set period, as part of the device registration (see below) |
+| What you send when you write to us (section 3.8) | 3 years from when we receive it |
 | Usage statistics reports (section 3.7) | 90 days from the day they cover |
 | Usage statistics totals (with combinations of few reports left out, identifying no person or device; section 3.7) | kept without a set period |
 
@@ -419,9 +443,10 @@ reasons.
   in the United States, in **the United States**. The account information in
   section 3.1 is held primarily in the Japan region by our authentication
   provider, and may also be handled in **the United States, Germany and
-  Romania** through its sub-processors. Some processing, by the nature of
-  content delivery networks, is in a country that cannot be identified in
-  advance. We have informed ourselves of the data-protection regimes of these
+  Romania** through its sub-processors. What you send when you write to us
+  (section 3.8) is stored in **the United States** by our email provider. Some
+  processing, by the nature of content delivery networks, is in a country that
+  cannot be identified in advance. We have informed ourselves of the data-protection regimes of these
   countries and take the measures necessary and appropriate to manage security.
 
 ## 11. Minors
