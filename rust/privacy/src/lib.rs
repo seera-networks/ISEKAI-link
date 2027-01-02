@@ -444,6 +444,50 @@ mod tests {
         }
     }
 
+    /// **What reaches the contact address is covered too**: section 3 says what
+    /// arrives with a message and section 4 what it is used for. The Android
+    /// applications open a draft to that address (`Feedback.kt`), so what the
+    /// draft holds is part of it.
+    #[test]
+    fn both_documents_cover_what_people_write_to_us() {
+        // Without the line breaks, which can fall inside a phrase.
+        let folded = |text: &str| text.split_whitespace().collect::<String>();
+        for (name, text, collected, purpose) in [
+            (
+                "ja",
+                TEXT_JA,
+                [
+                    "送信元のメールアドレス",
+                    "アプリの名前と版、Android の版だけをあらかじめ記載します。",
+                ],
+                "お問い合わせ、ご意見および第 9 節の請求への対応",
+            ),
+            (
+                "en",
+                TEXT_EN,
+                [
+                    "the email address you write from",
+                    "Only the name and version of the application and the version of Android are filled in",
+                ],
+                "To answer your enquiries, feedback and requests under section 9",
+            ),
+        ] {
+            let (_, rest) = text.split_once("### 3.8 ").expect("no section 3.8");
+            let (received, rest) = rest.split_once("## 4. ").expect("no section 4");
+            let (purposes, _) = rest.split_once("## 5. ").expect("no section 5");
+            for phrase in collected {
+                assert!(
+                    folded(received).contains(&folded(phrase)),
+                    "section 3.8 of privacy-policy.{name}.md does not say: {phrase}",
+                );
+            }
+            assert!(
+                folded(purposes).contains(&folded(purpose)),
+                "section 4 of privacy-policy.{name}.md does not say: {purpose}",
+            );
+        }
+    }
+
     /// Nothing is still waiting to be filled in.
     ///
     /// This replaces a check that the placeholders were *present*, which passed

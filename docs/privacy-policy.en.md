@@ -188,6 +188,20 @@ connections is sent.
 - The statistics are used only to see trends, never to decide how the service
   behaves (such as which relay to use).
 
+### 3.8 When you write to us
+
+If you write to the contact in section 1, including to make a request under
+section 9, we receive:
+
+- the email address you write from, and the name your email shows
+- what you send: the subject, the message and any attachments
+
+**Send feedback** in ISEKAI Companion and ISEKAI LocalLine for Android opens a
+draft to that contact in your device's email application. Only the name and
+version of the application and the version of Android are filled in, and you can
+delete them before sending. Nothing reaches us until you send the message from
+your email application.
+
 ## 4. Why we use it
 
 1. To provide the service: authentication, device registration, connection
@@ -198,6 +212,8 @@ connections is sent.
 4. To meet legal obligations.
 5. To publish totals of the usage statistics, in a form that identifies no
    person or device (section 3.7).
+6. To answer your enquiries, feedback and requests under section 9
+   (section 3.8).
 
 ## 5. Video, and what you forward
 
