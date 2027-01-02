@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="508" viewBox="0 0 940 508" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">ISEKAI は「誰が、何に、いつまで、誰の許可で届くか」までを持つ</title>
+  <desc id="svg-desc">要素: ① ポートを通す、④ 人を借りる、② のうちプロキシ、共通の土台、② のうち家の LAN の機器、シリアル、USB、③ PC そのものを貸す</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-reverse-scope.ts","sourceSha256":"510522e50e932b7829af1c5dc6b778ddb49ae543996b6f269e13b6f20e19564f"}</metadata>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="508" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">ISEKAI は「誰が、何に、いつまで、誰の許可で届くか」までを持つ</text>
+
+  
+
+  <text x="470" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">中心：ISEKAI が作る</text>
+
+  <rect x="20" y="92" width="284" height="104" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="40" y="123" font-size="15" font-weight="700" fill="#ffffff">① ポートを通す</text>
+  <text x="40" y="151" font-size="14" font-weight="400" fill="#ffffff">adb、gdbserver、Ollama</text>
+  <text x="40" y="170.6" font-size="14" font-weight="400" fill="#ffffff">能力の単位の Grant、寿命</text>
+
+  <rect x="328" y="92" width="284" height="104" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="348" y="123" font-size="15" font-weight="700" fill="#ffffff">④ 人を借りる</text>
+  <text x="348" y="151" font-size="14" font-weight="400" fill="#ffffff">承認、通知、本人確認</text>
+  <text x="348" y="170.6" font-size="14" font-weight="400" fill="#ffffff">Windows Hello は OS の API</text>
+
+  <rect x="636" y="92" width="284" height="104" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="656" y="123" font-size="15" font-weight="700" fill="#22201b">② のうちプロキシ</text>
+  <text x="656" y="151" font-size="14" font-weight="400" fill="#22201b">行き先の一覧、LAN への禁止</text>
+  <text x="656" y="170.6" font-size="14" font-weight="400" fill="#22201b">同じ規則で判断する</text>
+
+  <rect x="20" y="212" width="900" height="84" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="40" y="243" font-size="15" font-weight="700" fill="#22201b">共通の土台</text>
+  <text x="40" y="271" font-size="14" font-weight="400" fill="#22201b">出す側の規則、記録、止めるスイッチ（表示と操作は Companion）</text>
+
+  
+
+  <text x="316" y="326" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">周辺：プラグイン、後から</text>
+
+  
+
+  <text x="778" y="326" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">持たない：別の計画で扱う</text>
+
+  <rect x="20" y="348" width="592" height="140" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="40" y="379" font-size="15" font-weight="700" fill="#22201b">② のうち家の LAN の機器、シリアル、USB</text>
+  <text x="40" y="407" font-size="14" font-weight="400" fill="#22201b">mDNS、Chromecast、プリンターの検出</text>
+  <text x="40" y="426.6" font-size="14" font-weight="400" fill="#22201b">中心は「機器を名前で指定して通す」口だけ</text>
+
+  <rect x="636" y="348" width="284" height="140" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="656" y="379" font-size="15" font-weight="700" fill="#22201b">③ PC そのものを貸す</text>
+  <text x="656" y="407" font-size="14" font-weight="400" fill="#22201b">区画は Windows Sandbox などに</text>
+  <text x="656" y="426.6" font-size="14" font-weight="400" fill="#22201b">任せる</text>
+  <text x="656" y="446.2" font-size="14" font-weight="400" fill="#22201b">ISEKAI は区画へ届く口だけ（別の</text>
+  <text x="656" y="465.8" font-size="14" font-weight="400" fill="#22201b">PR）</text>
+</svg>

@@ -1,0 +1,57 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="312" viewBox="0 0 940 312" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">利用者がするのは、通知を読んで許すことだけ（S1 の例）</title>
+  <desc id="svg-desc">要素: 1. Claude が依頼、2. 手元に通知、3. 指で許す、6. 履歴に残る、5. 自動で閉じる、4. 使っている間</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-reverse-flow.ts","sourceSha256":"06fa4211c1d932f747b1ffff14d34884de5f59567f963af08ccba6ee2fefc854"}</metadata>
+  <defs>
+    <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="312" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">利用者がするのは、通知を読んで許すことだけ（S1 の例）</text>
+
+  <rect x="20" y="56" width="280" height="104" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="40" y="87" font-size="15" font-weight="700" fill="#22201b">1. Claude が依頼</text>
+  <text x="40" y="115" font-size="14" font-weight="400" fill="#22201b">「実機で確かめたい」</text>
+  <text x="40" y="134.6" font-size="14" font-weight="400" fill="#22201b">Pixel の adb を 30 分</text>
+
+  <rect x="328" y="56" width="280" height="104" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="348" y="87" font-size="15" font-weight="700" fill="#22201b">2. 手元に通知</text>
+  <text x="348" y="115" font-size="14" font-weight="400" fill="#22201b">誰が、何を、どれだけ、なぜ</text>
+  <text x="348" y="134.6" font-size="14" font-weight="400" fill="#22201b">を読める</text>
+
+  <rect x="636" y="56" width="280" height="104" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="656" y="87" font-size="15" font-weight="700" fill="#ffffff">3. 指で許す</text>
+  <text x="656" y="115" font-size="14" font-weight="400" fill="#ffffff">Windows Hello</text>
+  <text x="656" y="134.6" font-size="14" font-weight="400" fill="#ffffff">外出中はスマートフォン</text>
+
+  <rect x="20" y="188" width="280" height="104" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="40" y="219" font-size="15" font-weight="700" fill="#22201b">6. 履歴に残る</text>
+  <text x="40" y="247" font-size="14" font-weight="400" fill="#22201b">誰が、何に、いつ</text>
+  <text x="40" y="266.6" font-size="14" font-weight="400" fill="#22201b">拒否したものも残る</text>
+
+  <rect x="328" y="188" width="280" height="104" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="348" y="219" font-size="15" font-weight="700" fill="#22201b">5. 自動で閉じる</text>
+  <text x="348" y="247" font-size="14" font-weight="400" fill="#22201b">30 分たつか</text>
+  <text x="348" y="266.6" font-size="14" font-weight="400" fill="#22201b">Claude が「終わり」と言う</text>
+
+  <rect x="636" y="188" width="280" height="104" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="656" y="219" font-size="15" font-weight="700" fill="#22201b">4. 使っている間</text>
+  <text x="656" y="247" font-size="14" font-weight="400" fill="#22201b">タスクトレイに「使用中」</text>
+  <text x="656" y="266.6" font-size="14" font-weight="400" fill="#22201b">いつでも「すべて止める」</text>
+
+  <path d="M300,108 L328,108" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M608,108 L636,108" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M776,160 L776,188" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M636,240 L608,240" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M328,240 L300,240" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+</svg>
