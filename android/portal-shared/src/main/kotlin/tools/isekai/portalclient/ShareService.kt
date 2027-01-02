@@ -520,13 +520,14 @@ class ShareService : Service() {
         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification(text))
     }
 
+    /**
+     * Creates the channel, or renames the one that is there: its name is in the
+     * language it was last given. What the person chose for it is kept.
+     */
     private fun ensureChannel() {
-        val manager = getSystemService(NotificationManager::class.java)
-        if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
-            manager?.createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, getString(R.string.channel_sharing), NotificationManager.IMPORTANCE_LOW)
-            )
-        }
+        getSystemService(NotificationManager::class.java)?.createNotificationChannel(
+            NotificationChannel(CHANNEL_ID, getString(R.string.channel_sharing), NotificationManager.IMPORTANCE_LOW)
+        )
     }
 
     private fun openApp() = PendingIntent.getActivity(

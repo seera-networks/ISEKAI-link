@@ -18,6 +18,6 @@ fun openServiceStatus(context: Context) {
     try {
         context.startActivity(view)
     } catch (e: ActivityNotFoundException) {
-        Toast.makeText(context, "No browser to open $SERVICE_STATUS_URL", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, context.getString(R.string.no_browser, SERVICE_STATUS_URL), Toast.LENGTH_LONG).show()
     }
 }

@@ -51,6 +51,11 @@
     <string name="menu_pair_code">コードでペアリング…</string>
     <string name="key_history">鍵の履歴</string>
     <string name="usage_statistics">利用統計</string>
+    <!-- プライバシーポリシーの第 3.8 節にこの名前が出てくる。変えるときは両方変える。 -->
+    <string name="menu_send_feedback">フィードバックを送る</string>
+    <string name="menu_service_status">サービスの稼働状況</string>
+    <string name="no_email_app">メールアプリが見つかりません。%1$s へお送りください</string>
+    <string name="no_browser">%1$s を開くブラウザーがありません</string>
     <string name="key_open_failed_headline">エンドポイント鍵を開けませんでした</string>
     <string name="not_signed_in">サインインしていません</string>
     <string name="not_paired">サーバーとペアリングしていません</string>

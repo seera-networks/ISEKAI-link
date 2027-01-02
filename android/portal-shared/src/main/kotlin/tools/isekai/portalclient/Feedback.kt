@@ -32,6 +32,6 @@ fun sendFeedback(context: Context) {
     try {
         context.startActivity(intent)
     } catch (_: ActivityNotFoundException) {
-        Toast.makeText(context, "No email app found. Write to $FEEDBACK_ADDRESS", Toast.LENGTH_LONG).show()
+        Toast.makeText(context, context.getString(R.string.no_email_app, FEEDBACK_ADDRESS), Toast.LENGTH_LONG).show()
     }
 }
