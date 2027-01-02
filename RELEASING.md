@@ -113,10 +113,11 @@ and spending the time on a release you think is broken.
 ## 4. Check the release
 
 - Every workflow started by the tag passed.
-- The release has its 15 assets: `portal-*.zip` for macOS, Ubuntu (x86-64 and
-  arm64, `portal-ubuntu-22.04-arm.zip`) and Windows, `camera-apps-*.zip` for
-  macOS, Ubuntu and Windows, ISEKAI Companion for the desktop
-  (`isekai-companion-ubuntu-24.04.zip`, `isekai-companion-ubuntu-22.04-arm.zip`,
+- The release has its 15 assets: `portal-*.zip` for macOS, Linux
+  (`portal-ubuntu-22.04.zip` and, for arm64, `portal-ubuntu-22.04-arm.zip`) and
+  Windows, `camera-apps-*.zip` for macOS, Ubuntu and Windows, ISEKAI Companion
+  for the desktop
+  (`isekai-companion-ubuntu-22.04.zip`, `isekai-companion-ubuntu-22.04-arm.zip`,
   and `isekai-companion-windows.msi` with its `.sha256`),
   `isekai-localline-android-vX.Y.Z.apk` (ISEKAI LocalLine) and
   `isekai-companion-android-vX.Y.Z.apk` (ISEKAI Companion), each with its
