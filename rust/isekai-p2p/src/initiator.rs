@@ -275,6 +275,98 @@ fn renewal_verdict(error: &ProxyError) -> Renewal {
 /// connection until the proxy expires it.
 const REPORT_CLOSED_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long to wait before each further try at reporting a connection closed,
+/// once the first one has failed (ISK-262).
+///
+/// **Why there is a second try at all.** The first report is usually made
+/// just after the network changed: Wi-Fi went, the relay leg went with it, and
+/// a replacement has just stood up. The control-plane connection that
+/// carries the report can still be the one from the old network, which takes
+/// up to `keepalive + disconnect timeout` (about 26 s) to be declared dead and
+/// redialled. A report sent into it in the meantime times out, and the
+/// listener then keeps a seat for a connection nobody is using until the
+/// proxy's lease expires it, about five minutes later. Enough switches inside
+/// that window and the listener is full (`SignalingEvent::AtCapacity`).
+///
+/// About two minutes in all: well past the redial, well inside the lease.
+const REPORT_CLOSED_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// How long each further try may take. Longer than the first, because nothing
+/// is waiting on these and a control-plane connection being dialled on a new
+/// network can take a few seconds.
+const REPORT_CLOSED_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether a failed "closed" report is worth sending again.
+///
+/// Only when the proxy did not get it, or could not act on it yet. Any other
+/// answer means it heard the report: a `404` says the connection is already
+/// gone, a `409` that it is already closed, and a `401`/`403` will not change
+/// by asking again.
+fn worth_reporting_closed_again(e: &ProxyError) -> bool {
+    match e {
+        ProxyError::Transport(_) => true,
+        // It answered, and the answer was understood well enough to be a
+        // success: the report landed.
+        ProxyError::Decode(_) => false,
+        ProxyError::Problem { status, .. } => *status == 429 || *status >= 500,
+    }
+}
+
+/// Keep trying to report `connection_id` closed, in the background, after the
+/// first try failed (ISK-262).
+///
+/// **In the background, because nothing should wait for it.** The caller is
+/// either carrying on with a replacement leg or closing the session, and
+/// neither is helped by holding on for two minutes.
+fn report_closed_later(proxy: ProxyClient<MasqueH3Transport>, connection_id: String) {
+    tokio::spawn(async move {
+        for (attempt, delay) in REPORT_CLOSED_RETRY_DELAYS.iter().enumerate() {
+            tokio::time::sleep(*delay).await;
+            let outcome = tokio::time::timeout(
+                REPORT_CLOSED_RETRY_TIMEOUT,
+                proxy.report_state(&connection_id, "closed", &[]),
+            )
+            .await;
+            let again = match outcome {
+                Ok(Ok(_)) => {
+                    tracing::info!(
+                        connection_id = %connection_id,
+                        attempt = attempt + 2,
+                        "reported the peer connection closed on a later try; the \
+                         listener's leg is free again",
+                    );
+                    return;
+                }
+                Ok(Err(e)) if !worth_reporting_closed_again(&e) => {
+                    tracing::debug!(
+                        connection_id = %connection_id,
+                        "the proxy answered the closed report; not asking again: {e}",
+                    );
+                    return;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "timed out".to_owned(),
+            };
+            tracing::debug!(
+                connection_id = %connection_id,
+                attempt = attempt + 2,
+                "the closed report failed again: {again}",
+            );
+        }
+        tracing::warn!(
+            connection_id = %connection_id,
+            "gave up reporting the peer connection closed; the listener's leg \
+             stays reserved until the proxy expires it",
+        );
+    });
+}
+
 /// Renews one Peer Connection's lease until dropped.
 ///
 /// Dropping stops the claim, which is the point: a viewer that goes away —
@@ -1410,16 +1502,27 @@ async fn retire(
             connection_id = %connection.connection_id,
             "reported the peer connection closed"
         ),
-        Ok(Err(e)) => tracing::warn!(
+        Ok(Err(e)) if !worth_reporting_closed_again(&e) => tracing::warn!(
             connection_id = %connection.connection_id,
             "could not report the peer connection closed; the listener's leg \
              stays reserved until the proxy expires it: {e}"
         ),
-        Err(_) => tracing::warn!(
-            connection_id = %connection.connection_id,
-            "timed out reporting the peer connection closed; the listener's leg \
-             stays reserved until the proxy expires it"
-        ),
+        Ok(Err(e)) => {
+            tracing::info!(
+                connection_id = %connection.connection_id,
+                "could not report the peer connection closed yet; trying again \
+                 in the background: {e}"
+            );
+            report_closed_later(proxy.clone(), connection.connection_id.clone());
+        }
+        Err(_) => {
+            tracing::info!(
+                connection_id = %connection.connection_id,
+                "timed out reporting the peer connection closed; trying again in \
+                 the background"
+            );
+            report_closed_later(proxy.clone(), connection.connection_id.clone());
+        }
     }
     relay.close().await;
 }
@@ -1816,6 +1919,52 @@ mod reattach_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_report_the_proxy_never_got_is_sent_again() {
+        assert!(worth_reporting_closed_again(&ProxyError::Transport(
+            anyhow::anyhow!("connection lost")
+        )));
+        for status in [429, 500, 502, 503] {
+            assert!(
+                worth_reporting_closed_again(&ProxyError::Problem {
+                    status,
+                    problem: None,
+                    retry_after: None,
+                }),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_report_the_proxy_answered_is_not_sent_again() {
+        for status in [400, 401, 403, 404, 409] {
+            assert!(
+                !worth_reporting_closed_again(&ProxyError::Problem {
+                    status,
+                    problem: None,
+                    retry_after: None,
+                }),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn closed_report_retries_end_well_inside_the_connection_lease() {
+        let total: Duration = REPORT_CLOSED_RETRY_DELAYS
+            .iter()
+            .map(|d| *d + REPORT_CLOSED_RETRY_TIMEOUT)
+            .sum();
+        // Past the ~26 s it takes a dead control-plane connection to be
+        // redialled, and well short of the ~5 min lease.
+        assert!(
+            REPORT_CLOSED_RETRY_DELAYS[0] + REPORT_CLOSED_RETRY_DELAYS[1] > Duration::from_secs(12)
+        );
+        assert!(total > Duration::from_secs(60));
+        assert!(total < Duration::from_secs(240));
+    }
 
     const SERVER_NOW: i64 = 1_800_000_000;
 
