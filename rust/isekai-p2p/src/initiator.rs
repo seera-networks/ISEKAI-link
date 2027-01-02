@@ -275,6 +275,217 @@ fn renewal_verdict(error: &ProxyError) -> Renewal {
 /// connection until the proxy expires it.
 const REPORT_CLOSED_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long to wait before each further try at reporting a connection closed,
+/// once the first one has failed (ISK-262).
+///
+/// **Why there is a second try at all.** The first report is usually made
+/// just after the network changed: Wi-Fi went, the relay leg went with it, and
+/// a replacement has just stood up. The control-plane connection that
+/// carries the report can still be the one from the old network, which takes
+/// up to `keepalive + disconnect timeout` (about 26 s) to be declared dead and
+/// redialled. A report sent into it in the meantime times out, and the
+/// listener then keeps a seat for a connection nobody is using until the
+/// proxy's lease expires it, about five minutes later. Enough switches inside
+/// that window and the listener is full (`SignalingEvent::AtCapacity`).
+///
+/// About two minutes in all: well past the redial, well inside the lease.
+const REPORT_CLOSED_RETRY_DELAYS: [Duration; 5] = [
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+    Duration::from_secs(20),
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+];
+
+/// How long each further try may take. Longer than the first, because nothing
+/// is waiting on these and a control-plane connection being dialled on a new
+/// network can take a few seconds.
+const REPORT_CLOSED_RETRY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Whether a failed "closed" report is worth sending again.
+///
+/// Only when the proxy did not get it, or could not act on it yet. Any other
+/// answer means it heard the report: a `404` says the connection is already
+/// gone, a `409` that it is already closed, and a `401`/`403` will not change
+/// by asking again.
+fn worth_reporting_closed_again(e: &ProxyError) -> bool {
+    match e {
+        ProxyError::Transport(_) => true,
+        // It answered, and the answer was understood well enough to be a
+        // success: the report landed.
+        ProxyError::Decode(_) => false,
+        ProxyError::Problem { status, .. } => *status == 429 || *status >= 500,
+    }
+}
+
+/// Connections retired but not yet reported closed, by connection id, with the
+/// Endpoint that holds each (ISK-262).
+///
+/// **For the whole process, not one session.** On Android a Wi-Fi → cellular
+/// switch usually ends the session outright and the app starts a new one. The
+/// old session only ever has its old control-plane connection to retry on, and
+/// its runtime, with any retry still waiting, goes when it does. The new
+/// session has a connection that has just been shown to work, so it is the one
+/// that sends what is left in here ([`flush_pending_closed`]).
+fn pending_closed() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, String>> {
+    static PENDING: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    > = std::sync::OnceLock::new();
+    PENDING.get_or_init(Default::default)
+}
+
+fn is_pending_closed(connection_id: &str) -> bool {
+    pending_closed()
+        .lock()
+        .map(|pending| pending.contains_key(connection_id))
+        .unwrap_or(false)
+}
+
+/// Put `connection_id` in [`pending_closed`] for `endpoint_id`. Idempotent.
+fn hold_pending_closed(connection_id: &str, endpoint_id: &str) {
+    if let Ok(mut pending) = pending_closed().lock() {
+        pending.insert(connection_id.to_owned(), endpoint_id.to_owned());
+    }
+}
+
+fn forget_pending_closed(connection_id: &str) {
+    if let Ok(mut pending) = pending_closed().lock() {
+        pending.remove(connection_id);
+    }
+}
+
+/// The pending connections `endpoint_id` may report.
+fn pending_closed_for(endpoint_id: &str) -> Vec<String> {
+    pending_closed()
+        .lock()
+        .map(|pending| {
+            pending
+                .iter()
+                .filter(|(_, holder)| holder.as_str() == endpoint_id)
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Keep trying to report `connection_id` closed, in the background, after the
+/// first try failed (ISK-262).
+///
+/// **In the background, because nothing should wait for it.** The caller is
+/// either carrying on with a replacement leg or closing the session, and
+/// neither is helped by holding on for two minutes. If the session goes
+/// first, the entry stays in [`pending_closed`] for the next one.
+fn report_closed_later(proxy: ProxyClient<MasqueH3Transport>, connection_id: String) {
+    // Already in [`pending_closed`], put there by [`retire`] before the first
+    // try. Not put back: if it is gone, another session's flush sent it.
+    tokio::spawn(async move {
+        for (attempt, delay) in REPORT_CLOSED_RETRY_DELAYS.iter().enumerate() {
+            tokio::time::sleep(*delay).await;
+            if !is_pending_closed(&connection_id) {
+                // Another session sent it first.
+                return;
+            }
+            let outcome = tokio::time::timeout(
+                REPORT_CLOSED_RETRY_TIMEOUT,
+                proxy.report_state(&connection_id, "closed", &[]),
+            )
+            .await;
+            let again = match outcome {
+                Ok(Ok(_)) => {
+                    forget_pending_closed(&connection_id);
+                    tracing::info!(
+                        connection_id = %connection_id,
+                        attempt = attempt + 2,
+                        "reported the peer connection closed on a later try; the \
+                         listener's leg is free again",
+                    );
+                    return;
+                }
+                Ok(Err(e)) if !worth_reporting_closed_again(&e) => {
+                    forget_pending_closed(&connection_id);
+                    tracing::debug!(
+                        connection_id = %connection_id,
+                        "the proxy answered the closed report; not asking again: {e}",
+                    );
+                    return;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(_) => "timed out".to_owned(),
+            };
+            tracing::debug!(
+                connection_id = %connection_id,
+                attempt = attempt + 2,
+                "the closed report failed again: {again}",
+            );
+        }
+        forget_pending_closed(&connection_id);
+        tracing::warn!(
+            connection_id = %connection_id,
+            "gave up reporting the peer connection closed; the listener's leg \
+             stays reserved until the proxy expires it",
+        );
+    });
+}
+
+/// Send every report still pending for this client's Endpoint, together,
+/// inside one [`REPORT_CLOSED_TIMEOUT`] (ISK-262).
+///
+/// Run when a session's first relay leg is up, which is proof its
+/// control-plane connection works, and on a session's way out. A report that
+/// fails in a way worth retrying stays pending for the next chance.
+async fn flush_pending_closed(proxy: &ProxyClient<MasqueH3Transport>) {
+    let ids = pending_closed_for(proxy.endpoint_id());
+    if ids.is_empty() {
+        return;
+    }
+    let mut reports = tokio::task::JoinSet::new();
+    for id in ids.iter().cloned() {
+        let proxy = proxy.clone();
+        reports.spawn(async move {
+            let outcome = proxy.report_state(&id, "closed", &[]).await;
+            (id, outcome)
+        });
+    }
+    let all = async {
+        let mut outcomes = Vec::new();
+        while let Some(Ok(outcome)) = reports.join_next().await {
+            outcomes.push(outcome);
+        }
+        outcomes
+    };
+    let Ok(outcomes) = tokio::time::timeout(REPORT_CLOSED_TIMEOUT, all).await else {
+        tracing::info!(
+            connections = ids.len(),
+            "timed out reporting earlier peer connections closed; they stay pending",
+        );
+        return;
+    };
+    for (id, outcome) in outcomes {
+        match outcome {
+            Ok(_) => {
+                forget_pending_closed(&id);
+                tracing::info!(
+                    connection_id = %id,
+                    "reported an earlier peer connection closed; the listener's leg is \
+                     free again",
+                );
+            }
+            Err(e) if !worth_reporting_closed_again(&e) => {
+                forget_pending_closed(&id);
+                tracing::debug!(
+                    connection_id = %id,
+                    "the proxy answered the closed report; not asking again: {e}",
+                );
+            }
+            Err(e) => tracing::info!(
+                connection_id = %id,
+                "could not report an earlier peer connection closed yet; it stays \
+                 pending: {e}",
+            ),
+        }
+    }
+}
+
 /// Renews one Peer Connection's lease until dropped.
 ///
 /// Dropping stops the claim, which is the point: a viewer that goes away —
@@ -1377,11 +1588,24 @@ async fn attach(
 /// the proxy expires it — so the peer that just lost its leg goes on occupying
 /// the listener's for minutes, including against the replacement this is
 /// making room for.
+///
+/// **Pending before the first report, not after it fails** (Masahiro's review
+/// of #616). On a dead network the first report takes up to
+/// [`REPORT_CLOSED_TIMEOUT`] to fail; a new session whose first leg is up
+/// sooner than that (about 3.5 s for a switch back to Wi-Fi, #563) would find
+/// nothing pending, and the seat would stay taken until the lease expired.
+/// Held from the start, the next session finds it however early it comes up,
+/// and it survives the runtime going away in the middle of this. At worst the
+/// report is sent twice, and the second answer is one
+/// [`worth_reporting_closed_again`] stops on.
+///
+/// Returns whether the proxy answered the report (with anything), so the way
+/// out can skip sending more into a control-plane connection that is not.
 async fn retire(
     attachment: Attachment,
     proxy: &ProxyClient<MasqueH3Transport>,
     ended: &CancellationToken,
-) {
+) -> bool {
     let Attachment {
         connection,
         relay,
@@ -1398,30 +1622,53 @@ async fn retire(
         // revocation with a warning about the listener's leg staying
         // reserved, which is neither true nor the point.
         relay.close().await;
-        return;
+        return false;
     }
+    hold_pending_closed(&connection.connection_id, proxy.endpoint_id());
     let reported = tokio::time::timeout(
         REPORT_CLOSED_TIMEOUT,
         proxy.report_state(&connection.connection_id, "closed", &[]),
     )
     .await;
+    let answered = matches!(
+        reported,
+        Ok(Ok(_)) | Ok(Err(ProxyError::Problem { .. } | ProxyError::Decode(_)))
+    );
     match reported {
-        Ok(Ok(_)) => tracing::debug!(
-            connection_id = %connection.connection_id,
-            "reported the peer connection closed"
-        ),
-        Ok(Err(e)) => tracing::warn!(
-            connection_id = %connection.connection_id,
-            "could not report the peer connection closed; the listener's leg \
-             stays reserved until the proxy expires it: {e}"
-        ),
-        Err(_) => tracing::warn!(
-            connection_id = %connection.connection_id,
-            "timed out reporting the peer connection closed; the listener's leg \
-             stays reserved until the proxy expires it"
-        ),
+        Ok(Ok(_)) => {
+            forget_pending_closed(&connection.connection_id);
+            tracing::debug!(
+                connection_id = %connection.connection_id,
+                "reported the peer connection closed"
+            )
+        }
+        Ok(Err(e)) if !worth_reporting_closed_again(&e) => {
+            forget_pending_closed(&connection.connection_id);
+            tracing::warn!(
+                connection_id = %connection.connection_id,
+                "could not report the peer connection closed; the listener's leg \
+                 stays reserved until the proxy expires it: {e}"
+            )
+        }
+        Ok(Err(e)) => {
+            tracing::info!(
+                connection_id = %connection.connection_id,
+                "could not report the peer connection closed yet; trying again \
+                 in the background: {e}"
+            );
+            report_closed_later(proxy.clone(), connection.connection_id.clone());
+        }
+        Err(_) => {
+            tracing::info!(
+                connection_id = %connection.connection_id,
+                "timed out reporting the peer connection closed; trying again in \
+                 the background"
+            );
+            report_closed_later(proxy.clone(), connection.connection_id.clone());
+        }
     }
     relay.close().await;
+    answered
 }
 
 /// Own the session's attachment: replace it when its leg goes, and retire it
@@ -1445,6 +1692,12 @@ async fn supervise(
 ) {
     let mut current = Some(first);
     let mut stood_up = Instant::now();
+    // **The first leg is up, so this session's control plane works**: the
+    // time to send what an earlier session could not (ISK-262).
+    tokio::spawn({
+        let proxy = proxy.clone();
+        async move { flush_pending_closed(&proxy).await }
+    });
     while let Some(attachment) = current.take() {
         if let LegOutcome::WoundDown = watch_leg(attachment.relay.ended(), shutdown.clone()).await {
             current = Some(attachment);
@@ -1568,8 +1821,17 @@ async fn supervise(
         stood_up = Instant::now();
         current = Some(replacement);
     }
-    if let Some(attachment) = current {
-        retire(attachment, &proxy, &ended).await;
+    // **No flush into a connection that just failed to answer** (Masahiro's
+    // review of #616): it would send the same report into the same dead
+    // connection and add another `REPORT_CLOSED_TIMEOUT` to the close, past
+    // the bounds `CLOSE_TIMEOUT` here and in `portal-client-ffi` are set
+    // from. What is pending stays for the next session either way.
+    let answered = match current {
+        Some(attachment) => retire(attachment, &proxy, &ended).await,
+        None => true,
+    };
+    if !ended.is_cancelled() && answered {
+        flush_pending_closed(&proxy).await;
     }
     // Whether there was anything left to retire or not: what `close` waits for
     // is that nothing more is going to happen to this session's attachment.
@@ -1816,6 +2078,69 @@ mod reattach_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_report_the_proxy_never_got_is_sent_again() {
+        assert!(worth_reporting_closed_again(&ProxyError::Transport(
+            anyhow::anyhow!("connection lost")
+        )));
+        for status in [429, 500, 502, 503] {
+            assert!(
+                worth_reporting_closed_again(&ProxyError::Problem {
+                    status,
+                    problem: None,
+                    retry_after: None,
+                }),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_closed_report_the_proxy_answered_is_not_sent_again() {
+        for status in [400, 401, 403, 404, 409] {
+            assert!(
+                !worth_reporting_closed_again(&ProxyError::Problem {
+                    status,
+                    problem: None,
+                    retry_after: None,
+                }),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pending_closed_report_is_sent_only_by_the_endpoint_that_holds_it() {
+        {
+            let mut pending = pending_closed().lock().unwrap();
+            pending.insert("conn_t_mine".into(), "ep:t_mine".into());
+            pending.insert("conn_t_other".into(), "ep:t_other".into());
+        }
+        assert_eq!(
+            pending_closed_for("ep:t_mine"),
+            vec!["conn_t_mine".to_owned()]
+        );
+        forget_pending_closed("conn_t_mine");
+        assert!(pending_closed_for("ep:t_mine").is_empty());
+        assert!(is_pending_closed("conn_t_other"));
+        forget_pending_closed("conn_t_other");
+    }
+
+    #[test]
+    fn closed_report_retries_end_well_inside_the_connection_lease() {
+        let total: Duration = REPORT_CLOSED_RETRY_DELAYS
+            .iter()
+            .map(|d| *d + REPORT_CLOSED_RETRY_TIMEOUT)
+            .sum();
+        // Past the ~26 s it takes a dead control-plane connection to be
+        // redialled, and well short of the ~5 min lease.
+        assert!(
+            REPORT_CLOSED_RETRY_DELAYS[0] + REPORT_CLOSED_RETRY_DELAYS[1] > Duration::from_secs(12)
+        );
+        assert!(total > Duration::from_secs(60));
+        assert!(total < Duration::from_secs(240));
+    }
 
     const SERVER_NOW: i64 = 1_800_000_000;
 
