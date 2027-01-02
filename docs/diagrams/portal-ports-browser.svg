@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="340" viewBox="0 0 940 340" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">ブラウザで見るなら localhost：secure context のまま、ホスト名検査にも当たらない</title>
+  <desc id="svg-desc">要素: 手元のブラウザ、http://localhost:5173（主な経路）、epyc の開発サーバ、http://epyc.isekai.internal:5173</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-ports-browser.ts","sourceSha256":"969a8206f39ba117cfc73c168f6a8e69277db530c5685b07ff8724b15537da08"}</metadata>
+  <defs>
+    <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="340" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">ブラウザで見るなら localhost：secure context のまま、ホスト名検査にも当たらない</text>
+
+  <rect x="20" y="56" width="192" height="264" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="40" y="87" font-size="15" font-weight="700" fill="#22201b">手元のブラウザ</text>
+  <text x="40" y="115" font-size="14" font-weight="400" fill="#22201b">Claude が言った URL を</text>
+  <text x="40" y="134.6" font-size="14" font-weight="400" fill="#22201b">開く</text>
+
+  <rect x="308" y="56" width="324" height="120" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="328" y="87" font-size="15" font-weight="700" fill="#ffffff">http://localhost:5173（主な経路）</text>
+  <text x="328" y="115" font-size="14" font-weight="400" fill="#ffffff">portal-client --on-demand --map</text>
+  <text x="328" y="134.6" font-size="14" font-weight="400" fill="#ffffff">5173:dev:5173</text>
+  <text x="328" y="154.2" font-size="14" font-weight="400" fill="#ffffff">secure context ○　Vite のホスト名検査 ○</text>
+
+  <rect x="728" y="56" width="192" height="264" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="748" y="87" font-size="15" font-weight="700" fill="#22201b">epyc の開発サーバ</text>
+  <text x="748" y="115" font-size="14" font-weight="400" fill="#22201b">127.0.0.1:5173</text>
+  <text x="748" y="134.6" font-size="14" font-weight="400" fill="#22201b">（dev:5173 として</text>
+  <text x="748" y="154.2" font-size="14" font-weight="400" fill="#22201b">開けてある）</text>
+
+  <rect x="308" y="200" width="324" height="120" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="328" y="231" font-size="15" font-weight="700" fill="#22201b">http://epyc.isekai.internal:5173</text>
+  <text x="328" y="259" font-size="14" font-weight="400" fill="#22201b">Companion（仮想 IP）</text>
+  <text x="328" y="278.6" font-size="14" font-weight="400" fill="#22201b">secure context ×　Vite のホスト名検査 ×</text>
+  <text x="328" y="298.2" font-size="14" font-weight="400" fill="#22201b">ssh などに向く</text>
+
+  <path d="M212,116 L308,116" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M212,260 L308,260" fill="none" stroke="#22201b" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M632,116 L728,116" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+
+  <path d="M632,260 L728,260" fill="none" stroke="#22201b" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#dsl-arrow)"/>
+</svg>
