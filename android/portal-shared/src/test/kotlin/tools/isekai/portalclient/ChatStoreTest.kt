@@ -69,6 +69,38 @@ class ChatStoreTest {
         assertEquals(listOf(b.id), store.list().map { it.id })
     }
 
+    /** As on a full phone: the temporary file cannot be written. */
+    @Test
+    fun aSaveThatCannotBeWrittenSaysSoAndKeepsTheOldCopy() {
+        val c = chat()
+        assertTrue(store.save(c))
+        // A folder in its place, with something in it so that it stays.
+        val inTheWay = File(dir, "${c.id}.json.tmp/x").apply { mkdirs() }
+        assertFalse(store.save(c.copy(updatedMs = 2_000)))
+        assertEquals(c, store.load(c.id))
+
+        inTheWay.parentFile!!.deleteRecursively()
+        assertTrue(store.save(c.copy(updatedMs = 3_000)))
+        assertEquals(3_000, store.load(c.id)!!.updatedMs)
+    }
+
+    @Test
+    fun aSaveThatCannotBeRenamedIntoPlaceLeavesNoTemporaryFile() {
+        val c = chat()
+        File(dir, "${c.id}.json/x").mkdirs()
+        assertFalse(store.save(c))
+        assertEquals(listOf("${c.id}.json"), dir.list()!!.toList())
+    }
+
+    @Test
+    fun deleteAlsoRemovesAHalfWrittenSave() {
+        val c = chat()
+        store.save(c)
+        File(dir, "${c.id}.json.tmp").writeText("{ half")
+        store.delete(c.id)
+        assertEquals(emptyList<String>(), dir.list()!!.toList())
+    }
+
     @Test
     fun anEmptyOrMissingFolderListsNothing() {
         assertEquals(emptyList<SavedChat>(), store.list())

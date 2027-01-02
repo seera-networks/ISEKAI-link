@@ -1685,6 +1685,8 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     /** What was last saved or loaded, so opening a chat does not re-save it as new. */
     var savedSnapshot by remember { mutableStateOf<Pair<List<Pair<String, String>>, String>?>(null) }
     var chatsLoaded by remember { mutableStateOf(false) }
+    /** The last write of a chat failed; cleared by the next one that works. */
+    var chatSaveFailed by remember { mutableStateOf(false) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     var renaming by remember { mutableStateOf<SavedChat?>(null) }
     var deleting by remember { mutableStateOf<SavedChat?>(null) }
@@ -1704,6 +1706,12 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         chatsLoaded = true
     }
 
+    // Not cancelled by the next change or by leaving the app: a chat
+    // switched away from, or closed mid-reply, is still written.
+    fun writeChat(chat: SavedChat) {
+        chatWriteScope.launch { chatSaveFailed = !chatStore.save(chat) }
+    }
+
     fun saveChat(log: List<Pair<String, String>>) {
         if (!chatsLoaded || log.isEmpty()) return
         if (savedSnapshot == (log to chatTitle)) return
@@ -1715,9 +1723,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         val chat = SavedChat(id, chatTitle, chatCreatedMs, now, backend.service, model, log)
         savedSnapshot = chat.log to chat.title
         savedChats = listOf(chat) + savedChats.filter { it.id != id }
-        // Not cancelled by the next change or by leaving the app: a chat
-        // switched away from, or closed mid-reply, is still written.
-        chatWriteScope.launch { chatStore.save(chat) }
+        writeChat(chat)
     }
 
     // Saved once a reply is done (not per streamed token), and after a rename.
@@ -1767,7 +1773,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         }
         val renamed = chat.copy(title = clean)
         savedChats = savedChats.map { if (it.id == chat.id) renamed else it }
-        chatWriteScope.launch { chatStore.save(renamed) }
+        writeChat(renamed)
     }
 
     fun deleteChat(chat: SavedChat) {
@@ -1895,6 +1901,16 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         // the menu; a failure to list models stays on screen.
         modelsError?.let {
             Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+
+        // Stays until a save works. Each one writes the whole chat, so the next
+        // message in that chat makes up for the one that failed.
+        if (chatSaveFailed) {
+            Text(
+                "A chat could not be saved on this phone. Check the free space.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
         }
 
         // --- Chat -----------------------------------------------------------

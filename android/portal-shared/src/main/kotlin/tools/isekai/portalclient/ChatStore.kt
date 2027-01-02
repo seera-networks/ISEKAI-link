@@ -4,6 +4,7 @@ import android.util.Log
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 /**
@@ -59,9 +60,14 @@ internal class ChatStore(private val dir: File) {
 
     fun load(id: String): SavedChat? = fileFor(id)?.let { read(it) }
 
+    /**
+     * Whether [chat] was written. When it was not -- the phone is full, say --
+     * the copy saved before it is left as it was, and nothing is thrown: the
+     * caller's scope has nobody to catch it, so it would end the app.
+     */
     @Synchronized
-    fun save(chat: SavedChat) {
-        val file = fileFor(chat.id) ?: return
+    fun save(chat: SavedChat): Boolean {
+        val file = fileFor(chat.id) ?: return false
         dir.mkdirs()
         val log = JSONArray()
         for ((who, text) in chat.log) log.put(JSONObject().put("who", who).put("text", text))
@@ -74,18 +80,28 @@ internal class ChatStore(private val dir: File) {
             .put("service", chat.service)
             .put("model", chat.model)
             .put("log", log)
-        val tmp = File(dir, "${chat.id}.json.tmp")
-        tmp.writeText(json.toString())
-        if (!tmp.renameTo(file)) {
-            file.delete()
-            if (!tmp.renameTo(file)) Log.w(TAG, "could not save chat ${chat.id}")
+        val tmp = tmpFor(file)
+        try {
+            tmp.writeText(json.toString())
+            // Replaces the old copy in one step, or leaves it.
+            if (!tmp.renameTo(file)) throw IOException("could not rename ${tmp.name}")
+        } catch (e: IOException) {
+            Log.w(TAG, "could not save chat ${chat.id}", e)
+            tmp.delete()
+            return false
         }
+        return true
     }
 
     @Synchronized
     fun delete(id: String) {
-        fileFor(id)?.delete()
+        val file = fileFor(id) ?: return
+        file.delete()
+        // Left behind when the app ended in the middle of a save.
+        tmpFor(file).delete()
     }
+
+    private fun tmpFor(file: File): File = File(dir, "${file.name}.tmp")
 
     /** Only ids this store made: a name from a file cannot point outside [dir]. */
     private fun fileFor(id: String): File? =
