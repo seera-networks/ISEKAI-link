@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="940" height="412" viewBox="0 0 940 412" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">Claude は利用者のセッションではなく、区画の中で動く</title>
+  <desc id="svg-desc">要素: Claude、ISEKAI（portal-server、Companion）、利用者のセッション、区画（OS の機能）、家の LAN、インターネット</desc>
+  <metadata id="svg-diagram">{"generator":"svg-diagram","toolVersion":"0.12.0","source":"src/portal-pc-sandbox-roles.ts","sourceSha256":"f9b4895ff2e4b26458a75d48ab090a1ef4ae07edb78763812ed1baae6b9fab25"}</metadata>
+  <defs>
+    <marker id="dsl-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#22201b"/>
+    </marker>
+  </defs>
+  <style>
+    text { font-family: 'Hiragino Sans','Hiragino Kaku Gothic ProN','Yu Gothic','YuGothic',Meiryo,'Noto Sans JP',sans-serif; }
+    .emoji { font-family: 'Noto Color Emoji','Segoe UI Emoji',sans-serif; }
+  </style>
+  <rect x="0" y="0" width="940" height="412" fill="#ffffff"/>
+
+  <text x="470" y="34" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">Claude は利用者のセッションではなく、区画の中で動く</text>
+
+  
+
+  <text x="120" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">サーバ機</text>
+
+  
+
+  <text x="662" y="70" text-anchor="middle" font-size="14" font-weight="700" fill="#22201b">手元の Windows の PC</text>
+
+  <rect x="20" y="100" width="200" height="124" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="40" y="131" font-size="15" font-weight="700" fill="#22201b">Claude</text>
+  <text x="40" y="159" font-size="14" font-weight="400" fill="#22201b">ビルド、試験、操作を</text>
+  <text x="40" y="178.6" font-size="14" font-weight="400" fill="#22201b">依頼</text>
+
+  <rect x="404" y="100" width="248" height="124" rx="8" fill="#1f6e73" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="424" y="131" font-size="15" font-weight="700" fill="#ffffff">ISEKAI（portal-server、</text>
+  <text x="424" y="152" font-size="15" font-weight="700" fill="#ffffff">Companion）</text>
+  <text x="424" y="180" font-size="14" font-weight="400" fill="#ffffff">誰が、いつまで、誰の許可で</text>
+  <text x="424" y="199.6" font-size="14" font-weight="400" fill="#ffffff">承認（Windows Hello）と記録</text>
+
+  <rect x="720" y="100" width="200" height="124" rx="8" fill="#f6f8fa" stroke="#6f6659" stroke-width="2.5"/>
+  <text x="740" y="131" font-size="15" font-weight="700" fill="#22201b">利用者のセッション</text>
+  <text x="740" y="159" font-size="14" font-weight="400" fill="#22201b">ログイン済みのブラウザ</text>
+  <text x="740" y="178.6" font-size="14" font-weight="400" fill="#22201b">ホームフォルダ、社内の</text>
+  <text x="740" y="198.2" font-size="14" font-weight="400" fill="#22201b">ファイル</text>
+
+  <rect x="404" y="248" width="248" height="144" rx="8" fill="#dbeeee" stroke="#1f6e73" stroke-width="2.5"/>
+  <text x="424" y="279" font-size="15" font-weight="700" fill="#22201b">区画（OS の機能）</text>
+  <text x="424" y="307" font-size="14" font-weight="400" fill="#22201b">Windows Sandbox など</text>
+  <text x="424" y="326.6" font-size="14" font-weight="400" fill="#22201b">交換用のフォルダだけを共有</text>
+
+  <rect x="720" y="248" width="200" height="144" rx="8" fill="#ffffff" stroke="#22201b" stroke-width="2.5"/>
+  <text x="740" y="279" font-size="15" font-weight="700" fill="#22201b">家の LAN、</text>
+  <text x="740" y="300" font-size="15" font-weight="700" fill="#22201b">インターネット</text>
+  <text x="740" y="328" font-size="14" font-weight="400" fill="#22201b">区画からは絞る</text>
+  <text x="740" y="347.6" font-size="14" font-weight="400" fill="#22201b">（② のプロキシの規則を</text>
+  <text x="740" y="367.2" font-size="14" font-weight="400" fill="#22201b">通す）</text>
+
+  <path d="M220,162 L404,162" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+  <text x="312" y="156" text-anchor="middle" font-size="14" fill="#22201b">ISEKAI</text>
+
+  <path d="M528,224 L528,248" fill="none" stroke="#22201b" stroke-width="2" marker-end="url(#dsl-arrow)"/>
+  <text x="571" y="241" text-anchor="middle" font-size="14" fill="#22201b">起動・中継</text>
+
+  <path d="M652,320 L720,320" fill="none" stroke="#22201b" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#dsl-arrow)"/>
+  <text x="686" y="314" text-anchor="middle" font-size="14" fill="#22201b">絞る</text>
+
+  <path d="M652,162 L720,162" fill="none" stroke="#22201b" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#dsl-arrow)"/>
+  <text x="686" y="156" text-anchor="middle" font-size="14" fill="#22201b">貸さない</text>
+</svg>
