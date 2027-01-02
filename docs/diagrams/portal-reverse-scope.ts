@@ -21,8 +21,8 @@ export default () =>
       px: box({title: '② のうちプロキシ', body: '行き先の一覧、LAN への禁止\n同じ規則で判断する', tone: 'accent'}),
       base: box({title: '共通の土台', body: '出す側の規則、記録、止めるスイッチ（表示と操作は Companion）', tone: 'new'}),
       he: head('周辺：プラグイン、後から'),
-      hn: head('持たない：つなぐだけ'),
+      hn: head('持たない：別の計画で扱う'),
       edge: box({title: '② のうち家の LAN の機器、シリアル、USB', body: 'mDNS、Chromecast、プリンターの検出\n中心は「機器を名前で指定して通す」口だけ', tone: 'muted'}),
-      out: box({title: '③ PC そのものを貸す', body: '区画は Windows Sandbox などに任せる\nISEKAI は区画へ届く口だけ', tone: 'muted'}),
+      out: box({title: '③ PC そのものを貸す', body: '区画は Windows Sandbox などに任せる\nISEKAI は区画へ届く口だけ（別の PR）', tone: 'muted'}),
     }, {cols: [4, 4, 4], gap: 20, rowGap: 16}),
   );
