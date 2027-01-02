@@ -341,6 +341,13 @@ fn is_pending_closed(connection_id: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Put `connection_id` in [`pending_closed`] for `endpoint_id`. Idempotent.
+fn hold_pending_closed(connection_id: &str, endpoint_id: &str) {
+    if let Ok(mut pending) = pending_closed().lock() {
+        pending.insert(connection_id.to_owned(), endpoint_id.to_owned());
+    }
+}
+
 fn forget_pending_closed(connection_id: &str) {
     if let Ok(mut pending) = pending_closed().lock() {
         pending.remove(connection_id);
@@ -369,9 +376,8 @@ fn pending_closed_for(endpoint_id: &str) -> Vec<String> {
 /// neither is helped by holding on for two minutes. If the session goes
 /// first, the entry stays in [`pending_closed`] for the next one.
 fn report_closed_later(proxy: ProxyClient<MasqueH3Transport>, connection_id: String) {
-    if let Ok(mut pending) = pending_closed().lock() {
-        pending.insert(connection_id.clone(), proxy.endpoint_id().to_owned());
-    }
+    // Already in [`pending_closed`], put there by [`retire`] before the first
+    // try. Not put back: if it is gone, another session's flush sent it.
     tokio::spawn(async move {
         for (attempt, delay) in REPORT_CLOSED_RETRY_DELAYS.iter().enumerate() {
             tokio::time::sleep(*delay).await;
@@ -1582,11 +1588,24 @@ async fn attach(
 /// the proxy expires it — so the peer that just lost its leg goes on occupying
 /// the listener's for minutes, including against the replacement this is
 /// making room for.
+///
+/// **Pending before the first report, not after it fails** (Masahiro's review
+/// of #616). On a dead network the first report takes up to
+/// [`REPORT_CLOSED_TIMEOUT`] to fail; a new session whose first leg is up
+/// sooner than that (about 3.5 s for a switch back to Wi-Fi, #563) would find
+/// nothing pending, and the seat would stay taken until the lease expired.
+/// Held from the start, the next session finds it however early it comes up,
+/// and it survives the runtime going away in the middle of this. At worst the
+/// report is sent twice, and the second answer is one
+/// [`worth_reporting_closed_again`] stops on.
+///
+/// Returns whether the proxy answered the report (with anything), so the way
+/// out can skip sending more into a control-plane connection that is not.
 async fn retire(
     attachment: Attachment,
     proxy: &ProxyClient<MasqueH3Transport>,
     ended: &CancellationToken,
-) {
+) -> bool {
     let Attachment {
         connection,
         relay,
@@ -1603,23 +1622,34 @@ async fn retire(
         // revocation with a warning about the listener's leg staying
         // reserved, which is neither true nor the point.
         relay.close().await;
-        return;
+        return false;
     }
+    hold_pending_closed(&connection.connection_id, proxy.endpoint_id());
     let reported = tokio::time::timeout(
         REPORT_CLOSED_TIMEOUT,
         proxy.report_state(&connection.connection_id, "closed", &[]),
     )
     .await;
+    let answered = matches!(
+        reported,
+        Ok(Ok(_)) | Ok(Err(ProxyError::Problem { .. } | ProxyError::Decode(_)))
+    );
     match reported {
-        Ok(Ok(_)) => tracing::debug!(
-            connection_id = %connection.connection_id,
-            "reported the peer connection closed"
-        ),
-        Ok(Err(e)) if !worth_reporting_closed_again(&e) => tracing::warn!(
-            connection_id = %connection.connection_id,
-            "could not report the peer connection closed; the listener's leg \
-             stays reserved until the proxy expires it: {e}"
-        ),
+        Ok(Ok(_)) => {
+            forget_pending_closed(&connection.connection_id);
+            tracing::debug!(
+                connection_id = %connection.connection_id,
+                "reported the peer connection closed"
+            )
+        }
+        Ok(Err(e)) if !worth_reporting_closed_again(&e) => {
+            forget_pending_closed(&connection.connection_id);
+            tracing::warn!(
+                connection_id = %connection.connection_id,
+                "could not report the peer connection closed; the listener's leg \
+                 stays reserved until the proxy expires it: {e}"
+            )
+        }
         Ok(Err(e)) => {
             tracing::info!(
                 connection_id = %connection.connection_id,
@@ -1638,6 +1668,7 @@ async fn retire(
         }
     }
     relay.close().await;
+    answered
 }
 
 /// Own the session's attachment: replace it when its leg goes, and retire it
@@ -1790,10 +1821,16 @@ async fn supervise(
         stood_up = Instant::now();
         current = Some(replacement);
     }
-    if let Some(attachment) = current {
-        retire(attachment, &proxy, &ended).await;
-    }
-    if !ended.is_cancelled() {
+    // **No flush into a connection that just failed to answer** (Masahiro's
+    // review of #616): it would send the same report into the same dead
+    // connection and add another `REPORT_CLOSED_TIMEOUT` to the close, past
+    // the bounds `CLOSE_TIMEOUT` here and in `portal-client-ffi` are set
+    // from. What is pending stays for the next session either way.
+    let answered = match current {
+        Some(attachment) => retire(attachment, &proxy, &ended).await,
+        None => true,
+    };
+    if !ended.is_cancelled() && answered {
         flush_pending_closed(&proxy).await;
     }
     // Whether there was anything left to retire or not: what `close` waits for
