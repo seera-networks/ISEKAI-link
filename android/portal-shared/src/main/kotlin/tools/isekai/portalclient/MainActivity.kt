@@ -46,6 +46,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -200,10 +202,7 @@ private fun signInMismatchHint(e: Throwable): String? =
         // over -- so without this the Endpoint ID, and the other reading of
         // the same answer (a signature that really is bad), leave no trace.
         Log.w(TAG, "sign-in mismatch, answering with the hint: ${e.message}")
-        "this phone was set up with a different sign-in (an organization or a " +
-            "personal account). Sign out and sign in the same way as the first " +
-            "time, or clear this app's data (Settings > Apps > this app > " +
-            "Storage) to start over."
+        tr(R.string.sign_in_mismatch)
     } else {
         null
     }
@@ -224,15 +223,15 @@ private data class ShareLook(val color: Color, val label: String, val pulsing: B
 
 @Composable
 private fun shareLook(state: ShareService.State, route: ShareService.Route?): ShareLook = when (state) {
-    is ShareService.State.Off -> ShareLook(Color.Gray, "Not sharing", false)
-    is ShareService.State.Connecting -> ShareLook(Color.Gray, "Connecting...", true)
-    is ShareService.State.Stuck -> ShareLook(MaterialTheme.colorScheme.error, "Not connected", false)
+    is ShareService.State.Off -> ShareLook(Color.Gray, stringResource(R.string.share_not_sharing), false)
+    is ShareService.State.Connecting -> ShareLook(Color.Gray, stringResource(R.string.share_connecting), true)
+    is ShareService.State.Stuck -> ShareLook(MaterialTheme.colorScheme.error, stringResource(R.string.share_not_connected), false)
     is ShareService.State.Sharing -> when (route) {
-        ShareService.Route.DIRECT -> ShareLook(DirectGreen, "Connected directly", false)
-        ShareService.Route.RELAY -> ShareLook(RelayBlue, "Connected through a relay", false)
-        ShareService.Route.NONE -> ShareLook(MaterialTheme.colorScheme.error, "Connected, but no path is left", false)
+        ShareService.Route.DIRECT -> ShareLook(DirectGreen, stringResource(R.string.share_direct), false)
+        ShareService.Route.RELAY -> ShareLook(RelayBlue, stringResource(R.string.share_relay), false)
+        ShareService.Route.NONE -> ShareLook(MaterialTheme.colorScheme.error, stringResource(R.string.share_no_path), false)
         // Sharing has started; the core's first route is a moment behind.
-        null -> ShareLook(Color.Gray, "Connected", true)
+        null -> ShareLook(Color.Gray, stringResource(R.string.connected), true)
     }
 }
 
@@ -261,7 +260,7 @@ private fun ShareDot(look: ShareLook) {
 private fun ShareStatus(state: ShareService.State, route: ShareService.Route?, count: Int) {
     val look = shareLook(state, route)
     val label = if (state is ShareService.State.Off || count == 0) look.label
-        else look.label + " · " + if (count == 1) "1 service" else "$count services"
+        else look.label + " · " + pluralStringResource(R.plurals.service_count, count, count)
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -303,13 +302,13 @@ private fun CloseGlyph(color: Color) {
 private fun routeLine(route: PathStatus?, rttMs: Double?): String? {
     val where = when {
         route == null -> return null
-        route.onRelay -> if (route.relay == null) "no route" else "relay"
-        else -> "direct"
+        route.onRelay -> if (route.relay == null) tr(R.string.route_no_route) else tr(R.string.route_relay)
+        else -> tr(R.string.route_direct)
     }
     // **Said even without a number.** The route is the part a person can act
     // on (a direct path means the relay is out of the way); the round trip is
     // sampled every few seconds, so it arrives after the route does.
-    return if (rttMs == null) where else "$where -- ${rttMs.toInt()} ms"
+    return if (rttMs == null) where else tr(R.string.route_with_rtt, where, rttMs.toInt())
 }
 
 /**
@@ -356,13 +355,11 @@ private const val NETWORK_CHANGE_BLAME_MS = 15_000L
  * exception goes to logcat.
  */
 private fun chatFailureText(e: Exception, networkJustChanged: Boolean): String = when {
-    e is SocketTimeoutException -> "The server took too long to reply. Try sending your message again."
+    e is SocketTimeoutException -> tr(R.string.chat_fail_timeout)
     networkJustChanged && (e is IOException || e is JSONException) ->
-        "The phone changed networks and this reply was cut off. Reconnecting automatically. " +
-            "Send your message again when the status says Connected."
+        tr(R.string.chat_fail_network_changed)
     e is IOException ->
-        "The connection to the server was lost and this reply didn't finish. " +
-            "Send your message again when the status says Connected."
+        tr(R.string.chat_fail_lost)
     else -> e.message ?: e.toString()
 }
 
@@ -711,7 +708,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     // what makes "this is not the server I am looking at" something a person
     // can notice, and re-pairing the obvious next move.
     var status by remember {
-        mutableStateOf(if (pairedEndpoint.isEmpty()) "" else "Paired with $pairedEndpoint")
+        mutableStateOf(if (pairedEndpoint.isEmpty()) "" else tr(R.string.paired_with, pairedEndpoint))
     }
     var statusIsError by remember { mutableStateOf(false) }
 
@@ -734,7 +731,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             paired = false
             config = config.copy(expectedEndpoint = "")
             // Nor is "Paired with <the old server>" left on screen (#532).
-            status = "This app is a new Endpoint now: pair with your server again."
+            status = tr(R.string.new_endpoint_pair_again)
             statusIsError = false
         }
     }
@@ -762,7 +759,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     val forked = found.filter { it.pairAgain }
                     if (forked.isNotEmpty()) {
                         statusIsError = true
-                        status = forked.joinToString("\n") { "Pair with ${it.endpoint} again: ${it.detail}" }
+                        status = forked.joinToString("\n") { tr(R.string.pair_again_detail, it.endpoint, it.detail) }
                     }
                 } finally {
                     crossChecking.set(false)
@@ -833,7 +830,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         }
         val listed = runCatching { withContext(Dispatchers.IO) { listModels(port, backend) } }
         models = listed.getOrDefault(emptyList())
-        modelsError = listed.exceptionOrNull()?.let { "Could not list models: ${it.message}" }
+        modelsError = listed.exceptionOrNull()?.let { tr(R.string.models_list_failed, it.message ?: it.toString()) }
         // Keep the saved choice if the server still has it, else the default
         // if it has that, else the first one it lists. An empty or failed list
         // leaves `model` alone: Send then says what the server answered.
@@ -944,7 +941,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             adoptedAt = SystemClock.elapsedRealtime()
             localPort = s.localPort().toInt()
             statusIsError = false
-            status = "Connected -- forwarding to \"${backend.service}\" on 127.0.0.1:${localPort}"
+            status = tr(R.string.connected_forwarding, backend.service, localPort ?: 0)
             return Attempt.Connected
         } catch (e: CancellationException) {
             // Not a failure of the connect, and not the retry loop's business:
@@ -956,7 +953,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // Nothing out here will fix this one, so the retry stops and the
             // message stays put instead of being overwritten every few seconds.
             statusIsError = true
-            status = "$reason failed: ${e.message}"
+            status = tr(R.string.attempt_failed, reason, e.message ?: e.toString())
             return Attempt.GiveUp
         } catch (e: PortalException.PairAgain) {
             // The server cannot be held to the key kept for it (a forked or
@@ -964,12 +961,12 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // before). It says the same every time until it is paired again,
             // which starts its record over -- so stop, as for AuthError.
             statusIsError = true
-            status = "$reason failed: ${e.message}\nPair with the server again to go on."
+            status = tr(R.string.attempt_failed_pair_again, reason, e.message ?: e.toString())
             return Attempt.GiveUp
         } catch (e: Exception) {
             statusIsError = true
             val hint = signInMismatchHint(e)
-            status = "$reason failed: ${hint ?: e.message}"
+            status = tr(R.string.attempt_failed, reason, hint ?: e.message ?: e.toString())
             // Retrying cannot fix a sign-in mismatch, so stop, as for AuthError.
             return if (hint != null) Attempt.GiveUp else Attempt.Failed
         } finally {
@@ -1016,7 +1013,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // whole backoff with a working network -- the symptom this change
             // exists to remove, just time-boxed.
             val waking = wakeRetry
-            val outcome = connectSession(if (attempt == 0) "Connect" else "Reconnect")
+            val outcome = connectSession(if (attempt == 0) tr(R.string.reason_connect) else tr(R.string.reason_reconnect))
             if (outcome == Attempt.Connected) break
             // Kept, because the countdown below is about to overwrite it in
             // this same continuation -- so without this the failure never
@@ -1040,7 +1037,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 minOf(attempt - 1, RECONNECT_BACKOFF_MS.lastIndex)
             ]
             statusIsError = false
-            status = "Reconnecting in ${wait / 1000}s... ($why)"
+            status = tr(R.string.reconnecting_in, (wait / 1000).toInt(), why)
             // A network arriving is reason to stop waiting -- that wait is the
             // only thing left between a returning network and a working tunnel.
             // Raced against the delay rather than cancelling this effect on it:
@@ -1109,7 +1106,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     lastNetworkChangeMs = SystemClock.elapsedRealtime()
                     val old = session ?: return@launch
                     statusIsError = false
-                    status = "Network changed -- reconnecting..."
+                    status = tr(R.string.network_changed_reconnecting)
                     session = null
                     localPort = null
                     // Best-effort: the old session's transport is almost
@@ -1179,7 +1176,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // genuinely end of its own accord in the same window.)
             if (!wanted) continue
             statusIsError = false
-            status = "Session ended (${event.detail}) -- reconnecting..."
+            status = tr(R.string.session_ended_reconnecting, event.detail)
             if (liveAttempt == event.attempt) {
                 val ending = session
                 session = null
@@ -1350,12 +1347,14 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 // A standing grant now -- no listener id to show;
                 // the server's Endpoint ID is what a restart
                 // cannot invalidate.
-                val next = if (isCompanionApp) " You can now tap Start sharing." else ""
-                status = "Paired just now with ${updated.expectedEndpoint}.$next" +
-                    if (kept) "" else " (Could not be saved -- this app will ask to pair again next launch.)"
+                val done = tr(
+                    if (isCompanionApp) R.string.paired_now_companion else R.string.paired_now,
+                    updated.expectedEndpoint,
+                )
+                status = if (kept) done else done + " " + tr(R.string.pair_not_saved)
             } catch (e: Exception) {
                 statusIsError = true
-                status = "Pair failed: ${signInMismatchHint(e) ?: e.message}"
+                status = tr(R.string.pair_failed, signInMismatchHint(e) ?: e.message ?: e.toString())
             } finally {
                 busy = false
             }
@@ -1387,7 +1386,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // it, and saying so is what tells the person it
             // stopped.
             statusIsError = false
-            status = "Disconnected"
+            status = tr(R.string.disconnected)
             return
         }
         busy = true
@@ -1402,7 +1401,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             session = null
             localPort = null
             statusIsError = false
-            status = "Disconnected"
+            status = tr(R.string.disconnected)
             busy = false
         }
     }
@@ -1463,40 +1462,40 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         if (pairDialog) {
             AlertDialog(
                 onDismissRequest = { pairDialog = false },
-                title = { Text("Pair with a server") },
+                title = { Text(stringResource(R.string.pair_title)) },
                 text = {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text("Enter the pairing code from your server.", style = MaterialTheme.typography.bodyMedium)
-                        LabeledField("Pairing code", pairingCode, enabled = session == null) { pairingCode = it }
+                        Text(stringResource(R.string.pair_body), style = MaterialTheme.typography.bodyMedium)
+                        LabeledField(stringResource(R.string.pairing_code), pairingCode, enabled = session == null) { pairingCode = it }
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { pairDialog = false; pair() }, enabled = canPair) { Text("Pair") }
+                    TextButton(onClick = { pairDialog = false; pair() }, enabled = canPair) { Text(stringResource(R.string.pair_button)) }
                 },
-                dismissButton = { TextButton(onClick = { pairDialog = false }) { Text("Cancel") } },
+                dismissButton = { TextButton(onClick = { pairDialog = false }) { Text(stringResource(R.string.cancel)) } },
             )
         }
 
         if (tokenDialog) {
             AlertDialog(
                 onDismissRequest = { tokenDialog = false },
-                title = { Text("Access token") },
+                title = { Text(stringResource(R.string.access_token_title)) },
                 text = {
-                    LabeledField("Auth0 access token (fallback, only used when not signed in)", manualToken) {
+                    LabeledField(stringResource(R.string.access_token_label), manualToken) {
                         manualToken = it
                     }
                 },
-                confirmButton = { TextButton(onClick = { tokenDialog = false }) { Text("Done") } },
+                confirmButton = { TextButton(onClick = { tokenDialog = false }) { Text(stringResource(R.string.done)) } },
             )
         }
 
         if (idDialog) {
             AlertDialog(
                 onDismissRequest = { idDialog = false },
-                title = { Text("This phone's Endpoint ID") },
+                title = { Text(stringResource(R.string.endpoint_id_title)) },
                 text = {
                     Text(
-                        if (openError != null) "None: this app's Endpoint key could not be opened." else endpointId,
+                        if (openError != null) stringResource(R.string.endpoint_id_none) else endpointId,
                         style = MaterialTheme.typography.bodySmall,
                     )
                 },
@@ -1508,9 +1507,9 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                             idDialog = false
                         },
                         enabled = endpointId.isNotEmpty(),
-                    ) { Text("Copy") }
+                    ) { Text(stringResource(R.string.copy)) }
                 },
-                dismissButton = { TextButton(onClick = { idDialog = false }) { Text("Close") } },
+                dismissButton = { TextButton(onClick = { idDialog = false }) { Text(stringResource(R.string.close)) } },
             )
         }
 
@@ -1527,7 +1526,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         KeyHistorySection(config, endpointId, signedIn = authTokens != null) { currentAuth0Token() }
                     }
                 },
-                confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text("Close") } },
+                confirmButton = { TextButton(onClick = { keyHistoryDialog = false }) { Text(stringResource(R.string.close)) } },
             )
         }
 
@@ -1540,7 +1539,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         UsageStatsSection()
                     }
                 },
-                confirmButton = { TextButton(onClick = { usageDialog = false }) { Text("Close") } },
+                confirmButton = { TextButton(onClick = { usageDialog = false }) { Text(stringResource(R.string.close)) } },
             )
         }
     }
@@ -1548,22 +1547,22 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
     val accountMenu: @Composable ColumnScope.(extra: @Composable ColumnScope.() -> Unit) -> Unit = { extra ->
         if (authTokens != null) {
             DropdownMenuItem(
-                text = { Text("Sign out") },
+                text = { Text(stringResource(R.string.menu_sign_out)) },
                 onClick = { menuOpen = false; authStore.signOut() },
             )
         } else {
             DropdownMenuItem(
-                text = { Text("Sign in with Auth0") },
+                text = { Text(stringResource(R.string.menu_sign_in_auth0)) },
                 enabled = !authWorking,
                 onClick = { menuOpen = false; signIn() },
             )
             DropdownMenuItem(
-                text = { Text("Use an access token…") },
+                text = { Text(stringResource(R.string.menu_use_token)) },
                 onClick = { menuOpen = false; tokenDialog = true },
             )
         }
         DropdownMenuItem(
-            text = { Text("Pair with a code…") },
+            text = { Text(stringResource(R.string.menu_pair_code)) },
             // Re-pairing replaces the Endpoint a live session is
             // using; Disconnect first, as the field always required.
             enabled = session == null,
@@ -1571,15 +1570,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         )
         extra()
         DropdownMenuItem(
-            text = { Text("This phone's Endpoint ID") },
+            text = { Text(stringResource(R.string.endpoint_id_title)) },
             onClick = { menuOpen = false; idDialog = true },
         )
         DropdownMenuItem(
-            text = { Text("Key history") },
+            text = { Text(stringResource(R.string.key_history)) },
             onClick = { menuOpen = false; keyHistoryDialog = true },
         )
         DropdownMenuItem(
-            text = { Text("Usage statistics") },
+            text = { Text(stringResource(R.string.usage_statistics)) },
             onClick = { menuOpen = false; usageDialog = true },
         )
         DropdownMenuItem(
@@ -1609,10 +1608,10 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // as in LocalLine.
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 val (dot, headline) = when {
-                    openError != null -> MaterialTheme.colorScheme.error to "Endpoint key could not be opened"
-                    !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
-                    !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
-                    else -> IsekaiColors.Ok to "Signed in · paired"
+                    openError != null -> MaterialTheme.colorScheme.error to stringResource(R.string.key_open_failed_headline)
+                    !canAuthenticate -> MaterialTheme.colorScheme.outline to stringResource(R.string.not_signed_in)
+                    !paired -> MaterialTheme.colorScheme.outline to stringResource(R.string.not_paired)
+                    else -> IsekaiColors.Ok to stringResource(R.string.signed_in_paired)
                 }
                 Box(Modifier.weight(1f).glass()) {
                     Row(
@@ -1625,16 +1624,16 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         when {
                             openError != null -> {}
                             !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
-                                Text(if (authWorking) "Signing in…" else "Sign in")
+                                Text(if (authWorking) stringResource(R.string.signing_in) else stringResource(R.string.sign_in))
                             }
-                            !paired -> Button(onClick = { pairDialog = true }) { Text("Pair…") }
+                            !paired -> Button(onClick = { pairDialog = true }) { Text(stringResource(R.string.pair_ellipsis)) }
                         }
                     }
                 }
                 Box {
                     TextButton(
                         onClick = { menuOpen = true },
-                        modifier = Modifier.semantics { contentDescription = "Account, pairing and keys" },
+                        modifier = Modifier.semantics { contentDescription = tr(R.string.cd_account_menu) },
                     ) {
                         Text("⋮", style = MaterialTheme.typography.titleLarge)
                     }
@@ -1832,18 +1831,18 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             // The Chats panel; a swipe from the left edge opens it too.
             IconButton(
                 onClick = { scope.launch { drawerState.open() } },
-                modifier = Modifier.semantics { contentDescription = "Chats" },
+                modifier = Modifier.semantics { contentDescription = tr(R.string.chats) },
             ) {
                 Text("☰", style = MaterialTheme.typography.titleLarge)
             }
             val (dot, headline) = when {
                 // First: nothing below it works until the key opens (#530).
-                openError != null -> MaterialTheme.colorScheme.error to "Endpoint key could not be opened"
-                !canAuthenticate -> MaterialTheme.colorScheme.outline to "Not signed in"
-                !paired -> MaterialTheme.colorScheme.outline to "Not paired with a server"
-                session != null -> IsekaiColors.Ok to "Connected"
-                wanted || connecting -> IsekaiColors.Pending to "Connecting…"
-                else -> MaterialTheme.colorScheme.outline to "Not connected"
+                openError != null -> MaterialTheme.colorScheme.error to stringResource(R.string.key_open_failed_headline)
+                !canAuthenticate -> MaterialTheme.colorScheme.outline to stringResource(R.string.not_signed_in)
+                !paired -> MaterialTheme.colorScheme.outline to stringResource(R.string.not_paired)
+                session != null -> IsekaiColors.Ok to stringResource(R.string.connected)
+                wanted || connecting -> IsekaiColors.Pending to stringResource(R.string.connecting_ellipsis)
+                else -> MaterialTheme.colorScheme.outline to stringResource(R.string.share_not_connected)
             }
             Box(Modifier.weight(1f).glass(strong = true)) {
                 Row(
@@ -1857,12 +1856,12 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         // The way out is offered just below the panel.
                         openError != null -> {}
                         !canAuthenticate -> Button(onClick = { signIn() }, enabled = !authWorking) {
-                            Text(if (authWorking) "Signing in…" else "Sign in")
+                            Text(if (authWorking) stringResource(R.string.signing_in) else stringResource(R.string.sign_in))
                         }
-                        !paired -> Button(onClick = { pairDialog = true }) { Text("Pair…") }
+                        !paired -> Button(onClick = { pairDialog = true }) { Text(stringResource(R.string.pair_ellipsis)) }
                         session != null || wanted ->
-                            OutlinedButton(onClick = { disconnect() }, enabled = canDisconnect) { Text("Disconnect") }
-                        else -> Button(onClick = { connect() }, enabled = canConnect) { Text("Connect") }
+                            OutlinedButton(onClick = { disconnect() }, enabled = canDisconnect) { Text(stringResource(R.string.disconnect)) }
+                        else -> Button(onClick = { connect() }, enabled = canConnect) { Text(stringResource(R.string.connect)) }
                     }
                 }
             }
@@ -1872,18 +1871,18 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                 }
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
-                        text = { Text("New chat") },
+                        text = { Text(stringResource(R.string.new_chat)) },
                         enabled = canSwitchChat && chatLog.isNotEmpty(),
                         onClick = { menuOpen = false; startNewChat() },
                     )
                     HorizontalDivider()
                     accountMenu {
                         DropdownMenuItem(
-                            text = { Text("Service and model") },
+                            text = { Text(stringResource(R.string.service_and_model)) },
                             onClick = { menuOpen = false; modelDialog = true },
                         )
                         DropdownMenuItem(
-                            text = { Text("Connection details") },
+                            text = { Text(stringResource(R.string.connection_details)) },
                             onClick = { menuOpen = false; detailsDialog = true },
                         )
                     }
@@ -1915,7 +1914,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         // message in that chat makes up for the one that failed.
         if (chatSaveFailed) {
             Text(
-                "A chat could not be saved on this phone. Check the free space.",
+                stringResource(R.string.chat_save_failed),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
@@ -1931,7 +1930,7 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         ) {
             if (chatLog.isEmpty()) {
                 Text(
-                    if (localPort == null) "Connect to your server to start chatting." else "Ask $model something.",
+                    if (localPort == null) stringResource(R.string.chat_empty_connect) else stringResource(R.string.chat_empty_ask, model),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1951,15 +1950,15 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
             OutlinedTextField(
                 value = prompt,
                 onValueChange = { prompt = it },
-                label = { Text("Prompt") },
+                label = { Text(stringResource(R.string.prompt_label)) },
                 modifier = Modifier.weight(1f),
                 singleLine = true,
                 enabled = localPort != null && !busy,
             )
             if (replyJob != null) {
-                Button(onClick = { stopReply() }) { Text("Stop") }
+                Button(onClick = { stopReply() }) { Text(stringResource(R.string.stop)) }
             } else {
-                Button(onClick = { send() }, enabled = canSend) { Text("Send") }
+                Button(onClick = { send() }, enabled = canSend) { Text(stringResource(R.string.send)) }
             }
         }
     }
@@ -1969,37 +1968,37 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
         var newTitle by remember(chat.id) { mutableStateOf(if (chat.id == chatId) chatTitle.ifBlank { chat.displayTitle } else chat.displayTitle) }
         AlertDialog(
             onDismissRequest = { renaming = null },
-            title = { Text("Rename chat") },
-            text = { LabeledField("Name", newTitle) { newTitle = it } },
+            title = { Text(stringResource(R.string.rename_chat)) },
+            text = { LabeledField(stringResource(R.string.name_label), newTitle) { newTitle = it } },
             confirmButton = {
                 TextButton(
                     onClick = { renameChat(chat, newTitle); renaming = null },
                     enabled = newTitle.isNotBlank(),
-                ) { Text("Rename") }
+                ) { Text(stringResource(R.string.rename)) }
             },
-            dismissButton = { TextButton(onClick = { renaming = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { renaming = null }) { Text(stringResource(R.string.cancel)) } },
         )
     }
 
     deleting?.let { chat ->
         AlertDialog(
             onDismissRequest = { deleting = null },
-            title = { Text("Delete chat?") },
-            text = { Text("\"${chat.displayTitle}\" will be removed from this phone.") },
+            title = { Text(stringResource(R.string.delete_chat_q)) },
+            text = { Text(stringResource(R.string.delete_chat_body, chat.displayTitle)) },
             confirmButton = {
-                TextButton(onClick = { deleteChat(chat); deleting = null }) { Text("Delete") }
+                TextButton(onClick = { deleteChat(chat); deleting = null }) { Text(stringResource(R.string.delete)) }
             },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text(stringResource(R.string.cancel)) } },
         )
     }
 
     if (modelDialog) {
         AlertDialog(
             onDismissRequest = { modelDialog = false },
-            title = { Text("Service and model") },
+            title = { Text(stringResource(R.string.service_and_model)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Service", style = MaterialTheme.typography.titleSmall)
+                    Text(stringResource(R.string.service), style = MaterialTheme.typography.titleSmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         for (b in Backend.entries) {
                             FilterChip(
@@ -2018,20 +2017,20 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     }
                     if (wanted) {
                         Text(
-                            "Disconnect to switch service.",
+                            stringResource(R.string.disconnect_to_switch),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Text("Model", style = MaterialTheme.typography.titleSmall)
+                    Text(stringResource(R.string.model), style = MaterialTheme.typography.titleSmall)
                     when {
                         localPort == null -> Text(
-                            "Connect to see the server's models.",
+                            stringResource(R.string.connect_to_see_models),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         models.isEmpty() -> Text(
-                            modelsError ?: "No models listed.",
+                            modelsError ?: stringResource(R.string.no_models),
                             style = MaterialTheme.typography.bodySmall,
                             color = if (modelsError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -2056,14 +2055,14 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { modelDialog = false }) { Text("Done") } },
+            confirmButton = { TextButton(onClick = { modelDialog = false }) { Text(stringResource(R.string.done)) } },
         )
     }
 
     if (detailsDialog) {
         AlertDialog(
             onDismissRequest = { detailsDialog = false },
-            title = { Text("Connection details") },
+            title = { Text(stringResource(R.string.connection_details)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     // **Only while the session it describes is the live one.**
@@ -2075,11 +2074,11 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                     val live = routeLine(route, rttMs)
                         ?.takeIf { session != null && newsAttempt == liveAttempt }
                     Text(
-                        "Path: " + (live ?: "not connected"),
+                        stringResource(R.string.details_path, live ?: stringResource(R.string.not_connected_lower)),
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Text("Service: ${backend.service}", style = MaterialTheme.typography.bodyMedium)
-                    if (localPort != null) Text("Model: $model", style = MaterialTheme.typography.bodyMedium)
+                    Text(stringResource(R.string.details_service, backend.service), style = MaterialTheme.typography.bodyMedium)
+                    if (localPort != null) Text(stringResource(R.string.details_model, model), style = MaterialTheme.typography.bodyMedium)
                     if (status.isNotBlank()) {
                         Text(
                             status,
@@ -2088,13 +2087,13 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
                         )
                     }
                     Text(
-                        if (config.expectedEndpoint.isNotEmpty()) "Server: ${config.expectedEndpoint}" else "Server: not paired",
+                        if (config.expectedEndpoint.isNotEmpty()) stringResource(R.string.details_server, config.expectedEndpoint) else stringResource(R.string.details_server_not_paired),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             },
-            confirmButton = { TextButton(onClick = { detailsDialog = false }) { Text("Close") } },
+            confirmButton = { TextButton(onClick = { detailsDialog = false }) { Text(stringResource(R.string.close)) } },
         )
     }
 
@@ -2116,33 +2115,30 @@ fun PortalScreen(keyFile: File, pairedFile: File) {
 private fun EndpointOpenProblem(why: String, onTryAgain: () -> Unit, onStartNew: () -> Unit) {
     var confirming by remember { mutableStateOf(false) }
     Text(
-        "This app's Endpoint key could not be opened: $why",
+        stringResource(R.string.key_open_problem, why),
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.error,
     )
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-        Button(onClick = onTryAgain) { Text("Try again") }
-        OutlinedButton(onClick = { confirming = true }) { Text("Start as a new Endpoint") }
+        Button(onClick = onTryAgain) { Text(stringResource(R.string.try_again)) }
+        OutlinedButton(onClick = { confirming = true }) { Text(stringResource(R.string.start_new_endpoint)) }
     }
     if (confirming) {
         AlertDialog(
             onDismissRequest = { confirming = false },
-            title = { Text("Start as a new Endpoint?") },
+            title = { Text(stringResource(R.string.start_new_endpoint_q)) },
             text = {
                 Text(
-                    "The key file that would not open is deleted, with its key history, and this " +
-                        "app makes a new key: a new Endpoint, with a new ID. Your server has to " +
-                        "be paired with again. If the key can be put back from somewhere, do " +
-                        "that and tap Try again instead.",
+                    stringResource(R.string.start_new_endpoint_body),
                 )
             },
             confirmButton = {
                 TextButton(onClick = {
                     confirming = false
                     onStartNew()
-                }) { Text("Start over", color = MaterialTheme.colorScheme.error) }
+                }) { Text(stringResource(R.string.start_over), color = MaterialTheme.colorScheme.error) }
             },
-            dismissButton = { TextButton(onClick = { confirming = false }) { Text("Cancel") } },
+            dismissButton = { TextButton(onClick = { confirming = false }) { Text(stringResource(R.string.cancel)) } },
         )
     }
 }
@@ -2303,34 +2299,32 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
     if (askAboutRestriction) {
         AlertDialog(
             onDismissRequest = { askAboutRestriction = false },
-            title = { Text("Allow background use first") },
+            title = { Text(stringResource(R.string.bg_title)) },
             text = {
                 Text(
-                    "Android is restricting ${context.getString(R.string.app_name)} in the background, so sharing would stop soon " +
-                        "after you leave this screen. In App info, open Battery and choose Unrestricted."
+                    stringResource(R.string.bg_body_ask, stringResource(R.string.app_name))
                 )
             },
             confirmButton = {
-                TextButton(onClick = { askAboutRestriction = false; openAppInfo() }) { Text("Open App info") }
+                TextButton(onClick = { askAboutRestriction = false; openAppInfo() }) { Text(stringResource(R.string.open_app_info)) }
             },
             dismissButton = {
-                TextButton(onClick = { askAboutRestriction = false; beginSharing() }) { Text("Start anyway") }
+                TextButton(onClick = { askAboutRestriction = false; beginSharing() }) { Text(stringResource(R.string.start_anyway)) }
             },
         )
     }
 
-    Text("Share with other apps", style = MaterialTheme.typography.titleMedium)
+    Text(stringResource(R.string.share_heading), style = MaterialTheme.typography.titleMedium)
     Text(
-        "Each service is kept on this phone at 127.0.0.1, for other apps to use. " +
-            "Any app on the phone can reach them while sharing is on.",
+        stringResource(R.string.share_body),
         style = MaterialTheme.typography.bodySmall,
     )
     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Button(
             onClick = { if (restricted) askAboutRestriction = true else beginSharing() },
             enabled = !on && paired && signedIn && canShare,
-        ) { Text("Start sharing") }
-        Button(onClick = { ShareService.stop(context) }, enabled = on) { Text("Stop") }
+        ) { Text(stringResource(R.string.start_sharing)) }
+        Button(onClick = { ShareService.stop(context) }, enabled = on) { Text(stringResource(R.string.stop)) }
     }
     ShareStatus(state, route, entries.size)
     when (val s = state) {
@@ -2339,7 +2333,7 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
         else -> {}
     }
     if (!signedIn) {
-        Text("Sharing needs an Auth0 sign-in (the fallback token is not enough).", style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.share_needs_auth0), style = MaterialTheme.typography.bodySmall)
     }
 
     // One line per service: how it is connected, its address, copy, remove.
@@ -2365,12 +2359,12 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
                             context.getSystemService(ClipboardManager::class.java)
                                 ?.setPrimaryClip(ClipData.newPlainText("Server address", address))
                         },
-                        modifier = Modifier.semantics { contentDescription = "Copy the address for ${e.service}" },
+                        modifier = Modifier.semantics { contentDescription = tr(R.string.cd_copy_address, e.service) },
                     ) { CopyGlyph(IsekaiColors.Mint) }
                     IconButton(
                         onClick = { save(entries.filterNot { it == e }) },
                         enabled = !on,
-                        modifier = Modifier.semantics { contentDescription = "Remove ${e.service}" },
+                        modifier = Modifier.semantics { contentDescription = tr(R.string.cd_remove, e.service) },
                     ) { CloseGlyph(if (on) IsekaiColors.TextFaint.copy(alpha = 0.5f) else IsekaiColors.TextMuted) }
                 }
                 HorizontalDivider(color = divider)
@@ -2383,7 +2377,7 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
         OutlinedTextField(
             value = newService,
             onValueChange = { newService = it },
-            label = { Text("Service") },
+            label = { Text(stringResource(R.string.service)) },
             modifier = Modifier.weight(1f),
             singleLine = true,
             enabled = !on,
@@ -2392,7 +2386,7 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
         OutlinedTextField(
             value = newPortText,
             onValueChange = { v -> newPortText = v.filter(Char::isDigit).take(5) },
-            label = { Text("Port") },
+            label = { Text(stringResource(R.string.port)) },
             modifier = Modifier.width(88.dp),
             singleLine = true,
             enabled = !on,
@@ -2406,32 +2400,31 @@ private fun ShareSection(paired: Boolean, signedIn: Boolean) {
                 newPortText = nextFreePort(next).toString()
             },
             enabled = !on && canAdd,
-        ) { Text("Add") }
+        ) { Text(stringResource(R.string.add)) }
     }
     when {
-        on -> Text("To add or remove a service, press Stop first.", style = MaterialTheme.typography.bodySmall)
-        portTaken -> Text("Port $newPort is already used by another service.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        serviceTaken -> Text("\"${newService.trim()}\" is already on the list.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-        newPortText.isNotEmpty() && newPort == null -> Text("Use a port from 1024 to 65535.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        on -> Text(stringResource(R.string.stop_first), style = MaterialTheme.typography.bodySmall)
+        portTaken -> Text(stringResource(R.string.port_taken, newPort ?: 0), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        serviceTaken -> Text(stringResource(R.string.service_taken, newService.trim()), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        newPortText.isNotEmpty() && newPort == null -> Text(stringResource(R.string.port_range), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     }
 
     if (stopped) {
         Text(
-            "Sharing stopped: Android ended it while ${context.getString(R.string.app_name)} was in the background.",
+            stringResource(R.string.share_stopped_bg, stringResource(R.string.app_name)),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
-        TextButton(onClick = { ShareService.acknowledgeStopped(context); resumes++ }) { Text("Dismiss") }
+        TextButton(onClick = { ShareService.acknowledgeStopped(context); resumes++ }) { Text(stringResource(R.string.dismiss)) }
     }
     if (restricted) {
         Text(
-            "Android is restricting ${context.getString(R.string.app_name)} in the background, so sharing stops soon after you " +
-                "leave this screen. In App info, open Battery and choose Unrestricted.",
+            stringResource(R.string.bg_body_restricted, stringResource(R.string.app_name)),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
     }
-    TextButton(onClick = openAppInfo) { Text(if (restricted) "Open App info" else "Battery settings") }
+    TextButton(onClick = openAppInfo) { Text(if (restricted) stringResource(R.string.open_app_info) else stringResource(R.string.battery_settings)) }
 }
 
 /** Mirrors cameraclient's `LabeledField`, for the same consistent field look. */
@@ -2512,25 +2505,24 @@ private fun KeyHistorySection(
                         staged.delete()
                     }
                 }
-                "Saved the sealed next key. Keep it, and the password, off this phone."
+                tr(R.string.kh_saved)
             }
         }
 
-    Text("Key history", style = MaterialTheme.typography.titleSmall)
+    Text(stringResource(R.string.key_history), style = MaterialTheme.typography.titleSmall)
     val current = view ?: run {
-        Text("Reading…", style = MaterialTheme.typography.bodySmall)
+        Text(stringResource(R.string.reading), style = MaterialTheme.typography.bodySmall)
         return
     }
     Text(current.status, style = MaterialTheme.typography.bodySmall)
     current.rotation?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
     if (current.keyed && current.unissued) {
         Text(
-            "Choose a password for this phone's next key. It is needed to replace the key one day, " +
-                "and cannot be recovered: write it down.",
+            stringResource(R.string.kh_choose_password),
             style = MaterialTheme.typography.bodySmall,
         )
-        PasswordField("Password", password) { password = it }
-        PasswordField("Password again", again) { again = it }
+        PasswordField(stringResource(R.string.password), password) { password = it }
+        PasswordField(stringResource(R.string.password_again), again) { again = it }
         Button(
             onClick = {
                 val (first, second) = password to again
@@ -2538,13 +2530,13 @@ private fun KeyHistorySection(
                 again = ""
                 act {
                     withContext(Dispatchers.IO) { issueKeyHistory(first, second) }
-                    "Issued. Save the sealed next key and keep it, with the password, off this phone."
+                    tr(R.string.kh_issued)
                 }
             },
             enabled = !busy && password.isNotEmpty() && again.isNotEmpty(),
-        ) { Text("Issue key history") }
+        ) { Text(stringResource(R.string.kh_issue)) }
     } else if (current.held) {
-        PasswordField("Password", password) { password = it }
+        PasswordField(stringResource(R.string.password), password) { password = it }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(
                 onClick = {
@@ -2553,9 +2545,9 @@ private fun KeyHistorySection(
                     act { withContext(Dispatchers.IO) { checkKeyHistoryPassword(typed) } }
                 },
                 enabled = !busy && password.isNotEmpty(),
-            ) { Text("Check password") }
+            ) { Text(stringResource(R.string.kh_check_password)) }
             Button(onClick = { saveSealed.launch("isekai-next-key.json") }, enabled = !busy) {
-                Text("Save sealed next key")
+                Text(stringResource(R.string.kh_save_sealed))
             }
         }
         if (current.refused) {
@@ -2567,10 +2559,10 @@ private fun KeyHistorySection(
                     }
                 },
                 enabled = !busy,
-            ) { Text("Send again") }
+            ) { Text(stringResource(R.string.send_again)) }
         }
     }
-    if (busy) Text("Working…", style = MaterialTheme.typography.bodySmall)
+    if (busy) Text(stringResource(R.string.working), style = MaterialTheme.typography.bodySmall)
     said?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 }
 

@@ -1,5 +1,6 @@
 package tools.isekai.portalclient
 
+import androidx.compose.ui.res.stringResource
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -65,18 +66,18 @@ internal fun ChatsPanel(
         modifier = Modifier.padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        Text("Chats", style = MaterialTheme.typography.titleLarge)
-        Button(onClick = onNewChat, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text("+ New chat") }
+        Text(stringResource(R.string.chats), style = MaterialTheme.typography.titleLarge)
+        Button(onClick = onNewChat, enabled = enabled, modifier = Modifier.fillMaxWidth()) { Text(stringResource(R.string.new_chat_plus)) }
         if (!enabled) {
             Text(
-                "Wait for the reply to finish, or Stop it, to switch chats.",
+                stringResource(R.string.chats_wait),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         if (chats.isEmpty()) {
             Text(
-                "Your chats are saved here, on this phone only.",
+                stringResource(R.string.chats_saved_here),
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -116,8 +117,8 @@ private fun ChatRow(
             .background(if (current) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
             .semantics {
                 selected = current
-                onClick(label = "Open") { if (enabled) onOpen(); enabled }
-                onLongClick(label = "Rename or delete") { menuOpen = true; true }
+                onClick(label = tr(R.string.a11y_open)) { if (enabled) onOpen(); enabled }
+                onLongClick(label = tr(R.string.a11y_rename_or_delete)) { menuOpen = true; true }
             }
             .pointerInput(enabled, chat) {
                 detectTapGestures(
@@ -150,16 +151,16 @@ private fun ChatRow(
         Box {
             IconButton(
                 onClick = { menuOpen = true },
-                modifier = Modifier.semantics { contentDescription = "More for $title" },
+                modifier = Modifier.semantics { contentDescription = tr(R.string.cd_more_for, title) },
             ) { Text("⋮", style = MaterialTheme.typography.titleMedium) }
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                DropdownMenuItem(text = { Text("Rename") }, onClick = { menuOpen = false; onRename() })
+                DropdownMenuItem(text = { Text(stringResource(R.string.rename)) }, onClick = { menuOpen = false; onRename() })
                 // Not the chat whose reply is still being written (#557 review).
                 val canDelete = enabled || !current
                 DropdownMenuItem(
                     text = {
                         Text(
-                            if (canDelete) "Delete" else "Delete (Stop the reply first)",
+                            if (canDelete) stringResource(R.string.delete) else stringResource(R.string.delete_stop_first),
                             color = if (canDelete) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     },

@@ -1,5 +1,6 @@
 package tools.isekai.portalclient
 
+import androidx.compose.ui.res.stringResource
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -176,7 +177,7 @@ internal fun LongPressCopy(text: String, enabled: Boolean, content: @Composable 
             },
         ) {
             DropdownMenuItem(
-                text = { Text("Copy") },
+                text = { Text(stringResource(R.string.copy)) },
                 onClick = {
                     copyText(context, "Message", text)
                     pressedAt = null
@@ -215,9 +216,9 @@ internal fun CodeBlock(lang: String, code: String) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(lang.ifEmpty { "code" }, style = CodeStyle, color = IsekaiColors.TextMuted)
+            Text(lang.ifEmpty { stringResource(R.string.code) }, style = CodeStyle, color = IsekaiColors.TextMuted)
             TextButton(onClick = { copyText(context, "Code", code) }) {
-                Text("Copy", style = MaterialTheme.typography.labelMedium)
+                Text(stringResource(R.string.copy), style = MaterialTheme.typography.labelMedium)
             }
         }
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

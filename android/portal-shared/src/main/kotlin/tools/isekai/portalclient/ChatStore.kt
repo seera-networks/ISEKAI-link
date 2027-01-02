@@ -26,7 +26,7 @@ internal data class SavedChat(
     val displayTitle: String
         get() = title.ifBlank {
             log.firstOrNull { it.first == "you" }?.second?.lineSequence()?.firstOrNull()?.trim()
-                ?.take(TITLE_MAX)?.ifBlank { null } ?: "New chat"
+                ?.take(TITLE_MAX)?.ifBlank { null } ?: trOr(R.string.new_chat, "New chat")
         }
 }
 
