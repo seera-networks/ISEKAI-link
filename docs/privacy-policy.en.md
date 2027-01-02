@@ -137,18 +137,18 @@ it and from which organisation, whether that person is a member of it or a
 guest, which device, connection, listener, grant or ticket it concerned, the
 device at the other end, the kind of service being connected to, which relay
 was used, its result, how long it took and, for a relayed connection, how many
-bytes went each way. A trace carries no IP address and no
-content of what you send. We use traces to investigate faults, and keep them in
-the monitoring service in section 6.1.
+bytes went each way. A trace carries no IP address and no content of what you
+send. We use traces to investigate faults, and keep them in the monitoring
+service in section 6.1.
 
 ### 3.6 What we do not collect
 
 The applications use no third-party push notification, advertising, analytics,
 or crash and error reporting service, and send nothing to third parties for any
 of those purposes. Our servers' own traces, which we use to investigate faults,
-are described in section 3.5 and kept at the processor in section 6.1. The usage statistics in section 3.7, if you
-choose to share them, go to our own servers only, never to a third-party
-analytics service.
+are described in section 3.5 and kept at the processor in section 6.1. The
+usage statistics in section 3.7, if you choose to share them, go to our own
+servers only, never to a third-party analytics service.
 
 ### 3.7 Usage statistics (only if you choose to share them)
 
@@ -325,8 +325,6 @@ We transfer personal data to third parties in foreign countries as follows.
 Okta, Inc. and Grafana Labs Inc. use sub-processors in providing their services.
 We have confirmed that they impose obligations on them equivalent to or stronger
 than their own, and we review how that is carried out at regular intervals.
-[TO CONFIRM: the regular review for Grafana Labs Inc., for example asking for
-their audit report once a year.]
 
 Microsoft Corporation uses sub-processors as well. In its data processing
 addendum it undertakes to bind them in writing to at least the level of data
